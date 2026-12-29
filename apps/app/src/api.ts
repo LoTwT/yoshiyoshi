@@ -28,14 +28,110 @@ import {
   type PresetsResponse,
   type ScriptSegment,
 } from "@yoshiyoshi/shared";
+import {
+  BUILD_API_BASE_URL,
+  DEV_LOOPBACK_AUDIO_HOSTS,
+  IS_PRODUCTION_BUILD,
+} from "./build-config";
+
+function trimTrailingSlash(url: string): string {
+  return url.replace(/\/+$/, "");
+}
+
+export function resolveDefaultApiBaseUrl(
+  buildBaseUrl: string = BUILD_API_BASE_URL,
+): string {
+  return trimTrailingSlash(buildBaseUrl.trim());
+}
 
 /**
- * Build-time default server address (no user-editable server URL form,
- * strictly aligned with `nsh.json` network capabilities allowlist).
+ * Build-time default server address (`""` for same-origin Web packages,
+ * `"https://..."` for cross-origin / native packages, or `http://127.0.0.1:8787` in dev).
  */
-export const DEFAULT_API_BASE_URL = "http://127.0.0.1:8787";
+export const DEFAULT_API_BASE_URL: string = resolveDefaultApiBaseUrl();
 
-const ALLOWED_DEV_AUDIO_HOSTS = new Set(["127.0.0.1", "localhost", "10.0.2.2"]);
+export { IS_PRODUCTION_BUILD };
+
+export function resolveRuntimeApiBaseUrl(): string {
+  const runtimeOverride = (
+    globalThis as { readonly __YOSHI_API_BASE_URL__?: unknown }
+  ).__YOSHI_API_BASE_URL__;
+  if (typeof runtimeOverride === "string") {
+    return trimTrailingSlash(runtimeOverride.trim());
+  }
+  return DEFAULT_API_BASE_URL;
+}
+
+function parseHttpOriginCandidate(raw: unknown): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "null") {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return trimTrailingSlash(parsed.origin);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Extracts the real page HTTP(S) origin across standard browsers and NSH 0.10.1's
+ * isolated `about:blank` realm iframe (where `location.origin === "null"`, while
+ * `globalThis.origin` and `document.baseURI` carry the hosting site's origin).
+ */
+export function readBrowserHttpOrigin(): string | null {
+  const g = globalThis as {
+    readonly location?: {
+      readonly origin?: unknown;
+      readonly href?: unknown;
+    };
+    readonly origin?: unknown;
+    readonly document?: {
+      readonly baseURI?: unknown;
+    };
+  };
+
+  const fromLocationOrigin = parseHttpOriginCandidate(g.location?.origin);
+  if (fromLocationOrigin !== null) {
+    return fromLocationOrigin;
+  }
+
+  const fromGlobalOrigin = parseHttpOriginCandidate(g.origin);
+  if (fromGlobalOrigin !== null) {
+    return fromGlobalOrigin;
+  }
+
+  const fromBaseUri = parseHttpOriginCandidate(g.document?.baseURI);
+  if (fromBaseUri !== null) {
+    return fromBaseUri;
+  }
+
+  return parseHttpOriginCandidate(g.location?.href);
+}
+
+/**
+ * Converts a same-origin relative path (`/api/...`) into an explicit `http(s)://` URL
+ * when `window.location.origin` is present so `openUrl()` satisfies `openUrl.schemes: ["https"]`.
+ */
+export function resolveExternalOpenUrl(url: string): string {
+  const trimmed = url.trim();
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    const browserOrigin = readBrowserHttpOrigin();
+    if (browserOrigin !== null) {
+      return `${browserOrigin}${trimmed}`;
+    }
+  }
+  return trimmed;
+}
+
+const ALLOWED_DEV_AUDIO_HOSTS = new Set(DEV_LOOPBACK_AUDIO_HOSTS);
 
 export const DURATION_WAIT_HINTS: Readonly<
   Record<DurationTier, { readonly shortJa: string; readonly detailJa: string }>
@@ -91,13 +187,10 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-function trimTrailingSlash(url: string): string {
-  return url.replace(/\/+$/, "");
-}
-
 /**
  * Resolves a relative server path (`/api/...`) or host-verified media URL
- * against `baseUrl`, explicitly rejecting protocol-relative `//...` URLs.
+ * against `baseUrl` (supporting same-origin `baseUrl === ""`), explicitly
+ * rejecting protocol-relative `//...` URLs.
  */
 export function resolveServerMediaUrl(
   rawUrl: string,
@@ -107,18 +200,30 @@ export function resolveServerMediaUrl(
   if (!trimmed || trimmed.startsWith("//")) {
     return null;
   }
-  const normalizedBase = trimTrailingSlash(baseUrl);
+  const normalizedBase = trimTrailingSlash(baseUrl.trim());
   if (trimmed.startsWith("/")) {
     return `${normalizedBase}${trimmed}`;
   }
+  const effectiveOrigin = normalizedBase || readBrowserHttpOrigin();
   try {
     const parsed = new URL(trimmed);
-    const baseParsed = new URL(normalizedBase);
-    if (
-      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-      (parsed.hostname === baseParsed.hostname ||
-        ALLOWED_DEV_AUDIO_HOSTS.has(parsed.hostname))
-    ) {
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    if (effectiveOrigin) {
+      const baseParsed = new URL(effectiveOrigin);
+      if (parsed.origin === baseParsed.origin) {
+        if (normalizedBase === "") {
+          const relPath = parsed.pathname || "/";
+          if (relPath.startsWith("//")) {
+            return null;
+          }
+          return `${relPath}${parsed.search}`;
+        }
+        return parsed.toString();
+      }
+    }
+    if (!IS_PRODUCTION_BUILD && ALLOWED_DEV_AUDIO_HOSTS.has(parsed.hostname)) {
       return parsed.toString();
     }
   } catch {

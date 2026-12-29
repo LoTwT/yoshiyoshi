@@ -5,6 +5,7 @@
   "build": 1,
   "appearance": "dark",
   "web": {
+    "base": "/",
     "host": "web/audio-host.js"
   },
   "theme": {

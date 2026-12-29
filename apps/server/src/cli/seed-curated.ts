@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type {
   DurationTier,
   PresetId,
@@ -19,7 +19,12 @@ import {
 } from "../audio/ffmpeg-master.ts";
 import { parseWavBuffer } from "../audio/wav.ts";
 import { GeminiTtsClient, ScriptPlanner } from "../gemini/index.ts";
-import { LocalAudioStore, type AudioStore } from "../storage/audio-store.ts";
+import {
+  createAudioStore,
+  resolveAudioStoreKind,
+  resolveR2ConfigFromEnv,
+  type AudioStore,
+} from "../storage/audio-store.ts";
 import { EpisodeRepository } from "../storage/episode-repository.ts";
 
 const DEFAULT_REPO_DATA_DIR = path.resolve(
@@ -350,8 +355,14 @@ export async function seedCuratedEpisodes(
 
   const ownsRepository = options.repository === undefined;
   const repository = options.repository ?? new EpisodeRepository(dbPath);
+  const storeKind = resolveAudioStoreKind(env.YOSHI_AUDIO_STORE);
   const audioStore =
-    options.audioStore ?? new LocalAudioStore(path.join(dataDir, "episodes"));
+    options.audioStore ??
+    createAudioStore({
+      kind: storeKind,
+      localDir: path.join(dataDir, "episodes"),
+      r2: storeKind === "r2" ? resolveR2ConfigFromEnv(env) : null,
+    });
 
   const seededIds: string[] = [];
   const skippedIds: string[] = [];
@@ -380,47 +391,75 @@ export async function seedCuratedEpisodes(
         continue;
       }
 
-      const outputMp3Path = audioStore.resolveFilePath(audioKey);
+      const uploadViaStore =
+        audioStore.kind === "r2" && typeof audioStore.putFile === "function";
+      const seedTempDir = path.join(dataDir, "tmp");
+      if (uploadViaStore) {
+        await mkdir(seedTempDir, { recursive: true });
+      }
+      const outputMp3Path = uploadViaStore
+        ? path.join(seedTempDir, `.curated-${spec.id}-${randomUUID()}.mp3`)
+        : audioStore.resolveFilePath(audioKey);
 
-      if (live) {
-        log(`[seed:curated] generating live Gemini TTS curated episode ${spec.id}...`);
-        const liveRendered = await renderLiveGeminiMp3({
-          spec,
-          apiKey: geminiApiKey,
-          tempDir: path.join(dataDir, "tmp"),
-          outputMp3Path,
-          ffmpegBinary,
-        });
-        repository.upsertCuratedEpisode({
-          id: spec.id,
-          title: liveRendered.title,
-          presetId: spec.presetId,
-          voice: spec.voice,
-          durationTargetMin: spec.durationTargetMin,
-          durationActualSec: liveRendered.durationActualSec,
-          segments: liveRendered.segments,
-          audioKey,
-          createdAt: existing?.createdAt,
-        });
-      } else {
-        log(`[seed:curated] rendering offline demo audio ${spec.id} (${offlineDurationSec}s)...`);
-        const actualSec = await renderOfflineDemoMp3({
-          spec,
-          outputMp3Path,
-          durationSec: offlineDurationSec,
-          ffmpegBinary,
-        });
-        repository.upsertCuratedEpisode({
-          id: spec.id,
-          title: spec.title,
-          presetId: spec.presetId,
-          voice: spec.voice,
-          durationTargetMin: spec.durationTargetMin,
-          durationActualSec: actualSec,
-          segments: spec.segments,
-          audioKey,
-          createdAt: existing?.createdAt,
-        });
+      try {
+        if (live) {
+          log(
+            `[seed:curated] generating live Gemini TTS curated episode ${spec.id}...`,
+          );
+          const liveRendered = await renderLiveGeminiMp3({
+            spec,
+            apiKey: geminiApiKey,
+            tempDir: seedTempDir,
+            outputMp3Path,
+            ffmpegBinary,
+          });
+          if (uploadViaStore) {
+            await audioStore.putFile!(audioKey, outputMp3Path, {
+              contentType: "audio/mpeg",
+            });
+          }
+          repository.upsertCuratedEpisode({
+            id: spec.id,
+            title: liveRendered.title,
+            presetId: spec.presetId,
+            voice: spec.voice,
+            durationTargetMin: spec.durationTargetMin,
+            durationActualSec: liveRendered.durationActualSec,
+            segments: liveRendered.segments,
+            audioKey,
+            createdAt: existing?.createdAt,
+          });
+        } else {
+          log(
+            `[seed:curated] rendering offline demo audio ${spec.id} (${offlineDurationSec}s)...`,
+          );
+          const actualSec = await renderOfflineDemoMp3({
+            spec,
+            outputMp3Path,
+            durationSec: offlineDurationSec,
+            ffmpegBinary,
+          });
+          if (uploadViaStore) {
+            await audioStore.putFile!(audioKey, outputMp3Path, {
+              contentType: "audio/mpeg",
+            });
+          }
+          repository.upsertCuratedEpisode({
+            id: spec.id,
+            title: spec.title,
+            presetId: spec.presetId,
+            voice: spec.voice,
+            durationTargetMin: spec.durationTargetMin,
+            durationActualSec: actualSec,
+            segments: spec.segments,
+            audioKey,
+            createdAt: existing?.createdAt,
+          });
+        }
+      } finally {
+        if (uploadViaStore) {
+          await rm(outputMp3Path, { force: true }).catch(() => undefined);
+        }
       }
 
       seededIds.push(spec.id);
@@ -502,4 +541,13 @@ export async function runSeedCuratedCli(
     );
     return 1;
   }
+}
+
+const isDirectMain =
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isDirectMain) {
+  const exitCode = await runSeedCuratedCli(process.argv.slice(2));
+  process.exitCode = exitCode;
 }

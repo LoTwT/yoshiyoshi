@@ -23,7 +23,10 @@ import {
   type SynthesizeSegmentInput,
   type SynthesizeSegmentResult,
 } from "../gemini/index.ts";
-import type { AudioStore } from "../storage/audio-store.ts";
+import {
+  R2AudioStoreError,
+  type AudioStore,
+} from "../storage/audio-store.ts";
 import {
   ZOMBIE_ERROR_CODE,
   type EpisodeRepository,
@@ -89,6 +92,9 @@ export function mapPipelineErrorToCode(
   }
   if (error instanceof AudioFormatError) {
     return `AUDIO_${error.code}`;
+  }
+  if (error instanceof R2AudioStoreError) {
+    return error.code;
   }
   return "PIPELINE_INTERNAL_ERROR";
 }
@@ -306,13 +312,25 @@ export class EpisodeRunner {
       }
 
       const audioKey = this.audioStore.audioKeyForEpisode(record.id);
-      const outputMp3Path = this.audioStore.resolveFilePath(audioKey);
+      const uploadViaAudioStore =
+        this.audioStore.kind === "r2" &&
+        typeof this.audioStore.putFile === "function";
+      const outputMp3Path = uploadViaAudioStore
+        ? path.join(jobTempDir, "mastered.mp3")
+        : this.audioStore.resolveFilePath(audioKey);
 
       await this.ffmpegMaster.masterWavToMp3({
         inputWavPath: binauralWavPath,
         outputMp3Path,
         signal: jobController.signal,
       });
+
+      if (uploadViaAudioStore) {
+        await this.audioStore.putFile!(audioKey, outputMp3Path, {
+          contentType: "audio/mpeg",
+          signal: jobController.signal,
+        });
+      }
 
       if (this.shuttingDown) {
         await this.audioStore.delete(audioKey).catch(() => false);

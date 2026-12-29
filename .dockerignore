@@ -1,0 +1,42 @@
+# Version control & agent workspaces
+.git
+.gitignore
+.github
+.lody
+.artideck
+.agents
+.claude
+
+# Dependencies & compiled artifacts
+node_modules
+**/node_modules
+dist
+**/dist
+build
+.turbo
+*.tsbuildinfo
+
+# NSH build cache & packaged apps
+.nsh
+**/.nsh
+
+# Runtime data, SQLite databases & audio binaries
+data
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.mp3
+*.m4a
+*.wav
+
+# Environment files & secrets
+.env
+.env*
+
+# Documentation & OS metadata
+docs
+README.md
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
