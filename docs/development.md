@@ -63,7 +63,7 @@ bash scripts/dev-server.sh
 
 ```bash
 pnpm ambient:dev
-# 或可指定时长（默认 96 秒，需 >= 4 秒）：
+# 或可指定时长（默认 96 秒，支持 4–3600 秒十进制正数）：
 AMBIENT_DURATION_SEC=96 bash scripts/generate-dev-ambient.sh
 ```
 

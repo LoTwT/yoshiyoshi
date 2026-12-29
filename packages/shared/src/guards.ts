@@ -11,6 +11,7 @@ import {
   SLEEP_TIMER_OPTIONS,
   VOICE_IDS,
   type AmbientId,
+  type AmbientMeta,
   type AmbientTrackId,
   type DurationTier,
   type EpisodeStatus,
@@ -18,8 +19,10 @@ import {
   type GainStep,
   type PlaybackMode,
   type PresetId,
+  type PresetMeta,
   type SleepTimerMinutes,
   type VoiceId,
+  type VoiceMeta,
 } from "./presets.ts";
 import type {
   CreateEpisodeRequest,
@@ -33,6 +36,37 @@ export type ValidationResult<T> =
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isNumberPair(value: unknown): value is readonly [number, number] {
+  return (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    isFiniteNumber(value[0]) &&
+    isFiniteNumber(value[1]) &&
+    value[0] <= value[1]
+  );
+}
+
+function hasUniqueIds<T extends { readonly id: string }>(
+  items: readonly T[],
+): boolean {
+  for (let i = 0; i < items.length; i += 1) {
+    for (let j = i + 1; j < items.length; j += 1) {
+      if (items[i]!.id === items[j]!.id) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 function includesLiteral<const T extends readonly unknown[]>(
@@ -89,6 +123,61 @@ export function isEpisodeStatus(value: unknown): value is EpisodeStatus {
 
 export function isTerminalEpisodeStatus(status: EpisodeStatus): boolean {
   return status === "ready" || status === "failed";
+}
+
+export function isPresetMeta(value: unknown): value is PresetMeta {
+  if (!isRecord(value)) return false;
+  if (!isPresetId(value.id)) return false;
+  if (!isNonEmptyString(value.titleJa)) return false;
+  if (!isNonEmptyString(value.labelZh)) return false;
+  if (!isNonEmptyString(value.descriptionJa)) return false;
+  if (!isVoiceId(value.defaultVoice)) return false;
+  if (!isAmbientId(value.defaultAmbient)) return false;
+  if (!isNonEmptyString(value.lockedStyle)) return false;
+  if (!isFiniteNumber(value.pauseMinMs) || value.pauseMinMs < 0) return false;
+  if (!isFiniteNumber(value.pauseMaxMs) || value.pauseMaxMs < value.pauseMinMs) {
+    return false;
+  }
+  if (!isNumberPair(value.panBounds)) return false;
+  if (
+    !isFiniteNumber(value.crossEarPanDeltaThreshold) ||
+    value.crossEarPanDeltaThreshold <= 0
+  ) {
+    return false;
+  }
+  if (
+    !isFiniteNumber(value.crossEarMinPauseMs) ||
+    value.crossEarMinPauseMs < 0
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isVoiceMeta(value: unknown): value is VoiceMeta {
+  if (!isRecord(value)) return false;
+  if (!isVoiceId(value.id)) return false;
+  if (!isNonEmptyString(value.name)) return false;
+  if (!isNonEmptyString(value.labelJa)) return false;
+  if (!isNonEmptyString(value.labelZh)) return false;
+  if (!isNonEmptyString(value.toneSummary)) return false;
+  return true;
+}
+
+export function isAmbientMeta(value: unknown): value is AmbientMeta {
+  if (!isRecord(value)) return false;
+  if (!isAmbientId(value.id)) return false;
+  if (!isNonEmptyString(value.labelJa)) return false;
+  if (!isNonEmptyString(value.labelZh)) return false;
+  if (typeof value.hasAudio !== "boolean") return false;
+  if (value.hasAudio) {
+    if (!isNumberPair(value.targetLufsRange)) return false;
+    if (!isNumberPair(value.loopDurationRangeSec)) return false;
+  } else {
+    if (value.targetLufsRange !== null) return false;
+    if (value.loopDurationRangeSec !== null) return false;
+  }
+  return true;
 }
 
 export function gainStepToLinear(step: GainStep): number {
@@ -187,35 +276,54 @@ export function isHealthResponse(value: unknown): value is HealthResponse {
 export function isPresetsResponse(value: unknown): value is PresetsResponse {
   if (!isRecord(value)) return false;
   if (value.locale !== DEFAULT_LOCALE) return false;
-  if (!Array.isArray(value.presets) || value.presets.length !== PRESET_IDS.length) {
+  if (
+    !Array.isArray(value.presets) ||
+    value.presets.length !== PRESET_IDS.length ||
+    !value.presets.every((preset) => isPresetMeta(preset)) ||
+    !hasUniqueIds(value.presets)
+  ) {
     return false;
   }
-  if (!Array.isArray(value.voices) || value.voices.length !== VOICE_IDS.length) {
+  if (
+    !Array.isArray(value.voices) ||
+    value.voices.length !== VOICE_IDS.length ||
+    !value.voices.every((voice) => isVoiceMeta(voice)) ||
+    !hasUniqueIds(value.voices)
+  ) {
     return false;
   }
-  if (!Array.isArray(value.ambients) || value.ambients.length !== AMBIENT_IDS.length) {
+  if (
+    !Array.isArray(value.ambients) ||
+    value.ambients.length !== AMBIENT_IDS.length ||
+    !value.ambients.every((ambient) => isAmbientMeta(ambient)) ||
+    !hasUniqueIds(value.ambients)
+  ) {
     return false;
   }
   if (
     !Array.isArray(value.gainSteps) ||
+    value.gainSteps.length === 0 ||
     !value.gainSteps.every((step) => isGainStep(step))
   ) {
     return false;
   }
   if (
     !Array.isArray(value.durationTiers) ||
+    value.durationTiers.length === 0 ||
     !value.durationTiers.every((tier) => isDurationTier(tier))
   ) {
     return false;
   }
   if (
     !Array.isArray(value.playbackModes) ||
+    value.playbackModes.length === 0 ||
     !value.playbackModes.every((mode) => isPlaybackMode(mode))
   ) {
     return false;
   }
   if (
     !Array.isArray(value.sleepTimerOptions) ||
+    value.sleepTimerOptions.length === 0 ||
     !value.sleepTimerOptions.every((opt) => isSleepTimerMinutes(opt))
   ) {
     return false;

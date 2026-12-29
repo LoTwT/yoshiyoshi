@@ -27,8 +27,8 @@ export function resolveServerConfig(env: NodeJS.ProcessEnv = process.env): {
   readonly port: number;
   readonly geminiApiKeyConfigured: boolean;
 } {
-  const host = env.YOSHI_HOST?.trim() || env.HOST?.trim() || "127.0.0.1";
-  const rawPort = env.YOSHI_PORT?.trim() || env.PORT?.trim() || "8787";
+  const host = env.YOSHI_HOST?.trim() || "127.0.0.1";
+  const rawPort = env.YOSHI_PORT?.trim() || "8787";
   const parsedPort = Number(rawPort);
   if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
     throw new RangeError(`Invalid server port: ${rawPort}`);

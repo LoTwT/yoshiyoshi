@@ -13,14 +13,26 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="${AMBIENT_OUT_DIR:-$REPO_ROOT/data/ambient}"
-DURATION="${AMBIENT_DURATION_SEC:-96}"
+DURATION="${AMBIENT_DURATION_SEC-96}"
 FADE_SEC="1.5"
 
-FADE_OUT_START="$(awk -v d="$DURATION" -v f="$FADE_SEC" 'BEGIN {
-  if (d + 0 < 4) { exit 1 }
-  printf "%.2f", (d + 0) - (f + 0)
+case "$DURATION" in
+  "" | *[!0-9.]* | *.*.* | .* | *.)
+    echo "error: AMBIENT_DURATION_SEC must be a positive decimal number between 4 and 3600 (got: $DURATION)" >&2
+    exit 1
+    ;;
+esac
+
+FADE_OUT_START="$(LC_ALL=C awk -v d="$DURATION" -v f="$FADE_SEC" 'BEGIN {
+  val = d + 0
+  fade = f + 0
+  if (val >= 4 && val <= 3600) {
+    printf "%.2f", val - fade
+    exit 0
+  }
+  exit 1
 }')" || {
-  echo "error: AMBIENT_DURATION_SEC must be >= 4 (got: $DURATION)" >&2
+  echo "error: AMBIENT_DURATION_SEC must be between 4 and 3600 (got: $DURATION)" >&2
   exit 1
 }
 

@@ -65,8 +65,22 @@ test("GET /api/presets returns complete shared catalog contract", async () => {
   });
 });
 
-test("resolveServerConfig defaults to 127.0.0.1:8787", () => {
-  const cfg = resolveServerConfig({});
-  assert.equal(cfg.host, "127.0.0.1");
-  assert.equal(cfg.port, 8787);
+test("resolveServerConfig defaults to 127.0.0.1:8787 and ignores generic HOST/PORT", () => {
+  const defaultCfg = resolveServerConfig({});
+  assert.equal(defaultCfg.host, "127.0.0.1");
+  assert.equal(defaultCfg.port, 8787);
+
+  const ignoredGenericCfg = resolveServerConfig({
+    HOST: "0.0.0.0",
+    PORT: "9999",
+  });
+  assert.equal(ignoredGenericCfg.host, "127.0.0.1");
+  assert.equal(ignoredGenericCfg.port, 8787);
+
+  const explicitCfg = resolveServerConfig({
+    YOSHI_HOST: "127.0.0.1",
+    YOSHI_PORT: "18787",
+  });
+  assert.equal(explicitCfg.host, "127.0.0.1");
+  assert.equal(explicitCfg.port, 18787);
 });
