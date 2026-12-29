@@ -108,6 +108,127 @@ test("ProactiveTokenBucket enforces burst=4, 20 RPM refill pacing, and max concu
   assert.deepEqual(waitedDurations, [3_000]);
 });
 
+test("ProactiveTokenBucket enforces max concurrency=2 and supports immediate AbortSignal cancellation with zero token loss", async () => {
+  // 1. Semaphore queue cancellation while both concurrency slots are occupied
+  const semBucket = new ProactiveTokenBucket({
+    burstCapacity: 4,
+    refillIntervalMs: 3_000,
+    maxConcurrentRequests: 2,
+  });
+
+  const rel1 = await semBucket.acquireSlot();
+  const rel2 = await semBucket.acquireSlot();
+  assert.equal(semBucket.activeCount, 2);
+  assert.equal(semBucket.availableTokens, 2);
+
+  const abortQueued3 = new AbortController();
+  const p3 = semBucket.acquireSlot(abortQueued3.signal);
+  let p4Acquired = false;
+  const p4 = semBucket.acquireSlot().then((rel) => {
+    p4Acquired = true;
+    return rel;
+  });
+  assert.equal(semBucket.pendingCount, 2);
+
+  // Aborting queued p3 must reject immediately, preserve activeCount=2, deduct 0 tokens, and leave p4 next in line
+  abortQueued3.abort();
+  await assert.rejects(() => p3, /aborted/i);
+  assert.equal(semBucket.activeCount, 2);
+  assert.equal(semBucket.pendingCount, 1);
+  assert.equal(semBucket.availableTokens, 2);
+  assert.equal(p4Acquired, false);
+
+  // Releasing slot 1 must immediately wake p4 and consume exactly 1 token
+  rel1();
+  const rel4 = await p4;
+  assert.equal(p4Acquired, true);
+  assert.equal(semBucket.activeCount, 2);
+  assert.equal(semBucket.pendingCount, 0);
+  assert.equal(semBucket.availableTokens, 1);
+  rel2();
+  rel4();
+  assert.equal(semBucket.activeCount, 0);
+
+  // 2. Reservation-chain cancellation while waiting behind an in-flight refill sleep
+  let fakeNow = 10_000;
+  const pendingSleeps: Array<{
+    readonly ms: number;
+    readonly resolve: () => void;
+  }> = [];
+
+  const chainBucket = new ProactiveTokenBucket({
+    burstCapacity: 1,
+    refillIntervalMs: 3_000,
+    maxConcurrentRequests: 2,
+    nowFn: () => fakeNow,
+    sleepFn: (ms, signal) =>
+      new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        const entry = {
+          ms,
+          resolve: () => {
+            signal?.removeEventListener("abort", onAbort);
+            fakeNow += ms;
+            resolve();
+          },
+        };
+        const onAbort = (): void => {
+          const idx = pendingSleeps.indexOf(entry);
+          if (idx !== -1) pendingSleeps.splice(idx, 1);
+          reject(new DOMException("Aborted", "AbortError"));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        pendingSleeps.push(entry);
+      }),
+  });
+
+  // Drain initial 1-token burst
+  const burstRel = await chainBucket.acquireSlot();
+  burstRel();
+  assert.equal(chainBucket.availableTokens, 0);
+
+  // Caller A holds slot 1 and enters refill sleep (3000ms)
+  const callerAPromise = chainBucket.acquireSlot();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(pendingSleeps.length, 1);
+
+  // Caller B holds slot 2 and blocks on reservationChain behind Caller A
+  const abortCallerB = new AbortController();
+  const callerBPromise = chainBucket.acquireSlot(abortCallerB.signal);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(chainBucket.activeCount, 2);
+
+  // Caller C queues on semaphore (slot 3 > maxConcurrentRequests=2)
+  const callerCPromise = chainBucket.acquireSlot();
+  assert.equal(chainBucket.pendingCount, 1);
+
+  // Abort Caller B BEFORE Caller A's 3000ms sleep finishes:
+  // Caller B must reject immediately and release slot 2 to Caller C!
+  abortCallerB.abort();
+  await assert.rejects(() => callerBPromise, /aborted/i);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(chainBucket.pendingCount, 0);
+  assert.equal(chainBucket.activeCount, 2);
+
+  // Complete Caller A's sleep -> Caller A wakes; aborted Caller B consumes 0 tokens and hands baton straight to Caller C
+  pendingSleeps.shift()!.resolve();
+  const relA = await callerAPromise;
+  await new Promise((r) => setImmediate(r));
+
+  // Caller C must now be in its own single 3000ms refill sleep (proving Caller B leaked 0 tokens)
+  assert.equal(pendingSleeps.length, 1);
+  assert.equal(pendingSleeps[0]?.ms, 3_000);
+  pendingSleeps.shift()!.resolve();
+  const relC = await callerCPromise;
+
+  relA();
+  relC();
+  assert.equal(chainBucket.activeCount, 0);
+});
+
 test("GeminiTtsClient synthesizes audio, strips C2PA, and obeys 429 Retry-After backoff", async () => {
   const text =
     "よしよし、今日も一日よく頑張りましたね。ゆっくり肩の力を抜いて、おやすみなさい。"; // 40 chars -> ~10.4s @ 3.85 chars/s

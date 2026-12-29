@@ -72,17 +72,19 @@ export function deriveEpisodeTtsSeed(
   return positiveInt32 === 0 ? 1 : positiveInt32;
 }
 
+function toAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException("Aborted", "AbortError");
+}
+
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) {
     return Promise.resolve();
   }
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(
-        signal.reason instanceof Error
-          ? signal.reason
-          : new DOMException("Aborted", "AbortError"),
-      );
+      reject(toAbortError(signal));
       return;
     }
     const timer = setTimeout(() => {
@@ -91,11 +93,7 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     const onAbort = (): void => {
       clearTimeout(timer);
-      reject(
-        signal?.reason instanceof Error
-          ? signal.reason
-          : new DOMException("Aborted", "AbortError"),
-      );
+      reject(toAbortError(signal!));
     };
     signal?.addEventListener("abort", onAbort, { once: true });
   });
@@ -173,41 +171,79 @@ export class ProactiveTokenBucket {
     }
   }
 
+  get pendingCount(): number {
+    return this.semaphore.pendingCount;
+  }
+
   private consumeOneToken(signal?: AbortSignal): Promise<void> {
-    const step = this.reservationChain.then(async () => {
-      if (signal?.aborted) {
-        throw signal.reason instanceof Error
-          ? signal.reason
-          : new DOMException("Aborted", "AbortError");
-      }
+    if (signal?.aborted) {
+      return Promise.reject(toAbortError(signal));
+    }
 
-      this.refillTokens();
-      if (this.tokens >= 1) {
-        this.tokens -= 1;
-        return;
-      }
+    let cancelled = false;
 
-      const deficit = 1 - this.tokens;
-      const waitMs = Math.ceil(deficit * this.refillIntervalMs);
-      await this.sleepFn(waitMs, signal);
+    return new Promise<void>((resolve, reject) => {
+      const onEarlyAbort = (): void => {
+        if (cancelled) return;
+        cancelled = true;
+        reject(toAbortError(signal!));
+      };
 
-      this.refillTokens();
-      this.tokens = Math.max(0, this.tokens - 1);
+      signal?.addEventListener("abort", onEarlyAbort, { once: true });
+
+      const step = this.reservationChain.then(async () => {
+        if (cancelled || signal?.aborted) {
+          signal?.removeEventListener("abort", onEarlyAbort);
+          if (!cancelled && signal?.aborted) {
+            cancelled = true;
+            reject(toAbortError(signal));
+          }
+          return;
+        }
+
+        this.refillTokens();
+        if (this.tokens >= 1) {
+          this.tokens -= 1;
+          signal?.removeEventListener("abort", onEarlyAbort);
+          resolve();
+          return;
+        }
+
+        const deficit = 1 - this.tokens;
+        const waitMs = Math.ceil(deficit * this.refillIntervalMs);
+        try {
+          await this.sleepFn(waitMs, signal);
+        } catch (sleepError) {
+          signal?.removeEventListener("abort", onEarlyAbort);
+          if (!cancelled) {
+            cancelled = true;
+            reject(sleepError);
+          }
+          return;
+        }
+
+        if (cancelled || signal?.aborted) {
+          signal?.removeEventListener("abort", onEarlyAbort);
+          if (!cancelled && signal?.aborted) {
+            cancelled = true;
+            reject(toAbortError(signal));
+          }
+          return;
+        }
+
+        this.refillTokens();
+        this.tokens = Math.max(0, this.tokens - 1);
+        signal?.removeEventListener("abort", onEarlyAbort);
+        resolve();
+      });
+
+      // Keep the reservation queue alive even if an individual caller aborts.
+      this.reservationChain = step.catch(() => undefined);
     });
-
-    // Keep the reservation queue alive even if an individual caller aborts.
-    this.reservationChain = step.catch(() => undefined);
-    return step;
   }
 
   async acquireSlot(signal?: AbortSignal): Promise<() => void> {
-    if (signal?.aborted) {
-      throw signal.reason instanceof Error
-        ? signal.reason
-        : new DOMException("Aborted", "AbortError");
-    }
-
-    const releaseSemaphore = await this.semaphore.acquire();
+    const releaseSemaphore = await this.semaphore.acquire(signal);
     try {
       await this.consumeOneToken(signal);
       return releaseSemaphore;

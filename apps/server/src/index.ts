@@ -1,5 +1,9 @@
 import { serve } from "@hono/node-server";
-import { createServerRuntime, resolveServerConfig } from "./app.ts";
+import {
+  createServerRuntime,
+  formatListenHostForUrl,
+  resolveServerConfig,
+} from "./app.ts";
 
 const config = resolveServerConfig(process.env);
 const runtime = createServerRuntime({
@@ -22,8 +26,9 @@ const server = serve(
     port: config.port,
   },
   (info) => {
+    const formattedHost = formatListenHostForUrl(info.address);
     console.log(
-      `[yoshiyoshi-server] listening on http://${info.address}:${info.port}`,
+      `[yoshiyoshi-server] listening on http://${formattedHost}:${info.port}`,
     );
   },
 );

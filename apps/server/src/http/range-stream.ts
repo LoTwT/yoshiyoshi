@@ -1,6 +1,7 @@
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
+import { Readable } from "node:stream";
 
 export type ByteRangeParseResult =
   | {
@@ -136,35 +137,9 @@ function createFileSliceStream(
   start: number,
   end: number,
 ): ReadableStream<Uint8Array> {
-  let nodeStream: ReturnType<typeof createReadStream> | null = null;
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      const stream = createReadStream(filePath, { start, end });
-      nodeStream = stream;
-
-      stream.on("data", (chunk: Buffer | string) => {
-        const bytes =
-          typeof chunk === "string"
-            ? Buffer.from(chunk)
-            : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-        controller.enqueue(bytes);
-      });
-
-      stream.on("end", () => {
-        controller.close();
-      });
-
-      stream.on("error", (err) => {
-        controller.error(err);
-      });
-    },
-    cancel() {
-      if (nodeStream !== null) {
-        nodeStream.destroy();
-        nodeStream = null;
-      }
-    },
-  });
+  return Readable.toWeb(
+    createReadStream(filePath, { start, end }),
+  ) as ReadableStream<Uint8Array>;
 }
 
 export interface ServeAudioRangeOptions {

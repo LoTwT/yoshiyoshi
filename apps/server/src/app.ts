@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { stat } from "node:fs/promises";
+import { BlockList, isIP } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -69,14 +70,42 @@ export const AUDIO_CORS_EXPOSE_HEADERS = [
   "Content-Disposition",
 ] as const;
 
+const LOOPBACK_BLOCK_LIST = new BlockList();
+LOOPBACK_BLOCK_LIST.addSubnet("127.0.0.0", 8, "ipv4");
+LOOPBACK_BLOCK_LIST.addAddress("::1", "ipv6");
+
+export function normalizeBindHost(rawHost: string): string {
+  const trimmed = rawHost.trim();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    const inner = trimmed.slice(1, -1);
+    if (isIP(inner) === 6) {
+      return inner;
+    }
+  }
+  return trimmed;
+}
+
+export function formatListenHostForUrl(address: string): string {
+  const trimmed = address.trim();
+  if (trimmed.includes(":") && !trimmed.startsWith("[")) {
+    return `[${trimmed}]`;
+  }
+  return trimmed;
+}
+
 export function isLoopbackHost(host: string): boolean {
-  const normalized = host.trim().toLowerCase();
-  return (
-    normalized === "127.0.0.1" ||
-    normalized === "localhost" ||
-    normalized === "::1" ||
-    normalized === "[::1]"
-  );
+  const normalized = normalizeBindHost(host).toLowerCase();
+  if (normalized === "localhost") {
+    return true;
+  }
+  const ipVersion = isIP(normalized);
+  if (ipVersion === 4) {
+    return LOOPBACK_BLOCK_LIST.check(normalized, "ipv4");
+  }
+  if (ipVersion === 6) {
+    return LOOPBACK_BLOCK_LIST.check(normalized, "ipv6");
+  }
+  return false;
 }
 
 export interface ResolvedServerConfig {
@@ -94,7 +123,8 @@ export interface ResolvedServerConfig {
 export function resolveServerConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): ResolvedServerConfig {
-  const host = env.YOSHI_HOST?.trim() || "127.0.0.1";
+  const rawHost = env.YOSHI_HOST?.trim() || "127.0.0.1";
+  const host = normalizeBindHost(rawHost);
   const rawPort = env.YOSHI_PORT?.trim() || "8787";
   const parsedPort = Number(rawPort);
   if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
@@ -107,7 +137,7 @@ export function resolveServerConfig(
   // Phase 1 fail-closed guard: binding any non-loopback address strictly requires YOSHI_DEV_TOKEN.
   if (!isLoopback && devToken === null) {
     throw new Error(
-      `Refusing to bind non-loopback YOSHI_HOST (${host}) without a non-empty YOSHI_DEV_TOKEN`,
+      `Refusing to bind non-loopback YOSHI_HOST (${rawHost}) without a non-empty YOSHI_DEV_TOKEN`,
     );
   }
 
@@ -196,7 +226,7 @@ export interface ServerRuntime {
 
 function jsonError(
   c: Context,
-  status: 400 | 401 | 403 | 404 | 409 | 500 | 503,
+  status: 400 | 401 | 403 | 404 | 409 | 415 | 500 | 503,
   code: string,
   message: string,
 ): Response {
@@ -207,6 +237,14 @@ function jsonError(
     },
   };
   return c.json(body, status);
+}
+
+function isJsonContentType(contentType: string | undefined): boolean {
+  if (!contentType) {
+    return false;
+  }
+  const mediaType = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  return mediaType === "application/json";
 }
 
 async function resolveAmbientFile(
@@ -318,6 +356,19 @@ export function createServerRuntime(
   const configuredOriginSet =
     Array.isArray(config.corsOrigins) ? new Set(config.corsOrigins) : null;
 
+  const isAllowedOrigin = (reqOrigin: string): boolean => {
+    if (config.corsOrigins === "*") {
+      return true;
+    }
+    if (!reqOrigin) {
+      return false;
+    }
+    if (configuredOriginSet !== null) {
+      return configuredOriginSet.has(reqOrigin);
+    }
+    return DEFAULT_DEV_ORIGIN_PATTERN.test(reqOrigin);
+  };
+
   app.use(
     "/api/*",
     cors({
@@ -328,10 +379,7 @@ export function createServerRuntime(
         if (!reqOrigin) {
           return null;
         }
-        if (configuredOriginSet !== null) {
-          return configuredOriginSet.has(reqOrigin) ? reqOrigin : null;
-        }
-        return DEFAULT_DEV_ORIGIN_PATTERN.test(reqOrigin) ? reqOrigin : null;
+        return isAllowedOrigin(reqOrigin) ? reqOrigin : null;
       },
       allowMethods: [...AUDIO_CORS_ALLOW_METHODS],
       allowHeaders: [...AUDIO_CORS_ALLOW_HEADERS],
@@ -349,6 +397,21 @@ export function createServerRuntime(
       );
     }
   });
+
+  const enforceWriteOrigin = (c: Context): Response | null => {
+    const reqOrigin = c.req.header("origin");
+    if (reqOrigin !== undefined && config.corsOrigins !== "*") {
+      if (!isAllowedOrigin(reqOrigin.trim())) {
+        return jsonError(
+          c,
+          403,
+          "FORBIDDEN_ORIGIN",
+          `Origin is not permitted for state-changing requests: ${reqOrigin}`,
+        );
+      }
+    }
+    return null;
+  };
 
   const enforceWriteAuth = (c: Context): Response | null => {
     if (config.devToken === null) {
@@ -405,9 +468,23 @@ export function createServerRuntime(
   });
 
   app.post("/api/episodes", async (c) => {
+    const originErr = enforceWriteOrigin(c);
+    if (originErr !== null) {
+      return originErr;
+    }
+
     const authErr = enforceWriteAuth(c);
     if (authErr !== null) {
       return authErr;
+    }
+
+    if (!isJsonContentType(c.req.header("content-type"))) {
+      return jsonError(
+        c,
+        415,
+        "UNSUPPORTED_MEDIA_TYPE",
+        "Content-Type must be application/json",
+      );
     }
 
     let rawBody: unknown;
@@ -432,7 +509,7 @@ export function createServerRuntime(
     }
 
     const episode = runner.enqueue(validated.value);
-    return c.json({ episode }, 202);
+    return c.json(episode, 202);
   });
 
   app.get("/api/episodes/:id", (c) => {
@@ -448,6 +525,11 @@ export function createServerRuntime(
   });
 
   app.delete("/api/episodes/:id", async (c) => {
+    const originErr = enforceWriteOrigin(c);
+    if (originErr !== null) {
+      return originErr;
+    }
+
     const authErr = enforceWriteAuth(c);
     if (authErr !== null) {
       return authErr;
@@ -647,6 +729,11 @@ export function createServerRuntime(
         gainStep,
         signal: c.req.raw.signal,
       });
+
+      if (!repository.getEpisodeRecord(id)) {
+        await mixer.invalidateEpisode(id).catch(() => 0);
+        return jsonError(c, 404, "EPISODE_NOT_FOUND", `Episode not found: ${id}`);
+      }
 
       const response = await serveAudioFileWithRange({
         method: c.req.method,
