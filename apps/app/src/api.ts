@@ -1,16 +1,20 @@
 import {
   isAmbientId,
   isAmbientTrackId,
+  isAuthMeResponse,
   isDurationTier,
   isEpisodeStatus,
   isEpisodeVisibility,
   isGainStep,
   isHealthResponse,
+  isMixUrlResponse,
   isPresetId,
   isPresetsResponse,
   isVoiceId,
   validateCreateEpisodeRequest,
+  validatePatchEpisodeRequest,
   type AmbientTrackId,
+  type AuthMeResponse,
   type CreateEpisodeRequest,
   type DurationTier,
   type EpisodeDetail,
@@ -19,6 +23,8 @@ import {
   type HealthResponse,
   type ListEpisodesResponse,
   type MixEpisodeQuery,
+  type MixUrlResponse,
+  type PatchEpisodeRequest,
   type PresetsResponse,
   type ScriptSegment,
 } from "@yoshiyoshi/shared";
@@ -87,6 +93,38 @@ function isFiniteNumber(value: unknown): value is number {
 
 function trimTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "");
+}
+
+/**
+ * Resolves a relative server path (`/api/...`) or host-verified media URL
+ * against `baseUrl`, explicitly rejecting protocol-relative `//...` URLs.
+ */
+export function resolveServerMediaUrl(
+  rawUrl: string,
+  baseUrl: string = DEFAULT_API_BASE_URL,
+): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith("//")) {
+    return null;
+  }
+  const normalizedBase = trimTrailingSlash(baseUrl);
+  if (trimmed.startsWith("/")) {
+    return `${normalizedBase}${trimmed}`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const baseParsed = new URL(normalizedBase);
+    if (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      (parsed.hostname === baseParsed.hostname ||
+        ALLOWED_DEV_AUDIO_HOSTS.has(parsed.hostname))
+    ) {
+      return parsed.toString();
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 /**
@@ -182,7 +220,9 @@ export function parseEpisodeDetail(value: unknown): EpisodeDetail | null {
   };
 }
 
-export function parseCreateEpisodeResponse(value: unknown): EpisodeSummary | null {
+export function parseCreateEpisodeResponse(
+  value: unknown,
+): EpisodeSummary | null {
   if (isRecord(value) && isRecord(value.episode)) {
     return parseEpisodeSummary(value.episode);
   }
@@ -217,21 +257,9 @@ export function buildVoiceAudioUrl(
 
   const rawAudioUrl = episodeOrId.audioUrl?.trim();
   if (rawAudioUrl) {
-    if (rawAudioUrl.startsWith("/")) {
-      return `${normalizedBase}${rawAudioUrl}`;
-    }
-    try {
-      const parsed = new URL(rawAudioUrl);
-      const baseParsed = new URL(normalizedBase);
-      if (
-        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-        (parsed.hostname === baseParsed.hostname ||
-          ALLOWED_DEV_AUDIO_HOSTS.has(parsed.hostname))
-      ) {
-        return parsed.toString();
-      }
-    } catch {
-      // Fall back to canonical `/api/audio/:id` route below.
+    const resolved = resolveServerMediaUrl(rawAudioUrl, normalizedBase);
+    if (resolved !== null) {
+      return resolved;
     }
   }
 
@@ -314,12 +342,26 @@ export interface YoshiApiClient {
   readonly baseUrl: string;
   getHealth(signal?: AbortSignal): Promise<HealthResponse>;
   getPresets(signal?: AbortSignal): Promise<PresetsResponse>;
+  getMe(options?: {
+    readonly devToken?: string;
+    readonly signal?: AbortSignal;
+  }): Promise<AuthMeResponse>;
   listEpisodes(signal?: AbortSignal): Promise<ListEpisodesResponse>;
   createEpisode(
     input: CreateEpisodeRequest,
     options?: { readonly devToken?: string; readonly signal?: AbortSignal },
   ): Promise<EpisodeSummary>;
   getEpisode(id: string, signal?: AbortSignal): Promise<EpisodeDetail>;
+  patchEpisode(
+    id: string,
+    input: PatchEpisodeRequest,
+    options?: { readonly devToken?: string; readonly signal?: AbortSignal },
+  ): Promise<EpisodeSummary>;
+  getMixUrl(
+    id: string,
+    query: MixEpisodeQuery,
+    options?: { readonly devToken?: string; readonly signal?: AbortSignal },
+  ): Promise<MixUrlResponse>;
   deleteEpisode(
     id: string,
     options?: { readonly devToken?: string; readonly signal?: AbortSignal },
@@ -394,6 +436,26 @@ export function createApiClient(
         throw new YoshiApiError({
           kind: "contract",
           message: "プリセット応答が契約と一致しません",
+        });
+      }
+      return payload;
+    },
+
+    async getMe(reqOptions?: {
+      readonly devToken?: string;
+      readonly signal?: AbortSignal;
+    }): Promise<AuthMeResponse> {
+      const token = reqOptions?.devToken ?? options.getDevToken?.();
+      const authHeaders = buildAuthHeaders(token);
+      const payload = await requestJson("/api/me", {
+        method: "GET",
+        ...(Object.keys(authHeaders).length > 0 ? { headers: authHeaders } : {}),
+        ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+      });
+      if (!isAuthMeResponse(payload)) {
+        throw new YoshiApiError({
+          kind: "contract",
+          message: "認証・利用枠情報の形式が不正です",
         });
       }
       return payload;
@@ -476,6 +538,99 @@ export function createApiClient(
       return parsed;
     },
 
+    async patchEpisode(
+      id: string,
+      input: PatchEpisodeRequest,
+      reqOptions?: { readonly devToken?: string; readonly signal?: AbortSignal },
+    ): Promise<EpisodeSummary> {
+      const cleanId = id.trim();
+      if (!cleanId) {
+        throw new YoshiApiError({
+          kind: "validation",
+          message: "episodeId is required",
+        });
+      }
+      const validated = validatePatchEpisodeRequest(input);
+      if (!validated.ok) {
+        throw new YoshiApiError({
+          kind: "validation",
+          message: validated.error,
+        });
+      }
+      const token = reqOptions?.devToken ?? options.getDevToken?.();
+      const payload = await requestJson(
+        `/api/episodes/${encodeURIComponent(cleanId)}`,
+        {
+          method: "PATCH",
+          headers: {
+            "content-type": "application/json",
+            ...buildAuthHeaders(token),
+          },
+          body: JSON.stringify(validated.value),
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+        },
+      );
+      const parsed = parseCreateEpisodeResponse(payload);
+      if (!parsed) {
+        throw new YoshiApiError({
+          kind: "contract",
+          message: "エピソード更新応答の形式が不正です",
+        });
+      }
+      return parsed;
+    },
+
+    async getMixUrl(
+      id: string,
+      query: MixEpisodeQuery,
+      reqOptions?: { readonly devToken?: string; readonly signal?: AbortSignal },
+    ): Promise<MixUrlResponse> {
+      const cleanId = id.trim();
+      if (!cleanId) {
+        throw new YoshiApiError({
+          kind: "validation",
+          message: "episodeId is required",
+        });
+      }
+      if (!isAmbientId(query.ambient)) {
+        throw new YoshiApiError({
+          kind: "validation",
+          message: `Invalid ambient id: ${String(query.ambient)}`,
+        });
+      }
+      if (!isGainStep(query.gainStep)) {
+        throw new YoshiApiError({
+          kind: "validation",
+          message: `Invalid gainStep: ${String(query.gainStep)}`,
+        });
+      }
+      const downloadFlag = query.download === 1 ? 1 : 0;
+      const params = new URLSearchParams({
+        ambient: query.ambient,
+        gainStep: String(query.gainStep),
+        download: String(downloadFlag),
+      });
+      const token = reqOptions?.devToken ?? options.getDevToken?.();
+      const authHeaders = buildAuthHeaders(token);
+      const payload = await requestJson(
+        `/api/episodes/${encodeURIComponent(cleanId)}/mix-url?${params.toString()}`,
+        {
+          method: "GET",
+          ...(Object.keys(authHeaders).length > 0
+            ? { headers: authHeaders }
+            : {}),
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+        },
+      );
+      if (!isMixUrlResponse(payload)) {
+        throw new YoshiApiError({
+          kind: "contract",
+          message: "署名付き混音URL応答の形式が不正です",
+        });
+      }
+      return payload;
+    },
+
     async deleteEpisode(
       id: string,
       reqOptions?: { readonly devToken?: string; readonly signal?: AbortSignal },
@@ -516,7 +671,9 @@ export function createApiClient(
   };
 }
 
-export function formatEpisodeStageLabel(episode: Pick<EpisodeSummary, "status" | "progressDone" | "progressTotal">): string {
+export function formatEpisodeStageLabel(
+  episode: Pick<EpisodeSummary, "status" | "progressDone" | "progressTotal">,
+): string {
   switch (episode.status) {
     case "queued":
       return "待機中 (queued)";
@@ -524,7 +681,10 @@ export function formatEpisodeStageLabel(episode: Pick<EpisodeSummary, "status" |
       return "台本作成中 (scripting)";
     case "synthesizing": {
       if (episode.progressTotal > 0) {
-        const done = Math.min(episode.progressTotal, Math.max(0, episode.progressDone));
+        const done = Math.min(
+          episode.progressTotal,
+          Math.max(0, episode.progressDone),
+        );
         return `音声合成中 (${done}/${episode.progressTotal})`;
       }
       return "音声合成中 (synthesizing)";

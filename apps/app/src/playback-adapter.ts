@@ -6,8 +6,10 @@ import {
   gainStepToLinear,
   isAmbientTrackId,
   type AmbientId,
+  type EpisodeDetail,
   type EpisodeSummary,
   type GainStep,
+  type MixEpisodeQuery,
   type SleepTimerMinutes,
 } from "@yoshiyoshi/shared";
 import {
@@ -32,6 +34,7 @@ import {
   buildAmbientAudioUrl,
   buildMixEpisodeUrl,
   buildVoiceAudioUrl,
+  resolveServerMediaUrl,
 } from "./api";
 import {
   SLEEP_FADE_WINDOW_MS,
@@ -104,6 +107,17 @@ export interface PlaybackAdapterOptions {
   readonly openExternalUrl?: (url: string) => Promise<OpenUrlResult>;
   readonly hostBridge?: HostBridgeLike;
   readonly now?: () => number;
+  /** Renews an expired signed voice `audioUrl` via `GET /api/episodes/:id`. */
+  readonly renewVoiceEpisode?: (
+    episodeId: string,
+  ) => Promise<EpisodeSummary | EpisodeDetail>;
+  /** Issues a long-lived signed `/mix` stream or download URL for `private` episodes. */
+  readonly resolveSignedMixUrl?: (
+    episodeId: string,
+    query: MixEpisodeQuery,
+  ) => Promise<string>;
+  /** Notifies outer state when `renewVoiceEpisode` returns a refreshed `EpisodeSummary`. */
+  readonly onEpisodeRenewed?: (episode: EpisodeSummary) => void;
 }
 
 export interface ExportMp3Result {
@@ -166,10 +180,12 @@ export class PlaybackAdapter {
   readonly statusNotice: Accessor<string | null>;
   readonly webCapabilities: Accessor<WebAudioCapabilities>;
 
-  private readonly episodeSig: Signal<EpisodeSummary | null> = signal<EpisodeSummary | null>(null);
+  private readonly episodeSig: Signal<EpisodeSummary | null> =
+    signal<EpisodeSummary | null>(null);
   private readonly engineModeSig: Signal<PlaybackEngineMode>;
   private readonly fallbackReasonSig: Signal<PlaybackFallbackReason>;
-  private readonly statusSig: Signal<PlaybackLifecycleStatus> = signal<PlaybackLifecycleStatus>("idle");
+  private readonly statusSig: Signal<PlaybackLifecycleStatus> =
+    signal<PlaybackLifecycleStatus>("idle");
   private readonly bufferingSig: Signal<boolean> = signal(false);
   private readonly currentTimeSecSig: Signal<number> = signal(0);
   private readonly durationSecSig: Signal<number> = signal(0);
@@ -196,6 +212,14 @@ export class PlaybackAdapter {
   private readonly openExternalUrl: (url: string) => Promise<OpenUrlResult>;
   private readonly hostBridge: HostBridgeLike;
   private readonly now: () => number;
+  private readonly renewVoiceEpisode?: (
+    episodeId: string,
+  ) => Promise<EpisodeSummary | EpisodeDetail>;
+  private readonly resolveSignedMixUrl?: (
+    episodeId: string,
+    query: MixEpisodeQuery,
+  ) => Promise<string>;
+  private readonly onEpisodeRenewed?: (episode: EpisodeSummary) => void;
 
   private voicePlayer: AudioPlayerLike | null = null;
   private voicePlayerCleanups: (() => void)[] = [];
@@ -204,6 +228,11 @@ export class PlaybackAdapter {
   private mixPlayer: AudioPlayerLike | null = null;
   private mixPlayerCleanups: (() => void)[] = [];
   private hostActionCleanup: (() => void) | null = null;
+
+  private readonly signedMixUrlCache = new Map<string, string>();
+  private urlRenewalAttempts = 0;
+  private urlRenewalBaselineSec: number | null = null;
+  private urlRenewalInFlight = false;
 
   private voiceEnded = false;
   private voiceMetadataLoaded = false;
@@ -225,6 +254,9 @@ export class PlaybackAdapter {
     this.openExternalUrl = options.openExternalUrl ?? openUrl;
     this.hostBridge = options.hostBridge ?? host;
     this.now = options.now ?? (() => Date.now());
+    this.renewVoiceEpisode = options.renewVoiceEpisode;
+    this.resolveSignedMixUrl = options.resolveSignedMixUrl;
+    this.onEpisodeRenewed = options.onEpisodeRenewed;
 
     const initialStep = options.initialGainStep ?? DEFAULT_GAIN_STEP;
     const initialMode = options.initialEngineMode ?? "dual";
@@ -233,7 +265,9 @@ export class PlaybackAdapter {
       initialMode === "single_mix" ? "manual" : "none",
     );
     this.voiceVolumeSig = signal(clampUnit(options.initialVoiceVolume ?? 1));
-    this.ambientSig = signal<AmbientId>(options.initialAmbient ?? "night_breeze");
+    this.ambientSig = signal<AmbientId>(
+      options.initialAmbient ?? "night_breeze",
+    );
     this.ambientGainStepSig = signal<GainStep>(initialStep);
     this.ambientVolumeSig = signal(gainStepToLinear(initialStep));
     this.sleepTimerMinutesSig = signal<SleepTimerMinutes>(
@@ -306,8 +340,20 @@ export class PlaybackAdapter {
               volumeReadOnly: true,
             });
             if (this.engineModeSig() === "dual") {
-              this.degradeToSingleMix("readonly_volume", this.isActivelyPlaying());
+              this.degradeToSingleMix(
+                "readonly_volume",
+                this.isActivelyPlaying(),
+              );
             }
+          } else if (action === "stream_error") {
+            this.handlePrimaryTrackError({
+              code:
+                typeof payload.code === "string" ? payload.code : "network",
+              message:
+                typeof payload.message === "string"
+                  ? payload.message
+                  : "Audio stream error",
+            });
           }
         },
       );
@@ -327,7 +373,10 @@ export class PlaybackAdapter {
             !caps.gainBridge &&
             this.engineModeSig() === "dual"
           ) {
-            this.degradeToSingleMix("readonly_volume", this.isActivelyPlaying());
+            this.degradeToSingleMix(
+              "readonly_volume",
+              this.isActivelyPlaying(),
+            );
           }
         })
         .catch(() => {
@@ -355,6 +404,47 @@ export class PlaybackAdapter {
     );
   }
 
+  private buildMixCacheKey(episodeId: string, query: MixEpisodeQuery): string {
+    const dl = query.download === 1 ? 1 : 0;
+    return `${episodeId}:${query.ambient}:${query.gainStep}:${dl}`;
+  }
+
+  private async obtainMixUrl(
+    episode: EpisodeSummary,
+    query: MixEpisodeQuery,
+    options?: { readonly forceRefresh?: boolean },
+  ): Promise<string> {
+    const normalizedQuery: MixEpisodeQuery = {
+      ambient: query.ambient,
+      gainStep: query.gainStep,
+      download: query.download === 1 ? 1 : 0,
+    };
+
+    if (
+      episode.visibility === "private" &&
+      this.resolveSignedMixUrl !== undefined
+    ) {
+      const cacheKey = this.buildMixCacheKey(episode.id, normalizedQuery);
+      if (!options?.forceRefresh) {
+        const cached = this.signedMixUrlCache.get(cacheKey);
+        if (cached) {
+          return cached;
+        }
+      }
+      const rawSigned = await this.resolveSignedMixUrl(
+        episode.id,
+        normalizedQuery,
+      );
+      const resolved =
+        resolveServerMediaUrl(rawSigned, this.baseUrl) ??
+        buildMixEpisodeUrl(episode.id, normalizedQuery, this.baseUrl);
+      this.signedMixUrlCache.set(cacheKey, resolved);
+      return resolved;
+    }
+
+    return buildMixEpisodeUrl(episode.id, normalizedQuery, this.baseUrl);
+  }
+
   loadEpisode(
     episode: EpisodeSummary,
     overrides?: {
@@ -365,6 +455,10 @@ export class PlaybackAdapter {
     this.generationCounter += 1;
     this.stopTimerTick();
     this.disposeAllPlayers();
+    this.signedMixUrlCache.clear();
+    this.urlRenewalAttempts = 0;
+    this.urlRenewalBaselineSec = null;
+    this.urlRenewalInFlight = false;
     this.voiceEnded = false;
     this.voiceMetadataLoaded = false;
     this.mixMetadataLoaded = false;
@@ -410,6 +504,10 @@ export class PlaybackAdapter {
     this.generationCounter += 1;
     this.stopTimerTick();
     this.disposeAllPlayers();
+    this.signedMixUrlCache.clear();
+    this.urlRenewalAttempts = 0;
+    this.urlRenewalBaselineSec = null;
+    this.urlRenewalInFlight = false;
     this.voiceEnded = false;
     this.voiceMetadataLoaded = false;
     this.mixMetadataLoaded = false;
@@ -437,8 +535,9 @@ export class PlaybackAdapter {
   /**
    * Starts or resumes playback.
    * IMPORTANT: Every `AudioPlayer` instantiation and `.play()` invocation runs
-   * synchronously before any `await` so mobile/desktop browsers treat both
-   * tracks as triggered inside the exact same user tap gesture.
+   * synchronously before any `await` in dual-track mode (and when mix URL is ready)
+   * so mobile/desktop browsers treat both tracks as triggered inside the exact
+   * same user tap gesture.
    */
   async play(): Promise<void> {
     if (this.disposed) return;
@@ -504,8 +603,15 @@ export class PlaybackAdapter {
       this.voicePlayer.volume = targetVoiceVol;
     }
 
-    if (shouldPlayAmbient && !this.ambientPlayer && isAmbientTrackId(ambientId)) {
-      this.ambientPlayer = this.createAmbientPlayer(ambientId, targetAmbientVol);
+    if (
+      shouldPlayAmbient &&
+      !this.ambientPlayer &&
+      isAmbientTrackId(ambientId)
+    ) {
+      this.ambientPlayer = this.createAmbientPlayer(
+        ambientId,
+        targetAmbientVol,
+      );
     } else if (this.ambientPlayer) {
       this.ambientPlayer.volume = targetAmbientVol;
     }
@@ -542,10 +648,22 @@ export class PlaybackAdapter {
       return;
     }
 
-    if (voiceOutcome.status === "fulfilled" && ambientOutcome.status === "fulfilled") {
+    if (
+      voiceOutcome.status === "fulfilled" &&
+      ambientOutcome.status === "fulfilled"
+    ) {
       this.statusSig.set(this.voiceEnded ? "ambient_tail" : "playing");
       this.syncMediaSession("playing");
       return;
+    }
+
+    // If voice track rejected with a 403 / network signature error, renew once rather than misclassifying as dual_conflict!
+    if (voiceOutcome.status === "rejected") {
+      const normalizedErr = this.normalizePlayRejection(voiceOutcome.reason);
+      if (this.canAttemptUrlRenewal(normalizedErr)) {
+        await this.attemptOneTimeUrlRenewal(normalizedErr);
+        return;
+      }
     }
 
     // If dual-track concurrency caused one track to reject while two tracks were active,
@@ -553,7 +671,8 @@ export class PlaybackAdapter {
     const hadTwoTracks = Boolean(!this.voiceEnded && shouldPlayAmbient);
     if (
       hadTwoTracks &&
-      (voiceOutcome.status === "fulfilled" || ambientOutcome.status === "fulfilled")
+      (voiceOutcome.status === "fulfilled" ||
+        ambientOutcome.status === "fulfilled")
     ) {
       this.degradeToSingleMix("dual_conflict", true);
       return;
@@ -575,8 +694,6 @@ export class PlaybackAdapter {
     const fade = this.fadeMultiplierSig();
     const ambientId = this.ambientSig();
 
-    // If voice already finished and ambient tail is active, only 1 AudioPlayer is needed,
-    // except on read-only volume devices where bare ambient cannot be attenuated safely.
     if (this.voiceEnded) {
       if (
         !isAmbientTrackId(ambientId) ||
@@ -615,7 +732,44 @@ export class PlaybackAdapter {
       if (resumeSec > 0) {
         this.pendingMixSeekSec = resumeSec;
       }
-      this.mixPlayer = this.createMixPlayer(episode, mixVol);
+
+      const mixQuery: MixEpisodeQuery = {
+        ambient: ambientId,
+        gainStep: this.ambientGainStepSig(),
+        download: 0,
+      };
+
+      let resolvedMixSrc: string | null = null;
+      if (
+        episode.visibility === "private" &&
+        this.resolveSignedMixUrl !== undefined
+      ) {
+        const cached = this.signedMixUrlCache.get(
+          this.buildMixCacheKey(episode.id, mixQuery),
+        );
+        if (cached) {
+          resolvedMixSrc = cached;
+        } else {
+          this.statusSig.set("loading");
+          try {
+            resolvedMixSrc = await this.obtainMixUrl(episode, mixQuery);
+          } catch (err) {
+            if (!this.disposed && gen === this.generationCounter) {
+              this.handleFatalPlayRejection(err);
+            }
+            return;
+          }
+          if (this.disposed || gen !== this.generationCounter) {
+            return;
+          }
+        }
+      }
+
+      this.mixPlayer = this.createMixPlayer(
+        episode,
+        mixVol,
+        resolvedMixSrc ?? undefined,
+      );
       if (resumeSec > 0) {
         try {
           this.mixPlayer.seek(resumeSec);
@@ -636,6 +790,11 @@ export class PlaybackAdapter {
       }
     } catch (err) {
       if (!this.disposed && gen === this.generationCounter) {
+        const normalizedErr = this.normalizePlayRejection(err);
+        if (this.canAttemptUrlRenewal(normalizedErr)) {
+          await this.attemptOneTimeUrlRenewal(normalizedErr);
+          return;
+        }
         this.handleFatalPlayRejection(err);
       }
     }
@@ -650,7 +809,9 @@ export class PlaybackAdapter {
     if (expectedVolume > 0.92) return false;
     try {
       const observed = player.volume;
-      return Number.isFinite(observed) && Math.abs(observed - expectedVolume) > 0.08;
+      return (
+        Number.isFinite(observed) && Math.abs(observed - expectedVolume) > 0.08
+      );
     } catch {
       return true;
     }
@@ -659,7 +820,11 @@ export class PlaybackAdapter {
   pause(): void {
     if (this.disposed) return;
     const status = this.statusSig();
-    if (status !== "playing" && status !== "ambient_tail" && status !== "loading") {
+    if (
+      status !== "playing" &&
+      status !== "ambient_tail" &&
+      status !== "loading"
+    ) {
       return;
     }
     this.generationCounter += 1;
@@ -815,7 +980,10 @@ export class PlaybackAdapter {
 
     // Re-evaluate 60-minute unattended ambient safety timer when sleepTimerMinutes === 0.
     if (this.sleepTimerMinutesSig() === 0) {
-      const nextAutoStop = resolveEffectiveAutoStopMs(0, nextAmbient !== "none");
+      const nextAutoStop = resolveEffectiveAutoStopMs(
+        0,
+        nextAmbient !== "none",
+      );
       if (nextAutoStop === null) {
         this.timerDeadlineMs = null;
         this.pausedRemainingMs = null;
@@ -845,7 +1013,7 @@ export class PlaybackAdapter {
         return;
       }
       this.reloadSingleMixStream(
-        `環境音を切り替え、混音ストリームを再読み込みしました`,
+        "環境音を切り替え、混音ストリームを再読み込みしました",
         wasPlaying,
       );
       return;
@@ -860,7 +1028,11 @@ export class PlaybackAdapter {
       return;
     }
 
-    if (wasPlaying && this.ambientVolumeSig() > 0 && isAmbientTrackId(nextAmbient)) {
+    if (
+      wasPlaying &&
+      this.ambientVolumeSig() > 0 &&
+      isAmbientTrackId(nextAmbient)
+    ) {
       const effectiveVol = clampUnit(
         this.ambientVolumeSig() * this.fadeMultiplierSig(),
       );
@@ -937,8 +1109,13 @@ export class PlaybackAdapter {
           this.finishPlaybackNaturally();
         }
       } else if (this.ambientPlayer) {
-        this.ambientPlayer.volume = clampUnit(linear * this.fadeMultiplierSig());
-      } else if (this.isActivelyPlaying() && isAmbientTrackId(this.ambientSig())) {
+        this.ambientPlayer.volume = clampUnit(
+          linear * this.fadeMultiplierSig(),
+        );
+      } else if (
+        this.isActivelyPlaying() &&
+        isAmbientTrackId(this.ambientSig())
+      ) {
         const amb = this.ambientSig();
         if (isAmbientTrackId(amb)) {
           this.ambientPlayer = this.createAmbientPlayer(
@@ -963,7 +1140,9 @@ export class PlaybackAdapter {
       if (step === 0) {
         this.finishPlaybackNaturally();
       } else if (this.ambientPlayer) {
-        this.ambientPlayer.volume = clampUnit(linear * this.fadeMultiplierSig());
+        this.ambientPlayer.volume = clampUnit(
+          linear * this.fadeMultiplierSig(),
+        );
       }
       return;
     }
@@ -1035,20 +1214,28 @@ export class PlaybackAdapter {
   buildExportUrl(): string | null {
     const episode = this.episodeSig();
     if (!episode) return null;
-    return buildMixEpisodeUrl(
-      episode.id,
-      {
-        ambient: this.ambientSig(),
-        gainStep: this.ambientGainStepSig(),
-        download: 1,
-      },
-      this.baseUrl,
+    const query: MixEpisodeQuery = {
+      ambient: this.ambientSig(),
+      gainStep: this.ambientGainStepSig(),
+      download: 1,
+    };
+    const cached = this.signedMixUrlCache.get(
+      this.buildMixCacheKey(episode.id, query),
     );
+    if (cached) {
+      return cached;
+    }
+    return buildMixEpisodeUrl(episode.id, query, this.baseUrl);
   }
 
   async exportMixMp3(): Promise<ExportMp3Result | null> {
-    const url = this.buildExportUrl();
-    if (!url) return null;
+    const episode = this.episodeSig();
+    if (!episode) return null;
+    const url = await this.obtainMixUrl(episode, {
+      ambient: this.ambientSig(),
+      gainStep: this.ambientGainStepSig(),
+      download: 1,
+    });
     const result = await this.openExternalUrl(url);
     return {
       url,
@@ -1072,7 +1259,10 @@ export class PlaybackAdapter {
     }
 
     this.sleepRemainingMsSig.set(remaining);
-    const nextFade = computeSleepFadeMultiplier(remaining, SLEEP_FADE_WINDOW_MS);
+    const nextFade = computeSleepFadeMultiplier(
+      remaining,
+      SLEEP_FADE_WINDOW_MS,
+    );
     this.applyFadeMultiplier(nextFade);
   }
 
@@ -1206,6 +1396,204 @@ export class PlaybackAdapter {
     }
   }
 
+  private isUrlRenewalEligibleError(err: AudioErrorInfo): boolean {
+    const code = err.code.toLowerCase();
+    if (
+      code === "not-allowed" ||
+      code === "unavailable" ||
+      code === "quota-exceeded"
+    ) {
+      return false;
+    }
+    if (
+      code === "network" ||
+      code === "403" ||
+      code === "forbidden" ||
+      code === "not-supported" ||
+      code === "decode"
+    ) {
+      return true;
+    }
+    return /403|forbidden|expired|signature|network/i.test(
+      `${err.code} ${err.message}`,
+    );
+  }
+
+  private canAttemptUrlRenewal(err: AudioErrorInfo): boolean {
+    if (this.disposed || this.urlRenewalInFlight) {
+      return false;
+    }
+    if (this.urlRenewalAttempts >= 1) {
+      return false;
+    }
+    const episode = this.episodeSig();
+    if (!episode) {
+      return false;
+    }
+    if (!this.isUrlRenewalEligibleError(err)) {
+      return false;
+    }
+    if (this.engineModeSig() === "dual") {
+      return this.renewVoiceEpisode !== undefined;
+    }
+    return (
+      this.resolveSignedMixUrl !== undefined ||
+      this.renewVoiceEpisode !== undefined
+    );
+  }
+
+  private markUrlRenewalConfirmedIfProgressed(currentTimeSec: number): void {
+    if (this.urlRenewalInFlight || this.urlRenewalBaselineSec === null) {
+      return;
+    }
+    if (currentTimeSec >= this.urlRenewalBaselineSec + 1) {
+      this.urlRenewalAttempts = 0;
+      this.urlRenewalBaselineSec = null;
+    }
+  }
+
+  private async attemptOneTimeUrlRenewal(
+    triggerError: AudioErrorInfo,
+  ): Promise<void> {
+    const episode = this.episodeSig();
+    if (!episode) return;
+
+    this.urlRenewalAttempts += 1;
+    this.urlRenewalInFlight = true;
+    const resumeSec = this.currentTimeSecSig();
+    this.urlRenewalBaselineSec = resumeSec;
+    const gen = ++this.generationCounter;
+
+    batch(() => {
+      this.bufferingSig.set(true);
+      this.errorMessageSig.set(null);
+      this.statusNoticeSig.set(
+        "署名付きURLを再取得し、元の位置から再生を再開しています...",
+      );
+      this.statusSig.set("loading");
+    });
+
+    if (this.engineModeSig() === "dual") {
+      this.disposeVoicePlayer();
+      try {
+        const refreshed = await this.renewVoiceEpisode!(episode.id);
+        if (this.disposed || gen !== this.generationCounter) {
+          this.urlRenewalAttempts = Math.max(0, this.urlRenewalAttempts - 1);
+          return;
+        }
+        this.episodeSig.set(refreshed);
+        this.onEpisodeRenewed?.(refreshed);
+
+        this.pendingVoiceSeekSec = resumeSec > 0 ? resumeSec : null;
+        const targetVoiceVol = clampUnit(
+          this.voiceVolumeSig() * this.fadeMultiplierSig(),
+        );
+        this.voicePlayer = this.createVoicePlayer(refreshed, targetVoiceVol);
+        if (resumeSec > 0) {
+          try {
+            this.voicePlayer.seek(resumeSec);
+          } catch {}
+        }
+        await this.voicePlayer.play();
+        if (this.disposed || gen !== this.generationCounter) {
+          return;
+        }
+        batch(() => {
+          this.bufferingSig.set(false);
+          this.statusNoticeSig.set(
+            "音声URLを自動更新し、元の位置から再生を再開しました",
+          );
+          this.statusSig.set("playing");
+        });
+        this.syncMediaSession("playing");
+      } catch {
+        if (!this.disposed && gen === this.generationCounter) {
+          this.handlePlayerError(triggerError);
+        }
+      } finally {
+        this.urlRenewalInFlight = false;
+      }
+      return;
+    }
+
+    // `single_mix` mode renewal
+    this.disposeMixPlayer();
+    const mixQuery: MixEpisodeQuery = {
+      ambient: this.ambientSig(),
+      gainStep: this.ambientGainStepSig(),
+      download: 0,
+    };
+    this.signedMixUrlCache.delete(this.buildMixCacheKey(episode.id, mixQuery));
+
+    try {
+      let freshSrc: string;
+      let targetEpisode = episode;
+      if (this.resolveSignedMixUrl !== undefined) {
+        freshSrc = await this.obtainMixUrl(episode, mixQuery, {
+          forceRefresh: true,
+        });
+      } else {
+        const refreshed = await this.renewVoiceEpisode!(episode.id);
+        if (this.disposed || gen !== this.generationCounter) {
+          return;
+        }
+        targetEpisode = refreshed;
+        this.episodeSig.set(refreshed);
+        this.onEpisodeRenewed?.(refreshed);
+        freshSrc = buildMixEpisodeUrl(refreshed.id, mixQuery, this.baseUrl);
+      }
+
+      if (this.disposed || gen !== this.generationCounter) {
+        this.urlRenewalAttempts = Math.max(0, this.urlRenewalAttempts - 1);
+        return;
+      }
+
+      this.pendingMixSeekSec = resumeSec > 0 ? resumeSec : null;
+      const mixVol = clampUnit(this.fadeMultiplierSig());
+      this.mixPlayer = this.createMixPlayer(targetEpisode, mixVol, freshSrc);
+      if (resumeSec > 0) {
+        try {
+          this.mixPlayer.seek(resumeSec);
+        } catch {}
+      }
+      await this.mixPlayer.play();
+      if (this.disposed || gen !== this.generationCounter) {
+        this.urlRenewalAttempts = Math.max(0, this.urlRenewalAttempts - 1);
+        return;
+      }
+      batch(() => {
+        this.bufferingSig.set(false);
+        this.statusNoticeSig.set(
+          "混音URLを自動更新し、元の位置から再生を再開しました",
+        );
+        this.statusSig.set("playing");
+      });
+      this.syncMediaSession("playing");
+    } catch {
+      if (!this.disposed && gen === this.generationCounter) {
+        this.handlePlayerError(triggerError);
+      }
+    } finally {
+      this.urlRenewalInFlight = false;
+    }
+  }
+
+  private handlePrimaryTrackError(err: AudioErrorInfo): void {
+    if (this.canAttemptUrlRenewal(err)) {
+      void this.attemptOneTimeUrlRenewal(err);
+      return;
+    }
+    if (
+      this.ambientPlayer &&
+      this.engineModeSig() === "dual" &&
+      !this.isUrlRenewalEligibleError(err)
+    ) {
+      this.degradeToSingleMix("dual_conflict", this.isActivelyPlaying());
+      return;
+    }
+    this.handlePlayerError(err);
+  }
+
   private createVoicePlayer(
     episode: EpisodeSummary,
     initialVolume: number,
@@ -1252,6 +1640,7 @@ export class PlaybackAdapter {
         }
         if (Number.isFinite(prog.currentTime) && prog.currentTime >= 0) {
           this.currentTimeSecSig.set(prog.currentTime);
+          this.markUrlRenewalConfirmedIfProgressed(prog.currentTime);
         }
         if (Number.isFinite(prog.duration) && prog.duration > 0) {
           this.durationSecSig.set(prog.duration);
@@ -1277,11 +1666,7 @@ export class PlaybackAdapter {
     cleanups.push(
       player.on("error", (err) => {
         if (this.voicePlayer !== player) return;
-        if (this.ambientPlayer && this.engineModeSig() === "dual") {
-          this.degradeToSingleMix("dual_conflict", this.isActivelyPlaying());
-          return;
-        }
-        this.handlePlayerError(err);
+        this.handlePrimaryTrackError(err);
       }),
     );
 
@@ -1324,17 +1709,20 @@ export class PlaybackAdapter {
   private createMixPlayer(
     episode: EpisodeSummary,
     initialVolume: number,
+    explicitSrc?: string,
   ): AudioPlayerLike {
     this.mixMetadataLoaded = false;
-    const src = buildMixEpisodeUrl(
-      episode.id,
-      {
-        ambient: this.ambientSig(),
-        gainStep: this.ambientGainStepSig(),
-        download: 0,
-      },
-      this.baseUrl,
-    );
+    const src =
+      explicitSrc ??
+      buildMixEpisodeUrl(
+        episode.id,
+        {
+          ambient: this.ambientSig(),
+          gainStep: this.ambientGainStepSig(),
+          download: 0,
+        },
+        this.baseUrl,
+      );
     const player = this.createAudioPlayer(src, {
       volume: initialVolume,
       loop: false,
@@ -1372,6 +1760,7 @@ export class PlaybackAdapter {
         }
         if (Number.isFinite(prog.currentTime) && prog.currentTime >= 0) {
           this.currentTimeSecSig.set(prog.currentTime);
+          this.markUrlRenewalConfirmedIfProgressed(prog.currentTime);
         }
         if (Number.isFinite(prog.duration) && prog.duration > 0) {
           this.durationSecSig.set(prog.duration);
@@ -1397,7 +1786,7 @@ export class PlaybackAdapter {
     cleanups.push(
       player.on("error", (err) => {
         if (this.mixPlayer !== player) return;
-        this.handlePlayerError(err);
+        this.handlePrimaryTrackError(err);
       }),
     );
 
@@ -1488,6 +1877,12 @@ export class PlaybackAdapter {
     batch(() => {
       this.fadeMultiplierSig.set(1);
       this.bufferingSig.set(false);
+      this.sleepRemainingMsSig.set(
+        resolveEffectiveAutoStopMs(
+          this.sleepTimerMinutesSig(),
+          this.ambientSig() !== "none",
+        ),
+      );
       this.statusNoticeSig.set(null);
       this.errorMessageSig.set(null);
       this.statusSig.set("ended");
@@ -1504,28 +1899,37 @@ export class PlaybackAdapter {
         : err.code === "network"
           ? "音声ストリームの取得に失敗しました。サーバー接続をご確認ください"
           : `音声再生エラー (${err.code}): ${err.message}`;
+    this.statusNoticeSig.set(null);
     this.errorMessageSig.set(label);
     this.statusSig.set("error");
     this.syncMediaSession("paused");
   }
 
-  private handleFatalPlayRejection(reason: unknown): void {
+  private normalizePlayRejection(reason: unknown): AudioErrorInfo {
     if (isRecord(reason) && typeof reason.code === "string") {
-      this.handlePlayerError({
+      return {
         code: reason.code,
         message: typeof reason.message === "string" ? reason.message : "",
-      });
-      return;
+      };
     }
-    const msg = reason instanceof Error ? reason.message : String(reason ?? "playback failed");
+    const msg =
+      reason instanceof Error
+        ? reason.message
+        : String(reason ?? "playback failed");
     const isNotAllowed = /not-allowed|NotAllowedError/i.test(msg);
-    this.handlePlayerError({
+    return {
       code: isNotAllowed ? "not-allowed" : "failed",
       message: msg,
-    });
+    };
   }
 
-  private syncMediaSession(playbackState: "playing" | "paused" | "none"): void {
+  private handleFatalPlayRejection(reason: unknown): void {
+    this.handlePlayerError(this.normalizePlayRejection(reason));
+  }
+
+  private syncMediaSession(
+    playbackState: "playing" | "paused" | "none",
+  ): void {
     try {
       if (!this.hostBridge.available()) return;
       const ep = this.episodeSig();

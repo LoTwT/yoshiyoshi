@@ -7,6 +7,7 @@ import type {
   AudioProgress,
 } from "nsh";
 import { expect, test } from "nsh/test";
+import { buildVoiceAudioUrl, resolveServerMediaUrl } from "./src/api";
 import {
   PlaybackAdapter,
   type AudioPlayerLike,
@@ -1025,4 +1026,180 @@ test("Storage preferences enforce < 4 KiB ceiling and sanitize malformed fields"
   );
   const fallbackFromOversized = await loadPreferences(memStorage);
   expect(fallbackFromOversized).toEqual(DEFAULT_USER_PREFERENCES);
+});
+
+test("buildVoiceAudioUrl rejects protocol-relative //... URLs and finishPlaybackNaturally resets sleepRemainingMs", async () => {
+  expect(
+    resolveServerMediaUrl("//evil.example.com/hijack.mp3"),
+  ).toBeNull();
+  expect(
+    buildVoiceAudioUrl({
+      id: "ep_proto_rel",
+      audioUrl: "//evil.example.com/hijack.mp3",
+    }),
+  ).toBe("http://127.0.0.1:8787/api/audio/ep_proto_rel");
+  expect(
+    buildVoiceAudioUrl({
+      id: "ep_signed_ok",
+      audioUrl: "/api/audio/ep_signed_ok?exp=1900000000&sig=valid_sig",
+    }),
+  ).toBe(
+    "http://127.0.0.1:8787/api/audio/ep_signed_ok?exp=1900000000&sig=valid_sig",
+  );
+
+  // When voice ends with ambient="none" and sleepTimerMinutes=15, finishPlaybackNaturally must reset sleepRemainingMs to full 15m
+  let fakeNow = 50_000;
+  const players: FakeAudioPlayer[] = [];
+  const adapter = new PlaybackAdapter({
+    now: () => fakeNow,
+    initialSleepTimerMinutes: 15,
+    initialAmbient: "none",
+    createAudioPlayer: (src, opts) => {
+      const p = new FakeAudioPlayer(src, opts);
+      players.push(p);
+      return p;
+    },
+  });
+
+  adapter.loadEpisode(SAMPLE_EPISODE, { ambient: "none" });
+  expect(adapter.sleepRemainingMs()).toBe(15 * 60_000);
+  await adapter.play();
+  fakeNow += 3 * 60_000;
+  adapter.evaluateSleepTimerNow();
+  expect(adapter.sleepRemainingMs()).toBe(12 * 60_000);
+
+  // Voice ends naturally (no ambient bed to continue) -> sleepRemainingMs resets cleanly to 15 * 60_000!
+  players[0]!.emitEnd();
+  expect(adapter.status()).toBe("ended");
+  expect(adapter.sleepRemainingMs()).toBe(15 * 60_000);
+  adapter.dispose();
+});
+
+test("PlaybackAdapter uses signed /mix-url for private episodes and auto-renews once on 403/network error with seek restoration (no infinite loop)", async () => {
+  // 1) Dual-track mode: voicePlayer hits 403/network error at 84s -> calls renewVoiceEpisode once, opens new signed URL, seeks to 84s, and stops if 2nd error occurs
+  const dualPlayers: FakeAudioPlayer[] = [];
+  let renewCalls = 0;
+  const renewedSummaries: string[] = [];
+
+  const dualAdapter = new PlaybackAdapter({
+    initialAmbient: "rain",
+    initialGainStep: 40,
+    renewVoiceEpisode: async (episodeId) => {
+      renewCalls += 1;
+      return {
+        ...SAMPLE_EPISODE,
+        id: episodeId,
+        audioUrl: `/api/audio/${episodeId}?exp=1999999999&sig=renewed_sig_${renewCalls}`,
+      };
+    },
+    onEpisodeRenewed: (ep) => {
+      if (ep.audioUrl) renewedSummaries.push(ep.audioUrl);
+    },
+    createAudioPlayer: (src, opts) => {
+      const p = new FakeAudioPlayer(src, opts, { ignorePreLoadSeek: true });
+      dualPlayers.push(p);
+      return p;
+    },
+  });
+
+  dualAdapter.loadEpisode({
+    ...SAMPLE_EPISODE,
+    audioUrl: "/api/audio/ep_unit_01?exp=1000&sig=expired_sig",
+  });
+  await dualAdapter.play();
+  expect(dualPlayers).toHaveLength(2); // voice + rain ambient
+  const initialVoice = dualPlayers[0]!;
+  initialVoice.emitLoad(180);
+  initialVoice.emitProgress(84, 180);
+  expect(dualAdapter.currentTimeSec()).toBe(84);
+
+  // Trigger HTTP 403 / network error on voice track
+  initialVoice.emitError({ code: "network", message: "HTTP 403 Forbidden" });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(renewCalls).toBe(1);
+  expect(renewedSummaries).toEqual([
+    "/api/audio/ep_unit_01?exp=1999999999&sig=renewed_sig_1",
+  ]);
+  expect(dualPlayers).toHaveLength(3);
+  const renewedVoice = dualPlayers[2]!;
+  expect(renewedVoice.src).toBe(
+    "http://127.0.0.1:8787/api/audio/ep_unit_01?exp=1999999999&sig=renewed_sig_1",
+  );
+  expect(renewedVoice.playCalls).toBe(1);
+
+  // When renewed voice track emits `load`, pendingVoiceSeekSec restores exact 84s position!
+  renewedVoice.emitLoad(180);
+  expect(renewedVoice.currentTime).toBe(84);
+  expect(dualAdapter.currentTimeSec()).toBe(84);
+  expect(dualAdapter.status()).toBe("playing");
+
+  // Anti-infinite-retry: if renewedVoice immediately fails BEFORE playing forward >= 1s, must NOT call renewVoiceEpisode again!
+  renewedVoice.emitError({ code: "403", message: "Still 403 Forbidden" });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(renewCalls).toBe(1);
+  expect(dualAdapter.status()).toBe("error");
+  expect(dualAdapter.errorMessage()).toContain("403");
+  dualAdapter.dispose();
+
+  // 2) Single-track /mix mode + exportMixMp3: private episodes request signed URLs via resolveSignedMixUrl and renew once on 403
+  const mixPlayers: FakeAudioPlayer[] = [];
+  let mixSignCalls = 0;
+  let exportedUrls: string[] = [];
+
+  const singleMixAdapter = new PlaybackAdapter({
+    initialEngineMode: "single_mix",
+    initialAmbient: "fireplace",
+    initialGainStep: 60,
+    resolveSignedMixUrl: async (episodeId, query) => {
+      mixSignCalls += 1;
+      return `/api/episodes/${episodeId}/mix?ambient=${query.ambient}&gainStep=${query.gainStep}&download=${query.download ?? 0}&exp=1999999999&sig=mix_sig_${mixSignCalls}`;
+    },
+    openExternalUrl: async (url) => {
+      exportedUrls.push(url);
+      return { opened: true };
+    },
+    createAudioPlayer: (src, opts) => {
+      const p = new FakeAudioPlayer(src, opts);
+      mixPlayers.push(p);
+      return p;
+    },
+  });
+
+  singleMixAdapter.loadEpisode(SAMPLE_EPISODE, {
+    ambient: "fireplace",
+    gainStep: 60,
+  });
+  await singleMixAdapter.play();
+  expect(mixSignCalls).toBe(1);
+  expect(mixPlayers[0]!.src).toBe(
+    "http://127.0.0.1:8787/api/episodes/ep_unit_01/mix?ambient=fireplace&gainStep=60&download=0&exp=1999999999&sig=mix_sig_1",
+  );
+
+  mixPlayers[0]!.emitLoad(180);
+  mixPlayers[0]!.emitProgress(63, 180);
+
+  // Mid-stream 403 error in single_mix -> fetches fresh signed mix-url and seeks back to 63s
+  mixPlayers[0]!.emitError({ code: "403", message: "Expired mix signature" });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(mixSignCalls).toBe(2);
+  expect(mixPlayers).toHaveLength(2);
+  expect(mixPlayers[1]!.src).toContain("sig=mix_sig_2");
+  expect(mixPlayers[1]!.currentTime).toBe(63);
+  expect(singleMixAdapter.status()).toBe("playing");
+
+  // exportMixMp3 requests a signed download=1 URL via resolveSignedMixUrl
+  const exportRes = await singleMixAdapter.exportMixMp3();
+  expect(exportRes?.opened).toBe(true);
+  expect(exportedUrls).toEqual([
+    "http://127.0.0.1:8787/api/episodes/ep_unit_01/mix?ambient=fireplace&gainStep=60&download=1&exp=1999999999&sig=mix_sig_3",
+  ]);
+  singleMixAdapter.dispose();
 });

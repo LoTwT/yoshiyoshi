@@ -134,12 +134,16 @@ test("GET /api/presets returns complete shared catalog contract", async () => {
   });
 });
 
-test("resolveServerConfig normalizes [::1], recognizes IPv4/IPv6 loopback variants, and fails closed on non-loopback hosts without YOSHI_DEV_TOKEN", () => {
+test("resolveServerConfig normalizes [::1], recognizes IPv4/IPv6 loopback variants, and fails closed in invite mode or on non-loopback hosts without >=32-char YOSHI_SIGNING_SECRET", () => {
   const defaultCfg = resolveServerConfig({});
   assert.equal(defaultCfg.host, "127.0.0.1");
   assert.equal(defaultCfg.port, 8787);
   assert.equal(defaultCfg.isLoopback, true);
+  assert.equal(defaultCfg.authMode, "dev");
   assert.equal(defaultCfg.devToken, null);
+  assert.equal(defaultCfg.signingSecret, null);
+  assert.equal(defaultCfg.quotaTimezone, "Asia/Tokyo");
+  assert.equal(defaultCfg.dailyGlobalMinutes, 60);
 
   const ignoredGenericCfg = resolveServerConfig({
     HOST: "0.0.0.0",
@@ -175,6 +179,8 @@ test("resolveServerConfig normalizes [::1], recognizes IPv4/IPv6 loopback varian
   assert.equal(formatListenHostForUrl("::1"), "[::1]");
   assert.equal(formatListenHostForUrl("127.0.0.1"), "127.0.0.1");
 
+  const validSigningSecret = "s".repeat(32);
+
   for (const nonLoopback of [
     "0.0.0.0",
     "::",
@@ -190,27 +196,42 @@ test("resolveServerConfig normalizes [::1], recognizes IPv4/IPv6 loopback varian
     );
     assert.throws(
       () => resolveServerConfig({ YOSHI_HOST: nonLoopback }),
-      /YOSHI_DEV_TOKEN/,
+      /YOSHI_SIGNING_SECRET/,
+    );
+    assert.throws(
+      () =>
+        resolveServerConfig({
+          YOSHI_HOST: nonLoopback,
+          YOSHI_AUTH_MODE: "dev",
+          YOSHI_SIGNING_SECRET: validSigningSecret,
+        }),
+      /strict invite mode/,
     );
   }
 
   assert.throws(
     () =>
       createApp({
-        env: { YOSHI_HOST: "192.168.1.15", YOSHI_DEV_TOKEN: "   " },
+        env: {
+          YOSHI_AUTH_MODE: "invite",
+          YOSHI_SIGNING_SECRET: "too-short-secret",
+        },
       }),
-    /YOSHI_DEV_TOKEN/,
+    /YOSHI_SIGNING_SECRET/,
   );
 
-  const lanWithToken = resolveServerConfig({
+  const lanInviteCfg = resolveServerConfig({
     YOSHI_HOST: "0.0.0.0",
     YOSHI_PORT: "18787",
-    YOSHI_DEV_TOKEN: "lan-dev-secret-token",
+    YOSHI_SIGNING_SECRET: validSigningSecret,
+    YOSHI_DAILY_GLOBAL_MINUTES: "120",
   });
-  assert.equal(lanWithToken.host, "0.0.0.0");
-  assert.equal(lanWithToken.port, 18787);
-  assert.equal(lanWithToken.isLoopback, false);
-  assert.equal(lanWithToken.devToken, "lan-dev-secret-token");
+  assert.equal(lanInviteCfg.host, "0.0.0.0");
+  assert.equal(lanInviteCfg.port, 18787);
+  assert.equal(lanInviteCfg.isLoopback, false);
+  assert.equal(lanInviteCfg.authMode, "invite");
+  assert.equal(lanInviteCfg.signingSecret, validSigningSecret);
+  assert.equal(lanInviteCfg.dailyGlobalMinutes, 120);
 });
 
 test("CORS allows configured/dev origins, Range/If-Range/Authorization headers, and exposes audio headers", async () => {
@@ -265,11 +286,11 @@ test("CORS allows configured/dev origins, Range/If-Range/Authorization headers, 
   }
 });
 
-test("POST/DELETE enforce timing-safe Bearer YOSHI_DEV_TOKEN auth (401 on missing/invalid token)", async () => {
+test("Loopback dev mode POST/DELETE enforce timing-safe Bearer YOSHI_DEV_TOKEN auth when configured (401 on missing/invalid token)", async () => {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "yoshi-auth-test-"));
   const runtime = createServerRuntime({
     env: {
-      YOSHI_HOST: "0.0.0.0",
+      YOSHI_HOST: "127.0.0.1",
       YOSHI_DEV_TOKEN: "correct-horse-battery-staple",
     },
     dataDir: tempDir,
@@ -612,7 +633,12 @@ test("Full Phase 1 HTTP flow: POST -> poll ready -> HEAD/206/416 Range -> /ambie
       assert.equal(detail.title, "雨の夜の頭なでなで");
       assert.equal(detail.progressDone, 2);
       assert.equal(detail.progressTotal, 2);
-      assert.equal(detail.audioUrl, `/api/audio/${episodeId}`);
+      assert.ok(
+        detail.audioUrl !== null &&
+          detail.audioUrl.startsWith(`/api/audio/${episodeId}?exp=`) &&
+          detail.audioUrl.includes("&sig="),
+      );
+      const signedAudioUrl = detail.audioUrl!;
       assert.ok((detail.durationActualSec ?? 0) > 2.0);
       assert.equal(detail.segments?.length, 2);
       // Cross-ear jump |-0.45 -> +0.45| = 0.90 > 0.6 => binaural pipeline ran cleanly
@@ -630,8 +656,14 @@ test("Full Phase 1 HTTP flow: POST -> poll ready -> HEAD/206/416 Range -> /ambie
       assert.equal(listBody.episodes.length, 1);
       assert.equal(listBody.episodes[0]?.id, episodeId);
 
-      // 3. HEAD & GET /api/audio/:id (200, 206 Range bytes=0-1, 416 invalid Range)
-      const headRes = await runtime.app.request(`/api/audio/${episodeId}`, {
+      // Unsigned request to private audio must be rejected with 403
+      assert.equal(
+        (await runtime.app.request(`/api/audio/${episodeId}`)).status,
+        403,
+      );
+
+      // 3. HEAD & GET signed /api/audio/:id (200, 206 Range bytes=0-1, 416 invalid Range)
+      const headRes = await runtime.app.request(signedAudioUrl, {
         method: "HEAD",
       });
       assert.equal(headRes.status, 200);
@@ -642,7 +674,7 @@ test("Full Phase 1 HTTP flow: POST -> poll ready -> HEAD/206/416 Range -> /ambie
       assert.equal((await headRes.arrayBuffer()).byteLength, 0);
 
       const headRangeRes = await runtime.app.request(
-        `/api/audio/${episodeId}`,
+        signedAudioUrl,
         {
           method: "HEAD",
           headers: { Range: "bytes=0-1" },
@@ -655,7 +687,7 @@ test("Full Phase 1 HTTP flow: POST -> poll ready -> HEAD/206/416 Range -> /ambie
         `bytes 0-1/${totalBytes}`,
       );
 
-      const getRangeRes = await runtime.app.request(`/api/audio/${episodeId}`, {
+      const getRangeRes = await runtime.app.request(signedAudioUrl, {
         method: "GET",
         headers: { Range: "bytes=0-1" },
       });
@@ -670,7 +702,7 @@ test("Full Phase 1 HTTP flow: POST -> poll ready -> HEAD/206/416 Range -> /ambie
       const firstTwoBytes = new Uint8Array(await getRangeRes.arrayBuffer());
       assert.equal(firstTwoBytes.byteLength, 2);
 
-      const fullAudioRes = await runtime.app.request(`/api/audio/${episodeId}`);
+      const fullAudioRes = await runtime.app.request(signedAudioUrl);
       assert.equal(fullAudioRes.status, 200);
       const fullAudioBytes = new Uint8Array(await fullAudioRes.arrayBuffer());
       assert.equal(fullAudioBytes.byteLength, totalBytes);
@@ -678,7 +710,7 @@ test("Full Phase 1 HTTP flow: POST -> poll ready -> HEAD/206/416 Range -> /ambie
 
       // Valid suffix range (bytes=-10) and open-ended range (bytes=10-)
       const suffixRangeRes = await runtime.app.request(
-        `/api/audio/${episodeId}`,
+        signedAudioUrl,
         { headers: { Range: "bytes=-10" } },
       );
       assert.equal(suffixRangeRes.status, 206);
@@ -693,7 +725,7 @@ test("Full Phase 1 HTTP flow: POST -> poll ready -> HEAD/206/416 Range -> /ambie
       );
 
       const openRangeRes = await runtime.app.request(
-        `/api/audio/${episodeId}`,
+        signedAudioUrl,
         { headers: { Range: "bytes=10-" } },
       );
       assert.equal(openRangeRes.status, 206);
@@ -718,7 +750,7 @@ test("Full Phase 1 HTTP flow: POST -> poll ready -> HEAD/206/416 Range -> /ambie
         "bytes=0-1,4-5",
       ]) {
         const invalidRangeRes = await runtime.app.request(
-          `/api/audio/${episodeId}`,
+          signedAudioUrl,
           { headers: { Range: badRange } },
         );
         assert.equal(invalidRangeRes.status, 416, `Expected 416 for ${badRange}`);
@@ -751,15 +783,30 @@ test("Full Phase 1 HTTP flow: POST -> poll ready -> HEAD/206/416 Range -> /ambie
       );
       assert.equal((await ambientRangeRes.arrayBuffer()).byteLength, 4);
 
-      // 5. /api/episodes/:id/mix whitelist validation, LRU cache hit, Range, and download=1 Content-Disposition
+      // 5. /api/episodes/:id/mix whitelist validation, signed URL issuance, LRU cache hit, Range, and download=1 Content-Disposition
       const badMixGain = await runtime.app.request(
         `/api/episodes/${episodeId}/mix?ambient=rain&gainStep=35`,
       );
       assert.equal(badMixGain.status, 400);
 
-      const mixDownloadRes = await runtime.app.request(
-        `/api/episodes/${episodeId}/mix?ambient=rain&gainStep=40&download=1`,
+      // Unsigned private mix request must be rejected with 403
+      assert.equal(
+        (
+          await runtime.app.request(
+            `/api/episodes/${episodeId}/mix?ambient=rain&gainStep=40&download=1`,
+          )
+        ).status,
+        403,
       );
+
+      const signedDownloadUrlRes = await runtime.app.request(
+        `/api/episodes/${episodeId}/mix-url?ambient=rain&gainStep=40&download=1`,
+      );
+      assert.equal(signedDownloadUrlRes.status, 200);
+      const { url: signedMixDownloadUrl } =
+        (await signedDownloadUrlRes.json()) as { url: string };
+
+      const mixDownloadRes = await runtime.app.request(signedMixDownloadUrl);
       assert.equal(mixDownloadRes.status, 200);
       assert.equal(mixDownloadRes.headers.get("content-type"), "audio/mpeg");
       assert.equal(
@@ -770,10 +817,16 @@ test("Full Phase 1 HTTP flow: POST -> poll ready -> HEAD/206/416 Range -> /ambie
       assert.ok(mixedBytes.byteLength > 1000);
       assert.equal(runtime.mixer.getCacheStats().entryCount, 1);
 
-      const mixRangeRes = await runtime.app.request(
-        `/api/episodes/${episodeId}/mix?ambient=rain&gainStep=40`,
-        { headers: { Range: "bytes=0-1" } },
+      const signedStreamUrlRes = await runtime.app.request(
+        `/api/episodes/${episodeId}/mix-url?ambient=rain&gainStep=40&download=0`,
       );
+      assert.equal(signedStreamUrlRes.status, 200);
+      const { url: signedMixStreamUrl } =
+        (await signedStreamUrlRes.json()) as { url: string };
+
+      const mixRangeRes = await runtime.app.request(signedMixStreamUrl, {
+        headers: { Range: "bytes=0-1" },
+      });
       assert.equal(mixRangeRes.status, 206);
       assert.equal(mixRangeRes.headers.get("content-disposition"), null);
       assert.equal(
@@ -862,6 +915,7 @@ test("Concurrent DELETE during in-flight /mix render aborts and leaves zero resu
     try {
       const created = runtime.repository.createEpisode({
         id: "ep_race_delete_01",
+        ownerId: "dev:local",
         presetId: "yoshiyoshi_comfort",
         voice: "Achernar",
         durationTargetMin: 1,
@@ -876,10 +930,14 @@ test("Concurrent DELETE during in-flight /mix render aborts and leaves zero resu
         durationActualSec: 12.5,
       });
 
-      // Start GET /mix and wait until renderMix is actively running in flight
-      const inFlightMixReq = runtime.app.request(
-        `/api/episodes/${created.id}/mix?ambient=rain&gainStep=40`,
+      const mixUrlRes = await runtime.app.request(
+        `/api/episodes/${created.id}/mix-url?ambient=rain&gainStep=40&download=0`,
       );
+      assert.equal(mixUrlRes.status, 200);
+      const { url: signedMixUrl } = (await mixUrlRes.json()) as { url: string };
+
+      // Start GET /mix and wait until renderMix is actively running in flight
+      const inFlightMixReq = runtime.app.request(signedMixUrl);
       await renderStarted;
 
       // Issue concurrent DELETE /api/episodes/:id while /mix render is still in flight

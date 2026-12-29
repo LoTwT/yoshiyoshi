@@ -45,6 +45,17 @@ export const DEFAULT_SLEEP_TIMER_MINUTES: SleepTimerMinutes = 30;
 export const EPISODE_VISIBILITIES = ["public_curated", "private"] as const;
 export type EpisodeVisibility = (typeof EPISODE_VISIBILITIES)[number];
 
+export const AUTH_MODES = ["dev", "invite"] as const;
+export type AuthMode = (typeof AUTH_MODES)[number];
+
+export const AUTH_ROLES = ["visitor", "invite", "admin", "dev"] as const;
+export type AuthRole = (typeof AUTH_ROLES)[number];
+
+export const DEFAULT_QUOTA_TIMEZONE = "Asia/Tokyo" as const;
+export const DEFAULT_DAILY_USER_MINUTES = 10 as const;
+export const DEFAULT_DAILY_GLOBAL_MINUTES = 60 as const;
+export const PRIVATE_EPISODE_TTL_DAYS = 7 as const;
+
 export const EPISODE_STATUSES = [
   "queued",
   "planning",

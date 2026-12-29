@@ -26,11 +26,14 @@ const LEGACY_PRESET_STORAGE_KEY = "yoshiyoshi:selectedPresetId";
 
 /**
  * Hard guard well below NSH Storage's 5 MiB ceiling:
- * preferences only persist lightweight scalar settings (< 4 KiB),
- * never audio binaries or episode scripts.
+ * preferences only persist lightweight scalar settings + bounded guest favorite IDs (< 4 KiB),
+ * never audio binaries, API keys (no BYOK), or episode scripts.
  */
 export const MAX_PREFERENCES_BYTES = 4096;
 export const MAX_DEV_TOKEN_CHARS = 256;
+export const MAX_GUEST_FAVORITES = 32;
+
+const SAFE_FAVORITE_EPISODE_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 
 export interface UserPreferences {
   readonly defaultPreset: PresetId;
@@ -42,10 +45,16 @@ export interface UserPreferences {
   readonly sleepTimerMinutes: SleepTimerMinutes;
   readonly voiceVolumePercent: number;
   readonly preferSingleTrackMix: boolean;
+  /** Unified Bearer credential (invite code in Phase 2, or dev token on loopback). */
   readonly devToken: string;
+  /** Lightweight local favorite fallback for unauthenticated visitors browsing curated episodes. */
+  readonly guestFavoriteIds: readonly string[];
 }
 
-export type StorageLike = Pick<StorageModule, "getItem" | "setItem" | "removeItem">;
+export type StorageLike = Pick<
+  StorageModule,
+  "getItem" | "setItem" | "removeItem"
+>;
 
 const INITIAL_PRESET = PRESETS[0]!;
 
@@ -60,6 +69,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   voiceVolumePercent: 100,
   preferSingleTrackMix: false,
   devToken: "",
+  guestFavoriteIds: [],
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -84,6 +94,31 @@ function sanitizeDevToken(value: unknown): string {
     return "";
   }
   return trimmed;
+}
+
+function sanitizeGuestFavoriteIds(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const item = value[i];
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (
+      !SAFE_FAVORITE_EPISODE_ID_PATTERN.test(trimmed) ||
+      seen.has(trimmed)
+    ) {
+      continue;
+    }
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= MAX_GUEST_FAVORITES) {
+      break;
+    }
+  }
+  return out;
 }
 
 export function utf8ByteLength(text: string): number {
@@ -121,7 +156,9 @@ export function sanitizePreferences(raw: unknown): UserPreferences {
     typeof raw.preferSingleTrackMix === "boolean"
       ? raw.preferSingleTrackMix
       : DEFAULT_USER_PREFERENCES.preferSingleTrackMix;
-  const devToken = sanitizeDevToken(raw.devToken);
+  const devToken =
+    sanitizeDevToken(raw.devToken) || sanitizeDevToken(raw.inviteToken);
+  const guestFavoriteIds = sanitizeGuestFavoriteIds(raw.guestFavoriteIds);
 
   return {
     defaultPreset,
@@ -134,6 +171,7 @@ export function sanitizePreferences(raw: unknown): UserPreferences {
     voiceVolumePercent,
     preferSingleTrackMix,
     devToken,
+    guestFavoriteIds,
   };
 }
 

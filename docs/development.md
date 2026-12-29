@@ -1,13 +1,13 @@
 # 开发与验证指南
 
-本文档记录 `yoshiyoshi`（日语生成式 ASMR 哄睡应用）的本地环境要求、Monorepo 目录约定、密钥加载边界、环境音底噪规范、NSH 0.10.1 客户端构建变体约束及日常验证命令。
+本文档记录 `yoshiyoshi`（日语生成式 ASMR 哄睡应用）的本地环境要求、Monorepo 目录约定、邀请码鉴权与日配额/签名安全边界、环境音底噪与日语精选库 Seed 规范、NSH 0.10.1 客户端构建变体约束及日常验证命令。
 
 ## 章节概览
 
 1. [环境要求](#1-环境要求)
 2. [Workspace 目录结构](#2-workspace-目录结构)
-3. [本地开发启动与密钥边界](#3-本地开发启动与密钥边界)
-4. [环境音底噪规范与开发素材生成](#4-环境音底噪规范与开发素材生成)
+3. [本地开发启动、鉴权配额与密钥边界](#3-本地开发启动鉴权配额与密钥边界)
+4. [环境音底噪与日语精选库 Seed](#4-环境音底噪与日语精选库-seed)
 5. [NSH 0.10.1 客户端约定与构建变体](#5-nsh-0101-客户端约定与构建变体)
 6. [测试与验证命令](#6-测试与验证命令)
 
@@ -15,7 +15,7 @@
 
 ## 1. 环境要求
 
-- **Node.js**：`>= 26.0.0`（利用原生 TypeScript 类型剥离、`node --test` 与后续内置 `node:sqlite`）
+- **Node.js**：`>= 26.0.0`（利用原生 TypeScript 类型剥离、`node --test` 与内置 `node:sqlite`）
 - **pnpm**：`>= 10.0.0`（本机推荐 `pnpm 12`）
 - **NSH CLI**：`nsh 0.10.1`（纯 TSX 全端构建、QuickJS 字节码编译、无头测试与 Web / macOS / Android 打包）
 - **FFmpeg**：`ffmpeg 9.x`（需包含 `libmp3lame`、`loudnorm`、`deesser`、`alimiter` 与 `ffprobe`）
@@ -32,20 +32,41 @@ pnpm install
 
 | 路径 | 包名 / 角色 | 说明 |
 |---|---|---|
-| `packages/shared` | `@yoshiyoshi/shared` | 零运行时第三方依赖的共享契约：4 款日语预设（含服务端锁定 `style` 与停顿边界）、4 款首发音色、底噪与离散 `gainStep` 枚举、API 类型及面向 QuickJS 客户端的轻量运行时判别函数 |
-| `apps/app` | `@yoshiyoshi/app` | `nsh 0.10.1` 纯 TSX 客户端（macOS / Web / Android），统一从顶层 `"nsh"` 导入 API |
-| `apps/server` | `@yoshiyoshi/server` | 基于 Hono + Node 26 的轻量服务端，默认仅绑定 `127.0.0.1:8787` |
+| `packages/shared` | `@yoshiyoshi/shared` | 零运行时第三方依赖的共享契约：4 款日语预设（含服务端锁定 `style` 与停顿边界）、4 款首发音色、底噪与离散 `gainStep` 枚举、鉴权/配额/混音签名 API 类型及面向 QuickJS 客户端的轻量运行时判别函数 |
+| `apps/app` | `@yoshiyoshi/app` | `nsh 0.10.1` 纯 TSX 客户端（macOS / Web / Android），含库（精选/我的/收藏）、哄睡工坊、沉浸播放器与设置页，统一从顶层 `"nsh"` 导入 API |
+| `apps/server` | `@yoshiyoshi/server` | 基于 Hono + Node 26 + `node:sqlite` 的服务端（含 `src/cli/invite.ts` 邀请码管理 CLI），默认仅绑定 `127.0.0.1:8787` |
 | `assets/ambient` | 资产规范 | 环境音底噪母带技术规范与 CC0 1.0 实录素材许可登记（见 `assets/ambient/LICENSES.md`） |
-| `scripts/` | 开发脚本 | 兼容 macOS `/bin/bash` 3.2 的本地服务端启动脚本与确定性测试底噪生成脚本 |
-| `data/` | 本地运行数据 | 已加入 `.gitignore`；存放本地生成的测试底噪 `data/ambient/`、SQLite 数据库与缓存音频，禁止提交进 Git |
+| `scripts/` | 开发与运维脚本 | 兼容 macOS `/bin/bash` 3.2 的本地服务端启动脚本、确定性测试底噪生成脚本及幂等日语精选库 Seed（`scripts/seed-curated.ts`） |
+| `data/` | 本地运行数据 | 已加入 `.gitignore`；存放本地底噪 `data/ambient/`、SQLite 数据库（`episodes` / `invite_tokens` / `usage_ledger` / `favorites`）、主音频与混音 LRU 缓存，严禁提交进 Git |
 
 ---
 
-## 3. 本地开发启动与密钥边界
+## 3. 本地开发启动、鉴权配额与密钥边界
 
-- **业务代码单一变量原则**：`apps/server` 业务代码**只读取标准环境变量 `GEMINI_API_KEY`**（可选服务配置：`YOSHI_HOST` 默认 `127.0.0.1`，`YOSHI_PORT` 默认 `8787`，`YOSHI_DEV_TOKEN` 开发写接口 Bearer 令牌，`YOSHI_CORS_ORIGINS` 逗号分隔允许源，`YOSHI_DATA_DIR` / `YOSHI_DB_PATH` / `YOSHI_AMBIENT_DIR` 运行数据目录覆盖），绝不在代码中硬编码 `FURIFURI_*` 回退逻辑，也绝不在日志或响应中输出密钥明文。
-- **非回环绑定安全基线（Fail-Closed）**：若 `YOSHI_HOST` 配置为非回环地址（非 `127.0.0.1` / `localhost` / `::1`），服务端启动时强制要求配置非空 `YOSHI_DEV_TOKEN`（未配置则直接拒绝启动）；一旦配置了 `YOSHI_DEV_TOKEN`（含回环地址），`POST /api/episodes` 与 `DELETE /api/episodes/:id` 均通过常量时间比对校验 `Authorization: Bearer <token>`。
-- **进程作用域加载 `~/.furifuri.env`**：本地开发通过 `scripts/dev-server.sh` 在子进程作用域静默加载 `~/.furifuri.env`（可通过 `FURIFURI_ENV_FILE` 覆盖路径），在未显式传入 `GEMINI_API_KEY` 时将 `FURIFURI_GEMINI_API_KEY` 映射为 `GEMINI_API_KEY` 并清除 `FURIFURI_GEMINI_API_KEY` 后启动服务：
+### 3.1 环境变量与安全基线
+
+`apps/server` 业务代码**只读取标准 `GEMINI_API_KEY`** 作为模型密钥，绝不在代码中硬编码 `FURIFURI_*` 回退逻辑，也绝不在日志或响应中输出密钥明文。支持以下运行配置变量：
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `GEMINI_API_KEY` | 无 | Gemini 3.8 Flash / TTS `v1beta` 标准密钥（仅生成新剧集或 `seed:curated -- --live` 时需要） |
+| `YOSHI_HOST` | `127.0.0.1` | 服务端监听地址；非回环地址自动强制切换为严格 `invite` 鉴权模式 |
+| `YOSHI_PORT` | `8787` | 服务端监听端口 |
+| `YOSHI_AUTH_MODE` | 回环 `dev` / 非回环强制 `invite` | 鉴权模式：`dev`（仅允许回环地址）或 `invite`（严格邀请码模式） |
+| `YOSHI_SIGNING_SECRET` | 回环 `dev` 临时随机密钥 | **严格 `invite` 模式或非回环绑定下必填（`>= 32` 字符，未满足直接 Fail-Closed 拒绝启动）**；用于私有集 `/api/audio/:id` 与 `/api/episodes/:id/mix` 的 HMAC-SHA256 长有效期签名（`exp >= max(7200, ceil(durationSec) + 3600 + 600)`） |
+| `YOSHI_DEV_TOKEN` | 无 | 仅回环 `dev` 模式下可选的本地 Bearer 开发令牌；回环下若携带有效 `invite_tokens` 邀请码则始终按该邀请码真实身份与配额运行 |
+| `YOSHI_QUOTA_TIMEZONE` | `Asia/Tokyo` | 原子日配额账本（`usage_ledger.day_bucket` `YYYY-MM-DD`）日切时区 |
+| `YOSHI_DAILY_GLOBAL_MINUTES` | `60` | 服务端全局单日生成分钟数熔断上限（单用户并发上限 `1`、全局并发上限 `2`，邀请码默认单日 `10` 分钟） |
+| `YOSHI_TRUST_PROXY` | `0` | 仅在受信任反向代理后设为 `1`/`true`，供鉴权失败 IP 滑动窗口限流（超限返回 `429`）读取 `X-Forwarded-For` / `X-Real-IP` |
+| `YOSHI_CORS_ORIGINS` | 本地回环开发源 | 逗号分隔的允许跨域源（或 `*`） |
+| `YOSHI_DATA_DIR` / `YOSHI_DB_PATH` / `YOSHI_AMBIENT_DIR` | `<repo>/data` 下对应路径 | 运行期 SQLite、音频存储与环境音目录覆盖 |
+
+- **配额账本与不吞配额保证**：`POST /api/episodes` 在单次 SQLite `BEGIN IMMEDIATE` 事务内原子校验并发与日配额并写入 `usage_ledger (status='reserved')`；任务完成（`ready`）转为 `committed`（删除已生成剧集不会退还当日已消耗配额）；任务失败、安全拦截、优雅停机 `shutdown()` 或启动僵尸自愈（统一标记 `SERVER_RESTARTED`）均原子更新为 `refunded`。
+- **7 天私有集 TTL 与收藏豁免**：私有剧集默认 `expires_at = created_at + 7d`。后台定期清理任务 `cleanupExpiredPrivateEpisodes()` 仅清理过期且**未被所属 `owner_id` 在 `favorites` 表中收藏**的终态私有集（同步删除 SQLite 记录与 `script_json`、音频文件及混音缓存），被主人收藏的私有集与 `public_curated` 精选集永久保留。
+
+### 3.2 进程作用域加载 `~/.furifuri.env` 启动本地服务
+
+本地开发通过 `scripts/dev-server.sh` 在隔离子进程作用域静默读取 `~/.furifuri.env`（可通过 `FURIFURI_ENV_FILE` 覆盖），在未显式传入 `GEMINI_API_KEY` 时将 `FURIFURI_GEMINI_API_KEY` 映射为 `GEMINI_API_KEY` 并清除 `FURIFURI_GEMINI_API_KEY` 后启动服务：
 
 ```bash
 pnpm dev:server
@@ -55,17 +76,51 @@ bash scripts/dev-server.sh
 
 > 安全红线：任何脚本、测试与调试命令严禁打印或回显 `~/.furifuri.env` 中的密钥值，禁止在加载环境变量前后开启 `set -x`。
 
+### 3.3 邀请码管理 CLI (`pnpm invite`)
+
+邀请码采用 `>= 128-bit`（实现为 192-bit `base64url`）密码学随机串，明文**仅在创建时终端输出一次**，SQLite `invite_tokens` 表仅持久化 SHA-256 哈希：
+
+```bash
+# 创建普通朋友内测邀请码（默认每日 10 分钟，可通过 --daily-minutes 调整）
+pnpm invite -- create --label "友人A" --daily-minutes 15
+
+# 创建管理员邀请码
+pnpm invite -- create --label "管理者" --daily-minutes 30 --admin
+
+# 查看邀请码列表（仅展示 ID、状态、角色、配额与标签，不含明文或哈希）
+pnpm invite -- list
+
+# 吊销指定邀请码（立即失效）
+pnpm invite -- revoke <invite-id>
+```
+
 ---
 
-## 4. 环境音底噪规范与开发素材生成
+## 4. 环境音底噪与日语精选库 Seed
+
+### 4.1 环境音底噪规范与开发素材生成
 
 - 正式底噪规格与 CC0 许可要求详见 [../assets/ambient/LICENSES.md](../assets/ambient/LICENSES.md)（3 款 `90–120s` 长循环：`rain`、`fireplace`、`night_breeze`，立体声 44.1kHz，集成响度 `-28 ~ -30 LUFS`，首尾 `1.5s` 平滑包络，仅限 `.m4a`/`.mp3`，**严禁 `.ogg`**）。
-- 本地开发与离线集成测试无需提交大体积二进制，直接运行确定性生成脚本即可在 `data/ambient/` 下产出 3 条立体声 44.1kHz `-29 LUFS` MP3：
+- 本地开发与离线测试运行确定性生成脚本即可在 `data/ambient/` 下产出 3 条立体声 44.1kHz `-29 LUFS` MP3：
 
 ```bash
 pnpm ambient:dev
-# 或可指定时长（默认 96 秒，支持 4–3600 秒十进制正数）：
+# 或指定时长（默认 96 秒，支持 4–3600 秒十进制正数）：
 AMBIENT_DURATION_SEC=96 bash scripts/generate-dev-ambient.sh
+```
+
+### 4.2 日语精选库幂等 Seed (`pnpm seed:curated`)
+
+- **默认离线模式（零网络请求、零 API 成本）**：利用本机 `ffmpeg` 合成 3 条立体声短演示 MP3 并幂等写入 `public_curated` 精选集（`curated_yoshiyoshi_comfort`、`curated_sleep_breathing`、`curated_rainy_night_talk`，`owner_id: null, expires_at: null`）；重复执行自动跳过已就绪精选，传入 `--force` 原地更新亦不会清空已有用户收藏：
+
+```bash
+pnpm seed:curated
+```
+
+- **可选在线高质量生成模式（`--live`）**：显式传入 `--live` 且配置标准 `GEMINI_API_KEY` 时调用真实 Gemini 3.8 Flash + TTS + 双耳母带管线生成精选音频（默认测试与 CI 绝不触发）：
+
+```bash
+GEMINI_API_KEY="..." pnpm seed:curated -- --live --force
 ```
 
 ---
@@ -73,12 +128,17 @@ AMBIENT_DURATION_SEC=96 bash scripts/generate-dev-ambient.sh
 ## 5. NSH 0.10.1 客户端约定与构建变体
 
 1. **顶层模块导入硬约束**：
-   - 客户端业务代码必须**统一从顶层 `"nsh"` 导入** `{ AudioPlayer, Storage, openUrl, signal, computed, mount, View, Text }` 等 API。
+   - 客户端业务代码必须**统一从顶层 `"nsh"` 导入** `{ AudioPlayer, Storage, openUrl, host, signal, computed, mount, View, Text }` 等核心 API（原生输入框 `<Input>` 来自 `"nsh/base"`）。
    - NSH 0.10.1 **不存在** `nsh/audio` 或 `nsh/storage` 子路径；仅测试文件 `*.test.tsx` 使用 `nsh/test`。
+   - `Storage` 仅持久化轻量偏好、邀请码 Bearer Token 与未登录访客的精选集收藏 ID（硬性守卫 `< 4 KiB`，不引入 BYOK，不存音频或台本）。
 2. **共享包零重依赖**：
-   - `@yoshiyoshi/shared` 面向客户端主入口保持零第三方运行时依赖，避免大型校验库膨胀 QuickJS 字节码或触发原型链兼容问题；后续服务端若引入 `zod`，应仅留在 `apps/server` 或独立子路径中。
-3. **`nsh.json` 网络权限与开发 / 生产构建变体**：
-   - 在 `nsh 0.10.1`（`crates/nsh-core/src/access.rs`）中，`capabilities.network` 支持 `hosts`、`http` 与 `sockets` 三个键（注意：`capabilities.network` 下**没有** `allowHttp` 字段，`allowHttp` 仅属于 `updater` / `extensions` 配置；在 `capabilities.network` 中写入未知键会产生告警且不会放行明文 `http://`）。
+   - `@yoshiyoshi/shared` 面向客户端主入口保持零第三方运行时依赖，避免大型校验库膨胀 QuickJS 字节码或触发原型链兼容问题；服务端专用库仅留在 `apps/server`。
+3. **薄 `web.host` 音频宿主桥与 `capabilities.host` 授权约定**：
+   - `apps/app/nsh.json` 通过 `"web": { "host": "web/audio-host.js" }` 注入薄 Web 宿主桥，利用 Web Audio `AudioContext` + `GainNode` 接管 iOS Safari 只读 `HTMLAudioElement.volume` 与 10 秒睡眠指数淡出（在 `<audio>.src` 赋值前设置 `crossOrigin = "anonymous"`，并在起播/恢复/锁屏事件中自动唤醒 `"suspended"` 与 WebKit `"interrupted"` 上下文），同时接入 `navigator.mediaSession` 提供锁屏播控；若 `GainNode` 构建失败且设备音量只读，自动通知 `PlaybackAdapter` 降级至服务端签名 `/mix` 单轨混音流。
+   - 使用 `host.call` / `host.post` / `host.on` 时，必须在 `nsh.json` 的 `capabilities.host` 中显式声明模式白名单 `"host": ["yoshi.audio.*"]`（未授权将触发 `ERR_ACCESS_DENIED`）。
+   - **无头测试兼容要求**：`nsh test` 在无头 QuickJS 运行时中同样会加载 `web.host`（此时不存在 `window`、`document`、`Audio`、`navigator`），因此 `web/audio-host.js` 内所有浏览器 DOM / Web Audio / MediaSession 访问必须严格做运行时特性探测。
+4. **`nsh.json` 网络权限与开发 / 生产构建变体**：
+   - 在 `nsh 0.10.1`（`crates/nsh-core/src/access.rs`）中，`capabilities.network` 支持 `hosts`、`http` 与 `sockets` 三个键（`capabilities.network` 下**没有** `allowHttp` 字段）。
    - `capabilities.network.hosts` 默认仅授予 `https:` / `wss:`；本地开发需同时在 `capabilities.network.http` 中显式为回环地址声明 `"schemes": ["http", "https"]`（涵盖本机 `127.0.0.1`、`localhost` 与 Android 模拟器宿主机回环 `10.0.2.2`）：
      ```json
      "network": {
@@ -99,7 +159,7 @@ AMBIENT_DURATION_SEC=96 bash scripts/generate-dev-ambient.sh
        "hosts": ["yoshi.example.com"]
      }
      ```
-4. **Web 端 CSP 与 `ffmpeg 9.1` 编码实测校准备注**：
+5. **Web 端 CSP 与 `ffmpeg 9.1` 编码实测校准备注**：
    - `nsh package --target web` 产出的 WebAssembly 运行时在启用 `Content-Security-Policy` 时需要：`script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:`（PR5 同源托管时需对齐响应头）。
    - 本机 `ffmpeg 9.1` 的 `libmp3lame` 编码器默认以 `-b:a <bitrate>`（不带 `-q:a` 且 `-abr 0`）输出标准 CBR 流，配合容器层 `-write_xing 1` 写入精确 Seek 头；**不存在 `-cbr 1` 参数**（传入会报错 `Unrecognized option 'cbr'`）。
 
@@ -107,13 +167,13 @@ AMBIENT_DURATION_SEC=96 bash scripts/generate-dev-ambient.sh
 
 ## 6. 测试与验证命令
 
-在仓库根目录执行全仓门禁：
+在仓库根目录执行全仓离线门禁（无需配置 `GEMINI_API_KEY`）：
 
 ```bash
 # 1. 构建共享包并对 shared / server / NSH app 执行完整类型检查
 pnpm check
 
-# 2. 运行 shared 单测、server 接口契约单测与 NSH 无头组件测试
+# 2. 运行 shared 单测、server 鉴权/配额/收藏/签名/TTL/seed 单测与 NSH 无头测试
 pnpm test
 
 # 3. 构建全仓产物（shared dist、server dist 与 NSH release bundle）
@@ -124,7 +184,7 @@ pnpm build
 
 ```bash
 cd apps/app
-nsh check
-nsh test
-nsh package --target web
+nsh check .
+nsh test .
+nsh package --target web .
 ```

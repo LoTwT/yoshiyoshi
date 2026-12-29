@@ -24,9 +24,10 @@ import {
   type SynthesizeSegmentResult,
 } from "../gemini/index.ts";
 import type { AudioStore } from "../storage/audio-store.ts";
-import type {
-  EpisodeRepository,
-  StoredEpisodeRecord,
+import {
+  ZOMBIE_ERROR_CODE,
+  type EpisodeRepository,
+  type StoredEpisodeRecord,
 } from "../storage/episode-repository.ts";
 
 export const DEFAULT_PIPELINE_CONCURRENCY = 2;
@@ -63,9 +64,15 @@ interface ActiveJobEntry {
 
 export function mapPipelineErrorToCode(
   error: unknown,
-  timedOutByEpisodeBudget: boolean,
+  options: {
+    readonly timedOutByEpisodeBudget: boolean;
+    readonly shuttingDown: boolean;
+  },
 ): string {
-  if (timedOutByEpisodeBudget) {
+  if (options.shuttingDown) {
+    return ZOMBIE_ERROR_CODE;
+  }
+  if (options.timedOutByEpisodeBudget) {
     return "EPISODE_TIMEOUT";
   }
   if (error instanceof GeminiContractError) {
@@ -96,6 +103,7 @@ export class EpisodeRunner {
   private readonly semaphore: AsyncSemaphore;
   private readonly episodeTimeoutMsOverride?: number;
   private readonly activeJobs = new Map<string, ActiveJobEntry>();
+  private shuttingDown = false;
 
   constructor(options: EpisodeRunnerOptions) {
     this.repository = options.repository;
@@ -118,14 +126,34 @@ export class EpisodeRunner {
     return this.activeJobs.size;
   }
 
-  enqueue(request: CreateEpisodeRequest): EpisodeSummary {
+  enqueue(
+    request: CreateEpisodeRequest,
+    options?: {
+      readonly ownerId?: string | null;
+      readonly expiresAt?: string | null;
+    },
+  ): EpisodeSummary {
     const record = this.repository.createEpisode({
+      ownerId: options?.ownerId,
       presetId: request.presetId,
       voice: request.voice,
       playbackMode: request.playbackMode,
       customHint: request.customHint,
       durationTargetMin: request.durationTargetMin,
+      expiresAt: options?.expiresAt,
     });
+    return this.enqueueReservedEpisode(record);
+  }
+
+  enqueueReservedEpisode(
+    record: StoredEpisodeRecord,
+    summaryOptions?: { readonly isFavorite?: boolean },
+  ): EpisodeSummary {
+    if (this.shuttingDown) {
+      this.repository.markFailed(record.id, ZOMBIE_ERROR_CODE);
+      const failed = this.repository.getEpisodeRecord(record.id) ?? record;
+      return this.repository.toEpisodeSummary(failed, summaryOptions);
+    }
 
     const controller = new AbortController();
     const promise = this.runQueuedJob(record, controller)
@@ -135,7 +163,7 @@ export class EpisodeRunner {
       });
 
     this.activeJobs.set(record.id, { controller, promise });
-    return this.repository.toEpisodeSummary(record);
+    return this.repository.toEpisodeSummary(record, summaryOptions);
   }
 
   async waitForEpisode(episodeId: string): Promise<void> {
@@ -147,23 +175,30 @@ export class EpisodeRunner {
 
   async waitForIdle(): Promise<void> {
     while (this.activeJobs.size > 0) {
-      const pending = Array.from(this.activeJobs.values(), (entry) => entry.promise);
+      const pending = Array.from(
+        this.activeJobs.values(),
+        (entry) => entry.promise,
+      );
       await Promise.allSettled(pending);
     }
   }
 
   async shutdown(): Promise<void> {
+    this.shuttingDown = true;
     for (const entry of this.activeJobs.values()) {
-      entry.controller.abort(new DOMException("Server shutting down", "AbortError"));
+      entry.controller.abort(
+        new DOMException("Server shutting down", "AbortError"),
+      );
     }
     await this.waitForIdle();
+    // Ensure any interrupted non-terminal rows and reserved ledger entries are healed & refunded.
+    this.repository.healZombieEpisodes();
   }
 
   private async runQueuedJob(
     record: StoredEpisodeRecord,
     jobController: AbortController,
   ): Promise<void> {
-    const releaseSemaphore = await this.semaphore.acquire();
     const jobTempDir = path.join(this.tempDir, record.id);
     const tierBudgetMs =
       this.episodeTimeoutMsOverride ??
@@ -181,8 +216,12 @@ export class EpisodeRunner {
     }, tierBudgetMs);
     episodeTimer.unref?.();
 
+    let releaseSemaphore: (() => void) | null = null;
+
     try {
-      if (jobController.signal.aborted) {
+      releaseSemaphore = await this.semaphore.acquire(jobController.signal);
+
+      if (jobController.signal.aborted || this.shuttingDown) {
         throw jobController.signal.reason ?? new Error("Episode aborted");
       }
 
@@ -209,7 +248,7 @@ export class EpisodeRunner {
       const totalSegments = planned.segments.length;
 
       for (let i = 0; i < totalSegments; i += 1) {
-        if (jobController.signal.aborted) {
+        if (jobController.signal.aborted || this.shuttingDown) {
           throw jobController.signal.reason ?? new Error("Episode aborted");
         }
         const seg = planned.segments[i]!;
@@ -262,6 +301,10 @@ export class EpisodeRunner {
         playbackMode: record.playbackMode,
       });
 
+      if (jobController.signal.aborted || this.shuttingDown) {
+        throw jobController.signal.reason ?? new Error("Episode aborted");
+      }
+
       const audioKey = this.audioStore.audioKeyForEpisode(record.id);
       const outputMp3Path = this.audioStore.resolveFilePath(audioKey);
 
@@ -271,21 +314,29 @@ export class EpisodeRunner {
         signal: jobController.signal,
       });
 
-      // Stage 4: ready
+      if (this.shuttingDown) {
+        await this.audioStore.delete(audioKey).catch(() => false);
+        throw new DOMException("Server shutting down", "AbortError");
+      }
+
+      // Stage 4: ready (atomically commits `usage_ledger`)
       this.repository.markReady({
         id: record.id,
         audioKey,
         durationActualSec: binauralResult.wav.durationSec,
       });
     } catch (error) {
-      const errorCode = mapPipelineErrorToCode(error, timedOutByEpisodeBudget);
+      const errorCode = mapPipelineErrorToCode(error, {
+        timedOutByEpisodeBudget,
+        shuttingDown: this.shuttingDown,
+      });
       this.repository.markFailed(record.id, errorCode);
     } finally {
       clearTimeout(episodeTimer);
       await rm(jobTempDir, { recursive: true, force: true }).catch(
         () => undefined,
       );
-      releaseSemaphore();
+      releaseSemaphore?.();
     }
   }
 }

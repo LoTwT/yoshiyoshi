@@ -5,17 +5,21 @@ import {
   DEFAULT_LOCALE,
   DURATION_TIERS,
   GAIN_STEPS,
+  MAX_EPISODE_TITLE_CHARS,
   PLAYBACK_MODES,
   PRESETS,
   PRESET_MAP,
   SLEEP_TIMER_OPTIONS,
   VOICES,
   isAmbientMeta,
+  isAuthMeResponse,
+  isMixUrlResponse,
   isPresetMeta,
   isPresetsResponse,
   isVoiceMeta,
   parseGainStepParam,
   validateCreateEpisodeRequest,
+  validatePatchEpisodeRequest,
   type PresetsResponse,
 } from "./index.ts";
 
@@ -145,4 +149,91 @@ test("isPresetsResponse validates item structures and rejects malformed or empty
     }),
     false,
   );
+});
+
+test("validatePatchEpisodeRequest, isAuthMeResponse, and isMixUrlResponse enforce Phase 2 contracts", () => {
+  assert.equal(validatePatchEpisodeRequest({}).ok, false);
+  assert.equal(validatePatchEpisodeRequest({ title: "   " }).ok, false);
+  assert.equal(
+    validatePatchEpisodeRequest({ title: "あ".repeat(MAX_EPISODE_TITLE_CHARS + 1) }).ok,
+    false,
+  );
+  assert.equal(
+    validatePatchEpisodeRequest({ title: "雨夜\n改行不可" }).ok,
+    false,
+  );
+
+  const favOnly = validatePatchEpisodeRequest({ isFavorite: true });
+  assert.deepEqual(favOnly, { ok: true, value: { isFavorite: true } });
+
+  const both = validatePatchEpisodeRequest({
+    isFavorite: false,
+    title: "  今夜のおやすみ  ",
+  });
+  assert.deepEqual(both, {
+    ok: true,
+    value: { isFavorite: false, title: "今夜のおやすみ" },
+  });
+
+  assert.equal(
+    isAuthMeResponse({
+      authenticated: true,
+      authMode: "invite",
+      role: "invite",
+      ownerId: "inv_123",
+      label: "友人A",
+      quota: {
+        dayBucket: "2026-12-30",
+        timezone: "Asia/Tokyo",
+        dailyLimitMinutes: 10,
+        usedMinutes: 3,
+        remainingMinutes: 7,
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    isAuthMeResponse({
+      authenticated: false,
+      authMode: "invite",
+      role: "visitor",
+      ownerId: null,
+      label: null,
+      quota: null,
+    }),
+    true,
+  );
+  assert.equal(
+    isAuthMeResponse({
+      authenticated: true,
+      authMode: "invite",
+      role: "invite",
+      ownerId: "inv_123",
+      label: "友人A",
+      quota: {
+        dayBucket: "12/30/2026",
+        timezone: "Asia/Tokyo",
+        dailyLimitMinutes: 10,
+        usedMinutes: 3,
+        remainingMinutes: 7,
+      },
+    }),
+    false,
+  );
+
+  assert.equal(
+    isMixUrlResponse({
+      url: "/api/episodes/ep_1/mix?ambient=rain&gainStep=40&download=1&exp=1900000000&sig=abc",
+      expiresAt: "2030-03-18T00:00:00.000Z",
+    }),
+    true,
+  );
+  assert.equal(
+    isMixUrlResponse({
+      url: "/api/episodes/curated_1/mix?ambient=none&gainStep=0&download=0",
+      expiresAt: null,
+    }),
+    true,
+  );
+  assert.equal(isMixUrlResponse({ url: "", expiresAt: null }), false);
 });
