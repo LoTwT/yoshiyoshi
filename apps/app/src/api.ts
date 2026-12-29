@@ -1,0 +1,539 @@
+import {
+  isAmbientId,
+  isAmbientTrackId,
+  isDurationTier,
+  isEpisodeStatus,
+  isEpisodeVisibility,
+  isGainStep,
+  isHealthResponse,
+  isPresetId,
+  isPresetsResponse,
+  isVoiceId,
+  validateCreateEpisodeRequest,
+  type AmbientTrackId,
+  type CreateEpisodeRequest,
+  type DurationTier,
+  type EpisodeDetail,
+  type EpisodeStatus,
+  type EpisodeSummary,
+  type HealthResponse,
+  type ListEpisodesResponse,
+  type MixEpisodeQuery,
+  type PresetsResponse,
+  type ScriptSegment,
+} from "@yoshiyoshi/shared";
+
+/**
+ * Build-time default server address (no user-editable server URL form,
+ * strictly aligned with `nsh.json` network capabilities allowlist).
+ */
+export const DEFAULT_API_BASE_URL = "http://127.0.0.1:8787";
+
+const ALLOWED_DEV_AUDIO_HOSTS = new Set(["127.0.0.1", "localhost", "10.0.2.2"]);
+
+export const DURATION_WAIT_HINTS: Readonly<
+  Record<DurationTier, { readonly shortJa: string; readonly detailJa: string }>
+> = {
+  1: {
+    shortJa: "約15–30秒",
+    detailJa: "1分枠 · 生成目安 約15〜30秒",
+  },
+  3: {
+    shortJa: "約1–2分",
+    detailJa: "3分枠 · 生成目安 約1〜2分",
+  },
+  5: {
+    shortJa: "約2–3分",
+    detailJa: "5分枠 · 生成目安 約2〜3分",
+  },
+  10: {
+    shortJa: "約4–6分",
+    detailJa: "10分枠 · 生成目安 約4〜6分",
+  },
+};
+
+export type ApiClientErrorKind = "offline" | "http" | "contract" | "validation";
+
+export class YoshiApiError extends Error {
+  readonly kind: ApiClientErrorKind;
+  readonly status: number | null;
+  readonly code: string | null;
+
+  constructor(options: {
+    kind: ApiClientErrorKind;
+    message: string;
+    status?: number | null;
+    code?: string | null;
+  }) {
+    super(options.message);
+    this.name = "YoshiApiError";
+    this.kind = options.kind;
+    this.status = options.status ?? null;
+    this.code = options.code ?? null;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function trimTrailingSlash(url: string): string {
+  return url.replace(/\/+$/, "");
+}
+
+/**
+ * Accepts locked `EpisodeStatus` values from `@yoshiyoshi/shared`
+ * (`queued | planning | synthesizing | mastering | ready | failed`) and
+ * defensively normalizes `"scripting"` -> `"planning"` if returned by any mock/server.
+ */
+export function normalizeEpisodeStatus(value: unknown): EpisodeStatus | null {
+  if (isEpisodeStatus(value)) {
+    return value;
+  }
+  if (value === "scripting") {
+    return "planning";
+  }
+  return null;
+}
+
+export function isScriptSegment(value: unknown): value is ScriptSegment {
+  if (!isRecord(value)) return false;
+  if (!isFiniteNumber(value.index) || value.index < 0) return false;
+  if (typeof value.text !== "string") return false;
+  if (!isFiniteNumber(value.pauseAfterMs) || value.pauseAfterMs < 0) return false;
+  if (!isFiniteNumber(value.panStart)) return false;
+  if (!isFiniteNumber(value.panEnd)) return false;
+  return true;
+}
+
+export function parseEpisodeSummary(value: unknown): EpisodeSummary | null {
+  if (!isRecord(value)) return null;
+  if (!isNonEmptyString(value.id)) return null;
+  if (!isEpisodeVisibility(value.visibility)) return null;
+  if (typeof value.title !== "string") return null;
+  if (!isPresetId(value.presetId)) return null;
+  if (!isVoiceId(value.voice)) return null;
+  if (!isDurationTier(value.durationTargetMin)) return null;
+  if (
+    value.durationActualSec !== null &&
+    (!isFiniteNumber(value.durationActualSec) || value.durationActualSec < 0)
+  ) {
+    return null;
+  }
+  const status = normalizeEpisodeStatus(value.status);
+  if (status === null) return null;
+  if (!isFiniteNumber(value.progressDone) || value.progressDone < 0) return null;
+  if (!isFiniteNumber(value.progressTotal) || value.progressTotal < 0) return null;
+  if (value.errorCode !== null && typeof value.errorCode !== "string") return null;
+  if (value.audioUrl !== null && typeof value.audioUrl !== "string") return null;
+  if (value.isFavorite !== undefined && typeof value.isFavorite !== "boolean") {
+    return null;
+  }
+  if (typeof value.createdAt !== "string") return null;
+  if (value.expiresAt !== null && typeof value.expiresAt !== "string") return null;
+
+  return {
+    id: value.id.trim(),
+    visibility: value.visibility,
+    title: value.title.trim() || "おやすみのささやき",
+    presetId: value.presetId,
+    voice: value.voice,
+    durationTargetMin: value.durationTargetMin,
+    durationActualSec: value.durationActualSec,
+    status,
+    progressDone: value.progressDone,
+    progressTotal: value.progressTotal,
+    errorCode: value.errorCode,
+    audioUrl: value.audioUrl,
+    ...(value.isFavorite !== undefined ? { isFavorite: value.isFavorite } : {}),
+    createdAt: value.createdAt,
+    expiresAt: value.expiresAt,
+  };
+}
+
+export function parseEpisodeDetail(value: unknown): EpisodeDetail | null {
+  const candidate =
+    isRecord(value) && isRecord(value.episode) ? value.episode : value;
+  const summary = parseEpisodeSummary(candidate);
+  if (!summary || !isRecord(candidate)) return null;
+
+  let segments: readonly ScriptSegment[] | null = null;
+  if (candidate.segments !== null && candidate.segments !== undefined) {
+    if (
+      !Array.isArray(candidate.segments) ||
+      !candidate.segments.every((seg) => isScriptSegment(seg))
+    ) {
+      return null;
+    }
+    segments = candidate.segments;
+  }
+
+  return {
+    ...summary,
+    segments,
+  };
+}
+
+export function parseCreateEpisodeResponse(value: unknown): EpisodeSummary | null {
+  if (isRecord(value) && isRecord(value.episode)) {
+    return parseEpisodeSummary(value.episode);
+  }
+  return parseEpisodeSummary(value);
+}
+
+export function parseListEpisodesResponse(
+  value: unknown,
+): ListEpisodesResponse | null {
+  if (!isRecord(value) || !Array.isArray(value.episodes)) {
+    return null;
+  }
+  const episodes: EpisodeSummary[] = [];
+  for (let i = 0; i < value.episodes.length; i += 1) {
+    const parsed = parseEpisodeSummary(value.episodes[i]);
+    if (!parsed) {
+      return null;
+    }
+    episodes.push(parsed);
+  }
+  return { episodes };
+}
+
+export function buildVoiceAudioUrl(
+  episodeOrId: Pick<EpisodeSummary, "id" | "audioUrl"> | string,
+  baseUrl: string = DEFAULT_API_BASE_URL,
+): string {
+  const normalizedBase = trimTrailingSlash(baseUrl);
+  if (typeof episodeOrId === "string") {
+    return `${normalizedBase}/api/audio/${encodeURIComponent(episodeOrId.trim())}`;
+  }
+
+  const rawAudioUrl = episodeOrId.audioUrl?.trim();
+  if (rawAudioUrl) {
+    if (rawAudioUrl.startsWith("/")) {
+      return `${normalizedBase}${rawAudioUrl}`;
+    }
+    try {
+      const parsed = new URL(rawAudioUrl);
+      const baseParsed = new URL(normalizedBase);
+      if (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        (parsed.hostname === baseParsed.hostname ||
+          ALLOWED_DEV_AUDIO_HOSTS.has(parsed.hostname))
+      ) {
+        return parsed.toString();
+      }
+    } catch {
+      // Fall back to canonical `/api/audio/:id` route below.
+    }
+  }
+
+  return `${normalizedBase}/api/audio/${encodeURIComponent(episodeOrId.id.trim())}`;
+}
+
+export function buildAmbientAudioUrl(
+  ambientId: AmbientTrackId,
+  baseUrl: string = DEFAULT_API_BASE_URL,
+): string {
+  if (!isAmbientTrackId(ambientId)) {
+    throw new RangeError(`Invalid ambient track id: ${String(ambientId)}`);
+  }
+  return `${trimTrailingSlash(baseUrl)}/api/ambient/${encodeURIComponent(ambientId)}`;
+}
+
+export function buildMixEpisodeUrl(
+  episodeId: string,
+  query: MixEpisodeQuery,
+  baseUrl: string = DEFAULT_API_BASE_URL,
+): string {
+  const cleanId = episodeId.trim();
+  if (!cleanId) {
+    throw new RangeError("episodeId must not be empty");
+  }
+  if (!isAmbientId(query.ambient)) {
+    throw new RangeError(`Invalid ambient id: ${String(query.ambient)}`);
+  }
+  if (!isGainStep(query.gainStep)) {
+    throw new RangeError(`Invalid gainStep: ${String(query.gainStep)}`);
+  }
+  const downloadFlag = query.download === 1 ? 1 : 0;
+  const params = new URLSearchParams({
+    ambient: query.ambient,
+    gainStep: String(query.gainStep),
+    download: String(downloadFlag),
+  });
+  return `${trimTrailingSlash(baseUrl)}/api/episodes/${encodeURIComponent(cleanId)}/mix?${params.toString()}`;
+}
+
+function buildAuthHeaders(devToken?: string): Record<string, string> {
+  const clean = devToken?.trim();
+  if (!clean) return {};
+  return {
+    Authorization: `Bearer ${clean}`,
+  };
+}
+
+async function parseErrorResponse(response: Response): Promise<YoshiApiError> {
+  let code: string | null = null;
+  let message = `HTTP ${response.status}`;
+  try {
+    const payload: unknown = await response.json();
+    if (isRecord(payload) && isRecord(payload.error)) {
+      if (typeof payload.error.code === "string") {
+        code = payload.error.code;
+      }
+      if (isNonEmptyString(payload.error.message)) {
+        message = payload.error.message.trim();
+      }
+    }
+  } catch {
+    // Non-JSON error body; keep HTTP status fallback.
+  }
+  return new YoshiApiError({
+    kind: "http",
+    status: response.status,
+    code,
+    message,
+  });
+}
+
+export interface YoshiApiClientOptions {
+  readonly baseUrl?: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly getDevToken?: () => string;
+}
+
+export interface YoshiApiClient {
+  readonly baseUrl: string;
+  getHealth(signal?: AbortSignal): Promise<HealthResponse>;
+  getPresets(signal?: AbortSignal): Promise<PresetsResponse>;
+  listEpisodes(signal?: AbortSignal): Promise<ListEpisodesResponse>;
+  createEpisode(
+    input: CreateEpisodeRequest,
+    options?: { readonly devToken?: string; readonly signal?: AbortSignal },
+  ): Promise<EpisodeSummary>;
+  getEpisode(id: string, signal?: AbortSignal): Promise<EpisodeDetail>;
+  deleteEpisode(
+    id: string,
+    options?: { readonly devToken?: string; readonly signal?: AbortSignal },
+  ): Promise<void>;
+}
+
+export function createApiClient(
+  options: YoshiApiClientOptions = {},
+): YoshiApiClient {
+  const baseUrl = trimTrailingSlash(options.baseUrl ?? DEFAULT_API_BASE_URL);
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  const requestJson = async (
+    path: string,
+    init: RequestInit = {},
+  ): Promise<unknown> => {
+    let response: Response;
+    try {
+      response = await fetchImpl(`${baseUrl}${path}`, init);
+    } catch (err) {
+      throw new YoshiApiError({
+        kind: "offline",
+        message:
+          err instanceof Error && err.message
+            ? err.message
+            : "サーバーに接続できませんでした",
+      });
+    }
+
+    if (!response.ok) {
+      throw await parseErrorResponse(response);
+    }
+
+    if (response.status === 204) {
+      return null;
+    }
+
+    try {
+      return await response.json();
+    } catch {
+      throw new YoshiApiError({
+        kind: "contract",
+        status: response.status,
+        message: "サーバー応答の JSON 解析に失敗しました",
+      });
+    }
+  };
+
+  return {
+    baseUrl,
+
+    async getHealth(signal?: AbortSignal): Promise<HealthResponse> {
+      const payload = await requestJson("/api/health", {
+        method: "GET",
+        ...(signal ? { signal } : {}),
+      });
+      if (!isHealthResponse(payload)) {
+        throw new YoshiApiError({
+          kind: "contract",
+          message: "ヘルスチェック応答が契約と一致しません",
+        });
+      }
+      return payload;
+    },
+
+    async getPresets(signal?: AbortSignal): Promise<PresetsResponse> {
+      const payload = await requestJson("/api/presets", {
+        method: "GET",
+        ...(signal ? { signal } : {}),
+      });
+      if (!isPresetsResponse(payload)) {
+        throw new YoshiApiError({
+          kind: "contract",
+          message: "プリセット応答が契約と一致しません",
+        });
+      }
+      return payload;
+    },
+
+    async listEpisodes(signal?: AbortSignal): Promise<ListEpisodesResponse> {
+      const token = options.getDevToken?.();
+      const authHeaders = buildAuthHeaders(token);
+      const payload = await requestJson("/api/episodes", {
+        method: "GET",
+        ...(Object.keys(authHeaders).length > 0 ? { headers: authHeaders } : {}),
+        ...(signal ? { signal } : {}),
+      });
+      const parsed = parseListEpisodesResponse(payload);
+      if (!parsed) {
+        throw new YoshiApiError({
+          kind: "contract",
+          message: "エピソード一覧の形式が不正です",
+        });
+      }
+      return parsed;
+    },
+
+    async createEpisode(
+      input: CreateEpisodeRequest,
+      reqOptions?: { readonly devToken?: string; readonly signal?: AbortSignal },
+    ): Promise<EpisodeSummary> {
+      const validated = validateCreateEpisodeRequest(input);
+      if (!validated.ok) {
+        throw new YoshiApiError({
+          kind: "validation",
+          message: validated.error,
+        });
+      }
+      const token = reqOptions?.devToken ?? options.getDevToken?.();
+      const payload = await requestJson("/api/episodes", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...buildAuthHeaders(token),
+        },
+        body: JSON.stringify(validated.value),
+        ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+      });
+      const parsed = parseCreateEpisodeResponse(payload);
+      if (!parsed) {
+        throw new YoshiApiError({
+          kind: "contract",
+          message: "エピソード作成応答の形式が不正です",
+        });
+      }
+      return parsed;
+    },
+
+    async getEpisode(id: string, signal?: AbortSignal): Promise<EpisodeDetail> {
+      const cleanId = id.trim();
+      if (!cleanId) {
+        throw new YoshiApiError({
+          kind: "validation",
+          message: "episodeId is required",
+        });
+      }
+      const token = options.getDevToken?.();
+      const authHeaders = buildAuthHeaders(token);
+      const payload = await requestJson(
+        `/api/episodes/${encodeURIComponent(cleanId)}`,
+        {
+          method: "GET",
+          ...(Object.keys(authHeaders).length > 0 ? { headers: authHeaders } : {}),
+          ...(signal ? { signal } : {}),
+        },
+      );
+      const parsed = parseEpisodeDetail(payload);
+      if (!parsed) {
+        throw new YoshiApiError({
+          kind: "contract",
+          message: "エピソード詳細の形式が不正です",
+        });
+      }
+      return parsed;
+    },
+
+    async deleteEpisode(
+      id: string,
+      reqOptions?: { readonly devToken?: string; readonly signal?: AbortSignal },
+    ): Promise<void> {
+      const cleanId = id.trim();
+      if (!cleanId) {
+        throw new YoshiApiError({
+          kind: "validation",
+          message: "episodeId is required",
+        });
+      }
+      const token = reqOptions?.devToken ?? options.getDevToken?.();
+      const authHeaders = buildAuthHeaders(token);
+      let response: Response;
+      try {
+        response = await fetchImpl(
+          `${baseUrl}/api/episodes/${encodeURIComponent(cleanId)}`,
+          {
+            method: "DELETE",
+            ...(Object.keys(authHeaders).length > 0 ? { headers: authHeaders } : {}),
+            ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+          },
+        );
+      } catch (err) {
+        throw new YoshiApiError({
+          kind: "offline",
+          message:
+            err instanceof Error && err.message
+              ? err.message
+              : "サーバーに接続できませんでした",
+        });
+      }
+
+      if (!response.ok) {
+        throw await parseErrorResponse(response);
+      }
+    },
+  };
+}
+
+export function formatEpisodeStageLabel(episode: Pick<EpisodeSummary, "status" | "progressDone" | "progressTotal">): string {
+  switch (episode.status) {
+    case "queued":
+      return "待機中 (queued)";
+    case "planning":
+      return "台本作成中 (scripting)";
+    case "synthesizing": {
+      if (episode.progressTotal > 0) {
+        const done = Math.min(episode.progressTotal, Math.max(0, episode.progressDone));
+        return `音声合成中 (${done}/${episode.progressTotal})`;
+      }
+      return "音声合成中 (synthesizing)";
+    }
+    case "mastering":
+      return "立体音響・整音中 (mastering)";
+    case "ready":
+      return "再生可能 (ready)";
+    case "failed":
+      return "生成失敗 (failed)";
+  }
+}

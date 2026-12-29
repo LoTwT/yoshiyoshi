@@ -1,0 +1,1028 @@
+import type {
+  AudioBuffering,
+  AudioErrorInfo,
+  AudioLoad,
+  AudioPlayerOptions,
+  AudioPlayerState,
+  AudioProgress,
+} from "nsh";
+import { expect, test } from "nsh/test";
+import {
+  PlaybackAdapter,
+  type AudioPlayerLike,
+  type HostBridgeLike,
+} from "./src/playback-adapter";
+import {
+  DEFAULT_USER_PREFERENCES,
+  MAX_PREFERENCES_BYTES,
+  PREFERENCES_STORAGE_KEY,
+  loadPreferences,
+  savePreferences,
+  type StorageLike,
+} from "./src/preferences";
+import {
+  SLEEP_FADE_WINDOW_MS,
+  UNATTENDED_AMBIENT_CAP_MS,
+  computeSleepFadeMultiplier,
+  resolveEffectiveAutoStopMs,
+  shouldContinueAmbientAfterVoiceEnd,
+} from "./src/sleep-timer";
+import { createHost } from "./web/audio-host.js";
+
+class FakeAudioPlayer implements AudioPlayerLike {
+  readonly src: string;
+  loop: boolean;
+  currentTime = 0;
+  duration = 180;
+  state: AudioPlayerState = "idle";
+  disposed = false;
+  playCalls = 0;
+  seekHistory: number[] = [];
+  playTickOrder = -1;
+  private internalVolume: number;
+  private readonly readOnlyVolume: boolean;
+  private readonly failOnPlayError: Error | null;
+  private readonly emitErrorOnPlayFail: AudioErrorInfo | null;
+  private readonly ignorePreLoadSeek: boolean;
+  private loaded = false;
+
+  private readonly loadListeners = new Set<(info: AudioLoad) => void>();
+  private readonly progressListeners = new Set<(info: AudioProgress) => void>();
+  private readonly bufferListeners = new Set<(info: AudioBuffering) => void>();
+  private readonly endListeners = new Set<() => void>();
+  private readonly errorListeners = new Set<(err: AudioErrorInfo) => void>();
+
+  constructor(
+    src: string,
+    options?: AudioPlayerOptions,
+    behavior?: {
+      readonly readOnlyVolume?: boolean;
+      readonly failOnPlayError?: Error | null;
+      readonly emitErrorOnPlayFail?: AudioErrorInfo | null;
+      readonly ignorePreLoadSeek?: boolean;
+      readonly onPlaySync?: (player: FakeAudioPlayer) => void;
+    },
+  ) {
+    this.src = src;
+    this.readOnlyVolume = behavior?.readOnlyVolume ?? false;
+    this.internalVolume = this.readOnlyVolume ? 1 : (options?.volume ?? 1);
+    this.loop = Boolean(options?.loop);
+    this.failOnPlayError = behavior?.failOnPlayError ?? null;
+    this.emitErrorOnPlayFail = behavior?.emitErrorOnPlayFail ?? null;
+    this.ignorePreLoadSeek = behavior?.ignorePreLoadSeek ?? false;
+    this.onPlaySync = behavior?.onPlaySync;
+  }
+
+  private readonly onPlaySync?: (player: FakeAudioPlayer) => void;
+
+  get volume(): number {
+    return this.internalVolume;
+  }
+
+  set volume(next: number) {
+    if (this.readOnlyVolume) {
+      this.internalVolume = 1;
+      return;
+    }
+    this.internalVolume = next;
+  }
+
+  on(event: "load", listener: (load: AudioLoad) => void): () => void;
+  on(event: "progress", listener: (progress: AudioProgress) => void): () => void;
+  on(event: "buffer", listener: (buffer: AudioBuffering) => void): () => void;
+  on(event: "end", listener: () => void): () => void;
+  on(event: "error", listener: (error: AudioErrorInfo) => void): () => void;
+  on(
+    event: "load" | "progress" | "buffer" | "end" | "error",
+    listener: (...args: any[]) => void,
+  ): () => void {
+    const target =
+      event === "load"
+        ? this.loadListeners
+        : event === "progress"
+          ? this.progressListeners
+          : event === "buffer"
+            ? this.bufferListeners
+            : event === "end"
+              ? this.endListeners
+              : this.errorListeners;
+    target.add(listener as never);
+    return () => {
+      target.delete(listener as never);
+    };
+  }
+
+  play(): Promise<void> {
+    this.playCalls += 1;
+    this.onPlaySync?.(this);
+    if (this.failOnPlayError) {
+      this.state = "idle";
+      if (this.emitErrorOnPlayFail) {
+        this.emitError(this.emitErrorOnPlayFail);
+      }
+      return Promise.reject(this.failOnPlayError);
+    }
+    this.state = "playing";
+    return Promise.resolve();
+  }
+
+  preload(): void {}
+
+  pause(): void {
+    if (this.state === "playing") {
+      this.state = "paused";
+    }
+  }
+
+  seek(seconds: number): void {
+    this.seekHistory.push(seconds);
+    if (this.ignorePreLoadSeek && !this.loaded) {
+      // Simulate uninitialized HTMLAudioElement / AVPlayer before metadata arrives
+      return;
+    }
+    this.currentTime = seconds;
+  }
+
+  emitLoad(duration: number = this.duration): void {
+    this.loaded = true;
+    this.duration = duration;
+    for (const fn of [...this.loadListeners]) {
+      fn({ duration });
+    }
+  }
+
+  emitProgress(currentTime: number, duration: number = this.duration): void {
+    this.currentTime = currentTime;
+    this.duration = duration;
+    for (const fn of [...this.progressListeners]) {
+      fn({ currentTime, duration });
+    }
+  }
+
+  emitEnd(): void {
+    this.state = "ended";
+    for (const fn of [...this.endListeners]) {
+      fn();
+    }
+  }
+
+  emitError(err: AudioErrorInfo): void {
+    for (const fn of [...this.errorListeners]) {
+      fn(err);
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.state = "idle";
+  }
+}
+
+const SAMPLE_EPISODE = {
+  id: "ep_unit_01",
+  visibility: "private" as const,
+  title: "よしよし安眠テスト",
+  presetId: "yoshiyoshi_comfort" as const,
+  voice: "Achernar" as const,
+  durationTargetMin: 3 as const,
+  durationActualSec: 180,
+  status: "ready" as const,
+  progressDone: 3,
+  progressTotal: 3,
+  errorCode: null,
+  audioUrl: "/api/audio/ep_unit_01",
+  createdAt: "2026-12-29T12:00:00.000Z",
+  expiresAt: null,
+};
+
+async function withMockBrowserDom<T>(
+  config: {
+    readonly readOnlyVolume?: boolean;
+    readonly initialContextState?: "suspended" | "interrupted" | "running";
+    readonly throwOnCreateMediaElementSource?: boolean;
+  },
+  run: (env: {
+    readonly createdAudios: {
+      crossOrigin: string | null;
+      crossOriginAtSrcAssign: string | null;
+      src: string;
+      volume: number;
+      listeners: Map<string, Set<() => void>>;
+      triggerPlayEvent(): void;
+    }[];
+    readonly ctx: {
+      state: string;
+      currentTime: number;
+      resumeCalls: number;
+      sourceDisconnectCalls: number;
+      gainDisconnectCalls: number;
+      lastGainValue: number;
+    };
+    readonly actionHandlers: Map<string, (details?: unknown) => void>;
+  }) => Promise<T>,
+): Promise<T> {
+  const g = globalThis as Record<string, unknown>;
+  const prevWindow = g.window;
+  const prevDocument = g.document;
+  const prevAudio = g.Audio;
+  const prevNavigator = g.navigator;
+  const prevMediaMetadata = g.MediaMetadata;
+
+  const createdAudios: {
+    crossOrigin: string | null;
+    crossOriginAtSrcAssign: string | null;
+    src: string;
+    volume: number;
+    listeners: Map<string, Set<() => void>>;
+    triggerPlayEvent(): void;
+  }[] = [];
+
+  class MockHtmlAudio {
+    crossOrigin: string | null = null;
+    crossOriginAtSrcAssign: string | null = null;
+    private internalSrc = "";
+    private internalVolume = 1;
+    readonly listeners = new Map<string, Set<() => void>>();
+
+    constructor() {
+      createdAudios.push(this);
+    }
+
+    get src(): string {
+      return this.internalSrc;
+    }
+
+    set src(value: string) {
+      this.crossOriginAtSrcAssign = this.crossOrigin;
+      this.internalSrc = value;
+    }
+
+    get volume(): number {
+      return this.internalVolume;
+    }
+
+    set volume(value: number) {
+      if (config.readOnlyVolume) {
+        this.internalVolume = 1;
+        return;
+      }
+      this.internalVolume = value;
+    }
+
+    addEventListener(event: string, fn: () => void): void {
+      const set = this.listeners.get(event) ?? new Set<() => void>();
+      set.add(fn);
+      this.listeners.set(event, set);
+    }
+
+    removeEventListener(event: string, fn: () => void): void {
+      this.listeners.get(event)?.delete(fn);
+    }
+
+    triggerPlayEvent(): void {
+      for (const fn of [...(this.listeners.get("play") ?? [])]) {
+        fn();
+      }
+    }
+  }
+
+  const ctx = {
+    state: config.initialContextState ?? "suspended",
+    currentTime: 0,
+    resumeCalls: 0,
+    sourceDisconnectCalls: 0,
+    gainDisconnectCalls: 0,
+    lastGainValue: 1,
+    destination: {},
+    resume() {
+      this.resumeCalls += 1;
+      this.state = "running";
+      return Promise.resolve();
+    },
+    createMediaElementSource(_el: unknown) {
+      if (config.throwOnCreateMediaElementSource) {
+        throw new Error("MediaElementAudioSource rejected");
+      }
+      return {
+        connect: () => {},
+        disconnect: () => {
+          ctx.sourceDisconnectCalls += 1;
+        },
+      };
+    },
+    createGain() {
+      const param = {
+        value: 1,
+        cancelScheduledValues: () => {},
+        setTargetAtTime: (target: number) => {
+          param.value = target;
+          ctx.lastGainValue = target;
+        },
+        setValueAtTime: (target: number) => {
+          param.value = target;
+          ctx.lastGainValue = target;
+        },
+      };
+      return {
+        gain: param,
+        connect: () => {},
+        disconnect: () => {
+          ctx.gainDisconnectCalls += 1;
+        },
+      };
+    },
+  };
+
+  class MockAudioContext {
+    constructor() {
+      return ctx as never;
+    }
+  }
+
+  const actionHandlers = new Map<string, (details?: unknown) => void>();
+  const mediaSession = {
+    metadata: null as unknown,
+    playbackState: "none",
+    setActionHandler(action: string, fn: (details?: unknown) => void) {
+      actionHandlers.set(action, fn);
+    },
+    setPositionState() {},
+  };
+
+  class MockMediaMetadata {
+    readonly init: unknown;
+    constructor(init: unknown) {
+      this.init = init;
+    }
+  }
+
+  g.window = { AudioContext: MockAudioContext };
+  g.document = {};
+  g.Audio = MockHtmlAudio;
+  g.navigator = { mediaSession };
+  g.MediaMetadata = MockMediaMetadata;
+
+  try {
+    return await run({ createdAudios, ctx, actionHandlers });
+  } finally {
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+    if (prevDocument === undefined) delete g.document;
+    else g.document = prevDocument;
+    if (prevAudio === undefined) delete g.Audio;
+    else g.Audio = prevAudio;
+    if (prevNavigator === undefined) delete g.navigator;
+    else g.navigator = prevNavigator;
+    if (prevMediaMetadata === undefined) delete g.MediaMetadata;
+    else g.MediaMetadata = prevMediaMetadata;
+  }
+}
+
+test("PlaybackAdapter triggers voice and ambient play() synchronously in the same user gesture tick", async () => {
+  const created: FakeAudioPlayer[] = [];
+  let gesturePhase: "inside_click_turn" | "after_microtask" = "inside_click_turn";
+
+  const adapter = new PlaybackAdapter({
+    initialAmbient: "night_breeze",
+    initialGainStep: 40,
+    createAudioPlayer: (src, opts) => {
+      const fake = new FakeAudioPlayer(src, opts, {
+        onPlaySync: () => {
+          fake.playTickOrder =
+            gesturePhase === "inside_click_turn" ? created.length : 999;
+        },
+      });
+      created.push(fake);
+      return fake;
+    },
+  });
+
+  adapter.loadEpisode(SAMPLE_EPISODE);
+
+  const playPromise = adapter.play();
+  expect(created).toHaveLength(2);
+  expect(created[0]!.src).toBe("http://127.0.0.1:8787/api/audio/ep_unit_01");
+  expect(created[0]!.loop).toBe(false);
+  expect(created[0]!.playCalls).toBe(1);
+  expect(created[1]!.src).toBe("http://127.0.0.1:8787/api/ambient/night_breeze");
+  expect(created[1]!.loop).toBe(true);
+  expect(created[1]!.playCalls).toBe(1);
+
+  gesturePhase = "after_microtask";
+  await playPromise;
+  expect(adapter.status()).toBe("playing");
+  adapter.dispose();
+});
+
+test("web/audio-host createHost injects crossOrigin before src, resumes suspended & interrupted AudioContext across all 4 paths, disconnects on playerClose, and emits gain_bridge_failed fallback", async () => {
+  // 1) Normal Web / iOS GainNode bridge: crossOrigin timing, 4 resume paths, and playerClose disconnect
+  await withMockBrowserDom(
+    { readOnlyVolume: true, initialContextState: "suspended" },
+    async ({ createdAudios, ctx, actionHandlers }) => {
+      const hostEvents: { event: string; payload: unknown }[] = [];
+      const entries = new Map<
+        number,
+        {
+          id: number;
+          src: string;
+          settings: { volume: number; rate: number; loop: boolean };
+          el: unknown;
+        }
+      >();
+
+      const g = globalThis as Record<string, unknown>;
+      const origAudioRef = g.Audio;
+      const mockNshPlayer = {
+        audioState: () => ({ players: entries }),
+        audioContext: () => ctx,
+        hostEvent: (event: string, payload: unknown) => {
+          hostEvents.push({ event, payload });
+        },
+        playerElement(entry: {
+          id: number;
+          src: string;
+          settings: { volume: number; rate: number; loop: boolean };
+          el: any;
+        }) {
+          if (entry.el) return entry.el;
+          const AudioCtor = (globalThis as Record<string, any>).Audio;
+          const el = (entry.el = new AudioCtor());
+          this.playerApply(entry);
+          el.src = entry.src;
+          return el;
+        },
+        playerApply(entry: { el: any; settings: { volume: number } }) {
+          if (entry.el) entry.el.volume = entry.settings.volume;
+        },
+        playerResume(id: number) {
+          const entry = entries.get(id);
+          if (entry) this.playerElement(entry);
+        },
+        playerClose(id: number) {
+          const entry = entries.get(id);
+          if (entry) {
+            entry.el = null;
+            entries.delete(id);
+          }
+        },
+      };
+
+      const webHost = await createHost(mockNshPlayer);
+      const caps = webHost.call("yoshi.audio.capabilities") as {
+        gainBridge: boolean;
+        volumeReadOnly: boolean;
+        mediaSession: boolean;
+      };
+      expect(caps).toEqual({
+        platform: "web",
+        gainBridge: true,
+        volumeReadOnly: true,
+        mediaSession: true,
+      });
+
+      const entry = {
+        id: 1,
+        src: "http://127.0.0.1:8787/api/audio/ep_1",
+        settings: { volume: 0.4, rate: 1, loop: false },
+        el: null as any,
+      };
+      entries.set(1, entry);
+
+      // Path 1: ensureGainGraph resumes "suspended" AudioContext and sets crossOrigin="anonymous" BEFORE src assignment
+      const el = mockNshPlayer.playerElement(entry);
+      expect(g.Audio).toBe(origAudioRef);
+      const audioEl = createdAudios[createdAudios.length - 1]!;
+      expect(audioEl.crossOriginAtSrcAssign).toBe("anonymous");
+      expect(ctx.resumeCalls).toBe(1);
+      expect(ctx.state).toBe("running");
+
+      // Path 2: wrapped player.playerResume resumes iOS Safari "interrupted" AudioContext
+      ctx.state = "interrupted";
+      mockNshPlayer.playerResume(1);
+      expect(ctx.resumeCalls).toBe(2);
+      expect(ctx.state).toBe("running");
+
+      // Path 3: <audio> "play" event listener resumes "interrupted" AudioContext
+      ctx.state = "interrupted";
+      el.triggerPlayEvent();
+      expect(ctx.resumeCalls).toBe(3);
+      expect(ctx.state).toBe("running");
+
+      // Path 4: MediaSession "play" action handler resumes "interrupted" AudioContext and emits play host action
+      webHost.post("yoshi.audio.mediaSession", {
+        active: true,
+        title: "雨夜",
+        playbackState: "playing",
+        positionSec: 5,
+        durationSec: 120,
+      });
+      ctx.state = "interrupted";
+      actionHandlers.get("play")?.();
+      expect(ctx.resumeCalls).toBe(4);
+      expect(ctx.state).toBe("running");
+      expect(hostEvents[hostEvents.length - 1]).toEqual({
+        event: "yoshi.audio.action",
+        payload: { action: "play" },
+      });
+
+      // playerClose disconnects MediaElementSource + GainNode and removes play listener
+      mockNshPlayer.playerClose(1);
+      expect(ctx.sourceDisconnectCalls).toBe(1);
+      expect(ctx.gainDisconnectCalls).toBe(1);
+      expect(audioEl.listeners.get("play")?.size ?? 0).toBe(0);
+    },
+  );
+
+  // 2) Lazy ensureGainGraph failure on read-only volume device emits `gain_bridge_failed` -> PlaybackAdapter degrades to `/mix`
+  await withMockBrowserDom(
+    {
+      readOnlyVolume: true,
+      initialContextState: "suspended",
+      throwOnCreateMediaElementSource: true,
+    },
+    async () => {
+      const hostListeners = new Set<(payload: unknown) => void>();
+      const entries = new Map<number, any>();
+      const mockNshPlayer = {
+        audioState: () => ({ players: entries }),
+        audioContext: () => {
+          const win = (globalThis as Record<string, any>).window;
+          const Ctx = win.AudioContext;
+          return new Ctx();
+        },
+        hostEvent: (event: string, payload: unknown) => {
+          if (event === "yoshi.audio.action") {
+            for (const fn of [...hostListeners]) fn(payload);
+          }
+        },
+        playerElement(entry: any) {
+          if (entry.el) return entry.el;
+          const AudioCtor = (globalThis as any).Audio;
+          const el = (entry.el = new AudioCtor());
+          el.src = entry.src;
+          return el;
+        },
+        playerApply() {},
+      };
+
+      const webHost = await createHost(mockNshPlayer);
+      const bridge: HostBridgeLike = {
+        available: () => true,
+        call: async (name, args) => webHost.call(name, args) as never,
+        post: (name, args) => webHost.post(name, args),
+        on: (_name, listener) => {
+          hostListeners.add(listener as (payload: unknown) => void);
+          return () => {
+            hostListeners.delete(listener as (payload: unknown) => void);
+          };
+        },
+      };
+
+      const openedUrls: string[] = [];
+      let nextEntryId = 1;
+      const adapter = new PlaybackAdapter({
+        hostBridge: bridge,
+        initialAmbient: "rain",
+        initialGainStep: 40,
+        createAudioPlayer: (src, opts) => {
+          openedUrls.push(src);
+          return new FakeAudioPlayer(src, opts, {
+            onPlaySync: () => {
+              if (!src.includes("/mix?")) {
+                const entry = {
+                  id: nextEntryId++,
+                  src,
+                  settings: {
+                    volume: opts?.volume ?? 1,
+                    rate: 1,
+                    loop: Boolean(opts?.loop),
+                  },
+                  el: null,
+                };
+                entries.set(entry.id, entry);
+                mockNshPlayer.playerElement(entry);
+              }
+            },
+          });
+        },
+      });
+
+      await Promise.resolve();
+      await Promise.resolve();
+      // Before lazy element creation, adapter still believes GainNode bridge is available
+      expect(adapter.engineMode()).toBe("dual");
+      expect(adapter.webCapabilities().gainBridge).toBe(true);
+
+      adapter.loadEpisode(SAMPLE_EPISODE, { ambient: "rain", gainStep: 40 });
+      await adapter.play();
+
+      // Lazy graph failure notified PlaybackAdapter via `gain_bridge_failed` -> degraded to single_mix
+      expect(adapter.webCapabilities().gainBridge).toBe(false);
+      expect(adapter.engineMode()).toBe("single_mix");
+      expect(adapter.fallbackReason()).toBe("readonly_volume");
+      expect(
+        openedUrls.some((u) =>
+          u.includes("/api/episodes/ep_unit_01/mix?ambient=rain&gainStep=40&download=0"),
+        ),
+      ).toBe(true);
+      adapter.dispose();
+    },
+  );
+});
+
+test("PlaybackAdapter auto-degrades to single-track /mix on dual-track conflict or read-only volume, and reloads on discrete gainStep change", async () => {
+  const createdUrls: string[] = [];
+  const players: FakeAudioPlayer[] = [];
+
+  // 1) Dual-track concurrency conflict on ambient track -> automatic fallback to /mix
+  const conflictAdapter = new PlaybackAdapter({
+    initialAmbient: "rain",
+    initialGainStep: 40,
+    createAudioPlayer: (src, opts) => {
+      createdUrls.push(src);
+      const isAmbient = src.includes("/api/ambient/");
+      const fake = new FakeAudioPlayer(src, opts, {
+        failOnPlayError: isAmbient
+          ? Object.assign(new Error("audio focus conflict"), {
+              code: "unavailable",
+            })
+          : null,
+      });
+      players.push(fake);
+      return fake;
+    },
+  });
+
+  conflictAdapter.loadEpisode(SAMPLE_EPISODE, {
+    ambient: "rain",
+    gainStep: 40,
+  });
+  await conflictAdapter.play();
+
+  expect(conflictAdapter.engineMode()).toBe("single_mix");
+  expect(conflictAdapter.fallbackReason()).toBe("dual_conflict");
+  expect(
+    createdUrls.some((u) =>
+      u.includes("/api/episodes/ep_unit_01/mix?ambient=rain&gainStep=40&download=0"),
+    ),
+  ).toBe(true);
+
+  // Changing discrete gainStep in single_mix reloads /mix stream while preserving seek position
+  conflictAdapter.seekTo(42);
+  conflictAdapter.setAmbientGainStep(60);
+  expect(
+    createdUrls.some((u) =>
+      u.includes("/api/episodes/ep_unit_01/mix?ambient=rain&gainStep=60&download=0"),
+    ),
+  ).toBe(true);
+  expect(conflictAdapter.currentTimeSec()).toBe(42);
+  conflictAdapter.dispose();
+
+  // 2) Host bridge reports iOS-like read-only volume without GainNode -> auto-switches to single_mix
+  const hostBridge: HostBridgeLike = {
+    available: () => true,
+    on: () => () => {},
+    post: () => {},
+    call: async (name) => {
+      if (name === "yoshi.audio.capabilities") {
+        return {
+          gainBridge: false,
+          volumeReadOnly: true,
+          mediaSession: false,
+        } as never;
+      }
+      return null as never;
+    },
+  };
+
+  const iosFallbackUrls: string[] = [];
+  const iosAdapter = new PlaybackAdapter({
+    hostBridge,
+    createAudioPlayer: (src, opts) => {
+      iosFallbackUrls.push(src);
+      return new FakeAudioPlayer(src, opts, { readOnlyVolume: true });
+    },
+  });
+
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(iosAdapter.engineMode()).toBe("single_mix");
+  expect(iosAdapter.fallbackReason()).toBe("readonly_volume");
+  iosAdapter.loadEpisode(SAMPLE_EPISODE, { ambient: "fireplace", gainStep: 20 });
+  await iosAdapter.play();
+  expect(iosFallbackUrls[0]).toBe(
+    "http://127.0.0.1:8787/api/episodes/ep_unit_01/mix?ambient=fireplace&gainStep=20&download=0",
+  );
+  iosAdapter.dispose();
+});
+
+test("single_mix voice completion skips unattenuated ambient tail on readonly_volume and gracefully finishes on non-gesture not-allowed", async () => {
+  // Branch A: `readonly_volume` fallback must NOT start bare unattenuated `ambientPlayer` on voice end
+  const roPlayers: FakeAudioPlayer[] = [];
+  const roBridge: HostBridgeLike = {
+    available: () => true,
+    on: () => () => {},
+    post: () => {},
+    call: async (name) =>
+      (name === "yoshi.audio.capabilities"
+        ? { gainBridge: false, volumeReadOnly: true, mediaSession: false }
+        : null) as never,
+  };
+  const roAdapter = new PlaybackAdapter({
+    hostBridge: roBridge,
+    initialSleepTimerMinutes: 30,
+    createAudioPlayer: (src, opts) => {
+      const p = new FakeAudioPlayer(src, opts, { readOnlyVolume: true });
+      roPlayers.push(p);
+      return p;
+    },
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  roAdapter.loadEpisode(SAMPLE_EPISODE, { ambient: "rain", gainStep: 20 });
+  await roAdapter.play();
+  expect(roPlayers).toHaveLength(1);
+  expect(roPlayers[0]!.src).toContain("/mix?");
+
+  roPlayers[0]!.emitEnd();
+  expect(roPlayers).toHaveLength(1); // No bare `/api/ambient/rain` player created!
+  expect(roAdapter.status()).toBe("ended");
+  expect(roAdapter.errorMessage()).toBeNull();
+  roAdapter.dispose();
+
+  // Branch B: manual/conflict `single_mix` where non-gesture `ambientPlayer.play()` rejects with `not-allowed`
+  const mixPlayers: FakeAudioPlayer[] = [];
+  const manualMixAdapter = new PlaybackAdapter({
+    initialEngineMode: "single_mix",
+    initialSleepTimerMinutes: 30,
+    createAudioPlayer: (src, opts) => {
+      const isAmbient = src.includes("/api/ambient/");
+      const p = new FakeAudioPlayer(src, opts, {
+        failOnPlayError: isAmbient
+          ? Object.assign(new Error("play() without user gesture"), {
+              code: "not-allowed",
+            })
+          : null,
+        emitErrorOnPlayFail: isAmbient
+          ? { code: "not-allowed", message: "NotAllowedError" }
+          : null,
+      });
+      mixPlayers.push(p);
+      return p;
+    },
+  });
+
+  manualMixAdapter.loadEpisode(SAMPLE_EPISODE, { ambient: "rain", gainStep: 40 });
+  await manualMixAdapter.play();
+  expect(mixPlayers).toHaveLength(1);
+
+  mixPlayers[0]!.emitEnd();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(mixPlayers).toHaveLength(2);
+  expect(mixPlayers[1]!.disposed).toBe(true);
+  expect(manualMixAdapter.status()).toBe("ended");
+  expect(manualMixAdapter.errorMessage()).toBeNull();
+  expect(manualMixAdapter.statusNotice()).toBeNull();
+  manualMixAdapter.dispose();
+});
+
+test("PlaybackAdapter regression checks: seek revival from paused/ended/tail (3a), single_mix setAmbientVolume reload (3b), fade restore on ambient none (3c), and pendingVoiceSeekSec guard (3d)", async () => {
+  // --- 3a: seekTo revives voice from paused ambient_tail and preserves custom seek from ended ---
+  const tailPlayers: FakeAudioPlayer[] = [];
+  const seekAdapter = new PlaybackAdapter({
+    initialEngineMode: "single_mix",
+    initialSleepTimerMinutes: 30,
+    createAudioPlayer: (src, opts) => {
+      const p = new FakeAudioPlayer(src, opts);
+      tailPlayers.push(p);
+      return p;
+    },
+  });
+
+  seekAdapter.loadEpisode(SAMPLE_EPISODE, { ambient: "rain", gainStep: 40 });
+  await seekAdapter.play();
+  // End mix track -> enters `ambient_tail` with tail ambient player
+  tailPlayers[0]!.emitEnd();
+  await Promise.resolve();
+  expect(seekAdapter.status()).toBe("ambient_tail");
+  const tailAmbientPlayer = tailPlayers[1]!;
+  expect(tailAmbientPlayer.src).toContain("/api/ambient/rain");
+
+  // Pause during `ambient_tail`, then seek to 55s -> disposes tail ambient, keeps `paused` at 55s, revives mix voice on play()
+  seekAdapter.pause();
+  expect(seekAdapter.status()).toBe("paused");
+  seekAdapter.seekTo(55);
+  expect(tailAmbientPlayer.disposed).toBe(true);
+  expect(seekAdapter.status()).toBe("paused");
+  expect(seekAdapter.currentTimeSec()).toBe(55);
+
+  await seekAdapter.play();
+  expect(seekAdapter.status()).toBe("playing");
+  expect(seekAdapter.currentTimeSec()).toBe(55);
+  const revivedMix = tailPlayers[tailPlayers.length - 1]!;
+  expect(revivedMix.src).toContain("/mix?");
+
+  // Reach natural `ended` (with ambient = "none"), seek to 45s -> transitions to `paused` at 45s and `play()` does NOT reset to 0s
+  seekAdapter.setAmbient("none");
+  const latestMix = tailPlayers[tailPlayers.length - 1]!;
+  latestMix.emitEnd();
+  expect(seekAdapter.status()).toBe("ended");
+
+  seekAdapter.seekTo(45);
+  expect(seekAdapter.status()).toBe("paused");
+  expect(seekAdapter.currentTimeSec()).toBe(45);
+  await seekAdapter.play();
+  expect(seekAdapter.status()).toBe("playing");
+  expect(seekAdapter.currentTimeSec()).toBe(45);
+  seekAdapter.dispose();
+
+  // --- 3b: setAmbientVolume() in single_mix mode reloads /mix stream instead of short-circuiting ---
+  const mixReloadUrls: string[] = [];
+  const mixVolAdapter = new PlaybackAdapter({
+    initialEngineMode: "single_mix",
+    initialAmbient: "rain",
+    initialGainStep: 40,
+    createAudioPlayer: (src, opts) => {
+      mixReloadUrls.push(src);
+      return new FakeAudioPlayer(src, opts);
+    },
+  });
+  mixVolAdapter.loadEpisode(SAMPLE_EPISODE, { ambient: "rain", gainStep: 40 });
+  await mixVolAdapter.play();
+  expect(mixReloadUrls).toHaveLength(1);
+  expect(mixReloadUrls[0]).toContain("gainStep=40");
+
+  mixVolAdapter.setAmbientVolume(0.8);
+  expect(mixVolAdapter.ambientGainStep()).toBe(80);
+  expect(mixReloadUrls).toHaveLength(2);
+  expect(mixReloadUrls[1]).toContain("gainStep=80");
+  mixVolAdapter.dispose();
+
+  // --- 3c: switching ambient to "none" during 60-minute safety fade-out immediately restores voicePlayer volume ---
+  let fakeClock = 10_000;
+  const fadePlayers: FakeAudioPlayer[] = [];
+  const fadeAdapter = new PlaybackAdapter({
+    now: () => fakeClock,
+    initialSleepTimerMinutes: 0,
+    initialAmbient: "rain",
+    initialGainStep: 40,
+    initialVoiceVolume: 0.9,
+    createAudioPlayer: (src, opts) => {
+      const p = new FakeAudioPlayer(src, opts);
+      fadePlayers.push(p);
+      return p;
+    },
+  });
+  fadeAdapter.loadEpisode(SAMPLE_EPISODE, { ambient: "rain", gainStep: 40 });
+  await fadeAdapter.play();
+  const activeVoice = fadePlayers[0]!;
+  expect(activeVoice.volume).toBe(0.9);
+
+  // Enter final 5 seconds of 60-minute unattended ambient safety cap
+  fakeClock = 10_000 + UNATTENDED_AMBIENT_CAP_MS - 5_000;
+  fadeAdapter.evaluateSleepTimerNow();
+  expect(fadeAdapter.fadeMultiplier()).toBeLessThan(0.2);
+  expect(activeVoice.volume).toBeLessThan(0.2);
+
+  // Switch ambient to "none": safety fade cancels and voicePlayer volume immediately recovers to 0.9
+  fadeAdapter.setAmbient("none");
+  expect(fadeAdapter.fadeMultiplier()).toBe(1);
+  expect(activeVoice.volume).toBe(0.9);
+  fadeAdapter.dispose();
+
+  // --- 3d: pendingVoiceSeekSec prevents initial 0s progress event before `load` from clobbering sought position ---
+  const preLoadPlayers: FakeAudioPlayer[] = [];
+  const preSeekAdapter = new PlaybackAdapter({
+    initialAmbient: "none",
+    createAudioPlayer: (src, opts) => {
+      const p = new FakeAudioPlayer(src, opts, { ignorePreLoadSeek: true });
+      preLoadPlayers.push(p);
+      return p;
+    },
+  });
+  preSeekAdapter.loadEpisode(SAMPLE_EPISODE, { ambient: "none" });
+  preSeekAdapter.seekTo(72);
+  expect(preSeekAdapter.currentTimeSec()).toBe(72);
+
+  await preSeekAdapter.play();
+  const voiceTrack = preLoadPlayers[0]!;
+  // Stale 0s progress before `load` must NOT overwrite `currentTimeSec()`
+  voiceTrack.emitProgress(0, 180);
+  expect(preSeekAdapter.currentTimeSec()).toBe(72);
+
+  // `load` consumes `pendingVoiceSeekSec`, applies seek(72), and subsequent progress updates normally
+  voiceTrack.emitLoad(180);
+  expect(voiceTrack.currentTime).toBe(72);
+  expect(preSeekAdapter.currentTimeSec()).toBe(72);
+  voiceTrack.emitProgress(73.5, 180);
+  expect(preSeekAdapter.currentTimeSec()).toBe(73.5);
+  preSeekAdapter.dispose();
+});
+
+test("Sleep timer computes smooth 10s exponential fade curve and enforces 60-minute ambient safety stop even when timer is off", async () => {
+  expect(computeSleepFadeMultiplier(12_000, SLEEP_FADE_WINDOW_MS)).toBe(1);
+  expect(computeSleepFadeMultiplier(10_000, SLEEP_FADE_WINDOW_MS)).toBe(1);
+  const f8 = computeSleepFadeMultiplier(8_000, SLEEP_FADE_WINDOW_MS);
+  const f5 = computeSleepFadeMultiplier(5_000, SLEEP_FADE_WINDOW_MS);
+  const f2 = computeSleepFadeMultiplier(2_000, SLEEP_FADE_WINDOW_MS);
+  expect(f8).toBeLessThan(1);
+  expect(f8).toBeGreaterThan(f5);
+  expect(f5).toBeGreaterThan(f2);
+  expect(f2).toBeGreaterThan(0);
+  expect(computeSleepFadeMultiplier(0, SLEEP_FADE_WINDOW_MS)).toBe(0);
+
+  expect(resolveEffectiveAutoStopMs(0, true)).toBe(UNATTENDED_AMBIENT_CAP_MS);
+  expect(resolveEffectiveAutoStopMs(0, false)).toBeNull();
+  expect(
+    shouldContinueAmbientAfterVoiceEnd({
+      ambient: "night_breeze",
+      ambientVolumeLinear: 0.4,
+      remainingAutoStopMs: 3_000_000,
+    }),
+  ).toBe(true);
+
+  let fakeNow = 1_000_000;
+  const players: FakeAudioPlayer[] = [];
+  const adapter = new PlaybackAdapter({
+    now: () => fakeNow,
+    initialSleepTimerMinutes: 0,
+    initialAmbient: "rain",
+    initialGainStep: 40,
+    createAudioPlayer: (src, opts) => {
+      const p = new FakeAudioPlayer(src, opts);
+      players.push(p);
+      return p;
+    },
+  });
+
+  adapter.loadEpisode(SAMPLE_EPISODE, { ambient: "rain", gainStep: 40 });
+  await adapter.play();
+  expect(players).toHaveLength(2);
+  const voicePlayer = players[0]!;
+  const ambientPlayer = players[1]!;
+
+  fakeNow += 3 * 60_000;
+  voicePlayer.emitEnd();
+  expect(adapter.status()).toBe("ambient_tail");
+  expect(ambientPlayer.disposed).toBe(false);
+
+  fakeNow = 1_000_000 + UNATTENDED_AMBIENT_CAP_MS - 5_000;
+  adapter.evaluateSleepTimerNow();
+  expect(adapter.fadeMultiplier()).toBeLessThan(0.2);
+  expect(adapter.fadeMultiplier()).toBeGreaterThan(0.05);
+  expect(ambientPlayer.volume).toBeLessThan(0.4 * 0.2);
+
+  fakeNow = 1_000_000 + UNATTENDED_AMBIENT_CAP_MS;
+  adapter.evaluateSleepTimerNow();
+  expect(adapter.status()).toBe("ended");
+  expect(ambientPlayer.disposed).toBe(true);
+  adapter.dispose();
+});
+
+test("Storage preferences enforce < 4 KiB ceiling and sanitize malformed fields", async () => {
+  const backing = new Map<string, string>();
+  const memStorage: StorageLike = {
+    getItem: async (k) => backing.get(k) ?? null,
+    setItem: async (k, v) => {
+      backing.set(k, v);
+    },
+    removeItem: async (k) => {
+      backing.delete(k);
+    },
+  };
+
+  const saved = await savePreferences(
+    {
+      defaultPreset: "rainy_night_talk",
+      defaultVoice: "Despina",
+      defaultGainStep: 60,
+      sleepTimerMinutes: 15,
+      devToken: "valid_token_123",
+    },
+    DEFAULT_USER_PREFERENCES,
+    memStorage,
+  );
+  expect(saved.saved).toBe(true);
+  expect(saved.bytes).toBeLessThan(MAX_PREFERENCES_BYTES);
+
+  const loaded = await loadPreferences(memStorage);
+  expect(loaded.defaultPreset).toBe("rainy_night_talk");
+  expect(loaded.defaultVoice).toBe("Despina");
+  expect(loaded.defaultGainStep).toBe(60);
+  expect(loaded.sleepTimerMinutes).toBe(15);
+  expect(loaded.devToken).toBe("valid_token_123");
+
+  backing.set(
+    PREFERENCES_STORAGE_KEY,
+    JSON.stringify({
+      defaultPreset: "sleep_breathing",
+      hugeScriptLeak: "あ".repeat(3000),
+    }),
+  );
+  const fallbackFromOversized = await loadPreferences(memStorage);
+  expect(fallbackFromOversized).toEqual(DEFAULT_USER_PREFERENCES);
+});
