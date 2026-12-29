@@ -9,6 +9,9 @@ export const GEMINI_V1BETA_BASE_URL =
 export const GEMINI_TTS_MODEL = "gemini-3.8-flash-tts" as const;
 export const GEMINI_FLASH_MODEL = "gemini-3.8-flash" as const;
 
+export const PROTOBUF_INT32_MIN = -2_147_483_648 as const;
+export const PROTOBUF_INT32_MAX = 2_147_483_647 as const;
+
 /**
  * Empirically validated point-in-time non-verbal inline tags for `gemini-3.8-flash-tts`.
  *
@@ -339,9 +342,13 @@ export function buildTtsRequestBody(
     }
   }
   if (input.seed !== undefined) {
-    if (!Number.isSafeInteger(input.seed)) {
+    if (
+      !Number.isInteger(input.seed) ||
+      input.seed < PROTOBUF_INT32_MIN ||
+      input.seed > PROTOBUF_INT32_MAX
+    ) {
       throw new RangeError(
-        `TTS seed must be a safe integer (got ${String(input.seed)})`,
+        `TTS seed must be a 32-bit signed integer in [${PROTOBUF_INT32_MIN}, ${PROTOBUF_INT32_MAX}] (got ${String(input.seed)})`,
       );
     }
   }
@@ -786,12 +793,28 @@ interface ParsedAudioChunk {
 }
 
 function parseMimeSampleRate(mimeType: string): number {
-  const match = /(?:^|;)\s*rate=(\d+)/i.exec(mimeType);
+  const match = /(?:^|;)\s*rate=([^\s;]+)/i.exec(mimeType);
   if (!match?.[1]) {
     return TTS_AUDIO_FORMAT.sampleRate;
   }
+  if (!/^\d+$/.test(match[1])) {
+    throw new GeminiContractError({
+      code: "INVALID_RESPONSE",
+      message: `Invalid sampleRate in Gemini TTS MIME type: ${mimeType}`,
+      retryable: false,
+      refundQuota: true,
+    });
+  }
   const rate = Number(match[1]);
-  return Number.isInteger(rate) && rate > 0 ? rate : TTS_AUDIO_FORMAT.sampleRate;
+  if (!Number.isSafeInteger(rate) || rate < 1) {
+    throw new GeminiContractError({
+      code: "INVALID_RESPONSE",
+      message: `Invalid sampleRate (${String(rate)}) in Gemini TTS MIME type: ${mimeType}`,
+      retryable: false,
+      refundQuota: true,
+    });
+  }
+  return rate;
 }
 
 function decodeAudioPartBytes(buf: Buffer, mimeType: string): ParsedAudioChunk {
@@ -851,10 +874,15 @@ function decodeAudioPartBytes(buf: Buffer, mimeType: string): ParsedAudioChunk {
         refundQuota: true,
       });
     }
-    if (audioFormat !== 1 || bitsPerSample !== 16 || numChannels < 1) {
+    if (
+      audioFormat !== 1 ||
+      bitsPerSample !== 16 ||
+      numChannels < 1 ||
+      sampleRate < 1
+    ) {
       throw new GeminiContractError({
         code: "INVALID_RESPONSE",
-        message: `Unsupported WAV encoding (format=${String(audioFormat)}, channels=${String(numChannels)}, bits=${String(bitsPerSample)})`,
+        message: `Unsupported WAV encoding (format=${String(audioFormat)}, channels=${String(numChannels)}, sampleRate=${String(sampleRate)}, bits=${String(bitsPerSample)})`,
         retryable: false,
         refundQuota: true,
       });
@@ -1055,6 +1083,17 @@ export function extractTtsAudioParts(
 ): ExtractedTtsAudio {
   const { parts, finishReason, modelVersion, responseId } =
     validateAndUnwrapCandidate(responseBody, context);
+
+  if (finishReason === "MAX_TOKENS") {
+    throw new GeminiContractError({
+      code: "INVALID_RESPONSE",
+      message: "Gemini TTS audio output was truncated by MAX_TOKENS",
+      retryable: false,
+      refundQuota: true,
+      httpStatus: context?.httpStatus ?? 200,
+      finishReason,
+    });
+  }
 
   const pcmSlices: Buffer[] = [];
   let primaryMimeType: string | null = null;
