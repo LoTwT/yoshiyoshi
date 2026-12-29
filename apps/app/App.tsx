@@ -1,150 +1,1940 @@
 import {
+  AMBIENTS,
   AMBIENT_MAP,
-  DEFAULT_DURATION_TIER,
-  DEFAULT_GAIN_STEP,
-  DEFAULT_PLAYBACK_MODE,
+  DURATION_TIERS,
   GAIN_STEPS,
+  MAX_CUSTOM_HINT_CHARS,
+  PLAYBACK_MODES,
   PRESETS,
+  PRESET_MAP,
+  SLEEP_TIMER_OPTIONS,
   VOICES,
+  VOICE_MAP,
   gainStepToLinear,
-  isHealthResponse,
-  parseGainStepParam,
+  isTerminalEpisodeStatus,
   validateCreateEpisodeRequest,
+  type AmbientId,
+  type AmbientMeta,
+  type DurationTier,
+  type EpisodeDetail,
+  type EpisodeStatus,
+  type EpisodeSummary,
   type GainStep,
+  type PlaybackMode,
+  type PresetId,
+  type PresetMeta,
+  type SleepTimerMinutes,
+  type VoiceId,
+  type VoiceMeta,
 } from "@yoshiyoshi/shared";
 import {
   AudioPlayer,
+  Scroll,
+  Text,
+  View,
+  batch,
+  cleanup,
   computed,
   mount,
   openUrl,
+  platform,
+  safeArea,
+  setColorScheme,
   signal,
-  Storage,
-  Text,
-  View,
+  type JSX,
 } from "nsh";
+// NSH 0.10.1 declares the native text-field primitive `<Input>` in `"nsh/base"`,
+// which compiles directly to the host `"input"` element without external deps.
+import { Input } from "nsh/base";
+import {
+  DEFAULT_API_BASE_URL,
+  DURATION_WAIT_HINTS,
+  YoshiApiError,
+  createApiClient,
+  formatEpisodeStageLabel,
+} from "./src/api";
+import { SectionCard, StatusBadge, TactileSlider } from "./src/components";
+import {
+   PlaybackAdapter,
+  resolveLockScreenHint,
+} from "./src/playback-adapter";
+import {
+  DEFAULT_USER_PREFERENCES,
+  MAX_DEV_TOKEN_CHARS,
+  loadPreferences,
+  savePreferences,
+  type UserPreferences,
+} from "./src/preferences";
+import {
+  clampUnit,
+  formatClockSec,
+  formatRemainingCountdown,
+} from "./src/sleep-timer";
 
-const STORAGE_PRESET_KEY = "yoshiyoshi:selectedPresetId";
-const DEV_SERVER_BASE_URL = "http://127.0.0.1:8787";
+export type MainTab = "library" | "create" | "player";
+
+const EPISODE_POLL_INTERVAL_MS = 1200;
+
+const QUICK_MOOD_HINTS: readonly string[] = [
+  "今日一日頑張ったことを優しく褒めてほしい",
+  "窓の外の雨音を聴きながら静かに眠りたい",
+  "考え事をやめて深呼吸に集中させてほしい",
+];
+
+const PIPELINE_STEPS: readonly {
+  readonly status: EpisodeStatus;
+  readonly label: string;
+}[] = [
+  { status: "queued", label: "待機" },
+  { status: "planning", label: "台本" },
+  { status: "synthesizing", label: "音声合成" },
+  { status: "mastering", label: "立体整音" },
+  { status: "ready", label: "完了" },
+];
 
 export async function openEpisodeExportUrl(url: string): Promise<boolean> {
   const result = await openUrl(url);
   return result.opened;
 }
 
-export function createPreviewAudioPlayer(url: string, gainStep: GainStep): AudioPlayer {
+export function createPreviewAudioPlayer(
+  url: string,
+  gainStep: GainStep,
+): AudioPlayer {
   return new AudioPlayer(url, {
     volume: gainStepToLinear(gainStep),
     loop: false,
   });
 }
 
-function App() {
-  const presetIndex = signal(0);
-  const voiceIndex = signal(0);
-  const gainStep = signal<GainStep>(DEFAULT_GAIN_STEP);
-  const serverStatus = signal("unchecked");
+function pipelineStepRank(status: EpisodeStatus): number {
+  switch (status) {
+    case "queued":
+      return 0;
+    case "planning":
+      return 1;
+    case "synthesizing":
+      return 2;
+    case "mastering":
+      return 3;
+    case "ready":
+      return 4;
+    case "failed":
+      return -1;
+  }
+}
 
-  const currentPreset = computed(() => PRESETS[presetIndex()] ?? PRESETS[0]!);
-  const currentVoice = computed(() => VOICES[voiceIndex()] ?? VOICES[0]!);
+function computeGenerationProgressPercent(episode: EpisodeSummary): number {
+  switch (episode.status) {
+    case "queued":
+      return 8;
+    case "planning":
+      return 24;
+    case "synthesizing": {
+      if (episode.progressTotal > 0) {
+        const ratio = clampUnit(episode.progressDone / episode.progressTotal);
+        return Math.round(30 + ratio * 48);
+      }
+      return 48;
+    }
+    case "mastering":
+      return 88;
+    case "ready":
+      return 100;
+    case "failed":
+      return 0;
+  }
+}
 
-  const contractCheck = computed(() =>
+function describeApiError(err: unknown, fallbackJa: string): string {
+  if (err instanceof YoshiApiError) {
+    if (err.kind === "offline") {
+      return `ローカルサーバー (${DEFAULT_API_BASE_URL}) に接続できません。サーバー起動後に再試行してください。`;
+    }
+    if (err.code) {
+      return `${err.message} (${err.code})`;
+    }
+    return err.message;
+  }
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  return fallbackJa;
+}
+
+function App(): JSX.Element {
+  try {
+    setColorScheme("dark");
+  } catch {
+    // Headless or fixed-appearance hosts keep nsh.json `"appearance": "dark"`.
+  }
+
+  const activeTab = signal<MainTab>("library");
+  const prefs = signal<UserPreferences>(DEFAULT_USER_PREFERENCES);
+  const serverBadge = signal<"checking" | "online" | "degraded" | "offline">(
+    "checking",
+  );
+
+  // Server presets (hydrated immediately from `@yoshiyoshi/shared`, synced with `/api/presets`).
+  const availablePresets = signal<readonly PresetMeta[]>(PRESETS);
+  const availableVoices = signal<readonly VoiceMeta[]>(VOICES);
+  const availableAmbients = signal<readonly AmbientMeta[]>(AMBIENTS);
+
+  // Library state
+  const episodes = signal<readonly EpisodeSummary[]>([]);
+  const libraryLoading = signal(false);
+  const libraryError = signal<string | null>(null);
+  const libraryOffline = signal(false);
+  const deletingId = signal<string | null>(null);
+  const libraryNotice = signal<string | null>(null);
+
+  // Create (Japanese Bedtime Workshop) state
+  const selectedPresetId = signal<PresetId>(DEFAULT_USER_PREFERENCES.defaultPreset);
+  const selectedVoiceId = signal<VoiceId>(DEFAULT_USER_PREFERENCES.defaultVoice);
+  const selectedDuration = signal<DurationTier>(
+    DEFAULT_USER_PREFERENCES.defaultDurationTier,
+  );
+  const selectedPlaybackMode = signal<PlaybackMode>(
+    DEFAULT_USER_PREFERENCES.playbackMode,
+  );
+  const selectedAmbientId = signal<AmbientId>(
+    DEFAULT_USER_PREFERENCES.defaultAmbient,
+  );
+  const selectedGainStep = signal<GainStep>(DEFAULT_USER_PREFERENCES.defaultGainStep);
+  const customHint = signal("");
+  const devToken = signal("");
+  const showDevTokenInput = signal(false);
+
+  const submittingCreate = signal(false);
+  const createError = signal<string | null>(null);
+  const activeGeneration = signal<EpisodeSummary | EpisodeDetail | null>(null);
+  const pollingActive = signal(false);
+
+  // Player auxiliary UI state
+  const progressTrackWidth = signal(280);
+  const exportFeedback = signal<string | null>(null);
+
+  const api = createApiClient({
+    baseUrl: DEFAULT_API_BASE_URL,
+    getDevToken: () => devToken(),
+  });
+
+  const adapter = new PlaybackAdapter({
+    baseUrl: DEFAULT_API_BASE_URL,
+    initialAmbient: DEFAULT_USER_PREFERENCES.defaultAmbient,
+    initialGainStep: DEFAULT_USER_PREFERENCES.defaultGainStep,
+    initialSleepTimerMinutes: DEFAULT_USER_PREFERENCES.sleepTimerMinutes,
+  });
+
+  let pollTimer: number | undefined = undefined;
+  let pollGenerationSeq = 0;
+
+  const stopPolling = () => {
+    pollGenerationSeq += 1;
+    if (pollTimer !== undefined) {
+      clearTimeout(pollTimer);
+      pollTimer = undefined;
+    }
+    pollingActive.set(false);
+  };
+
+  cleanup(() => {
+    stopPolling();
+    adapter.dispose();
+  });
+
+  const persistPreferencePatch = async (patch: Partial<UserPreferences>) => {
+    const result = await savePreferences(patch, prefs());
+    prefs.set(result.preferences);
+  };
+
+  const refreshHealthAndPresets = async () => {
+    try {
+      const health = await api.getHealth();
+      serverBadge.set(health.ok ? "online" : "degraded");
+    } catch {
+      serverBadge.set("offline");
+    }
+
+    try {
+      const remotePresets = await api.getPresets();
+      batch(() => {
+        availablePresets.set(remotePresets.presets);
+        availableVoices.set(remotePresets.voices);
+        availableAmbients.set(remotePresets.ambients);
+      });
+    } catch {
+      // Built-in `@yoshiyoshi/shared` presets remain authoritative fallback.
+    }
+  };
+
+  const upsertEpisodeInLibrary = (updated: EpisodeSummary) => {
+    episodes.update((list) => {
+      const idx = list.findIndex((item) => item.id === updated.id);
+      if (idx === -1) {
+        return [updated, ...list];
+      }
+      const copy = [...list];
+      copy[idx] = updated;
+      return copy;
+    });
+  };
+
+  const refreshEpisodes = async () => {
+    libraryLoading.set(true);
+    libraryError.set(null);
+    libraryNotice.set(null);
+    try {
+      const res = await api.listEpisodes();
+      batch(() => {
+        episodes.set(res.episodes);
+        libraryOffline.set(false);
+        libraryError.set(null);
+        if (serverBadge() === "offline" || serverBadge() === "checking") {
+          serverBadge.set("online");
+        }
+      });
+    } catch (err) {
+      const isOffline = err instanceof YoshiApiError && err.kind === "offline";
+      batch(() => {
+        libraryOffline.set(isOffline);
+        libraryError.set(describeApiError(err, "エピソード一覧の取得に失敗しました。"));
+        if (isOffline) {
+          serverBadge.set("offline");
+        }
+      });
+    } finally {
+      libraryLoading.set(false);
+    }
+  };
+
+  const startPollingEpisode = (episodeId: string) => {
+    stopPolling();
+    const mySeq = ++pollGenerationSeq;
+    pollingActive.set(true);
+
+    const pollOnce = async () => {
+      if (mySeq !== pollGenerationSeq) return;
+      try {
+        const detail = await api.getEpisode(episodeId);
+        if (mySeq !== pollGenerationSeq) return;
+        activeGeneration.set(detail);
+        upsertEpisodeInLibrary(detail);
+
+        if (isTerminalEpisodeStatus(detail.status)) {
+          pollingActive.set(false);
+          if (detail.status === "failed") {
+            createError.set(
+              detail.errorCode
+                ? `生成に失敗しました（コード: ${detail.errorCode}）`
+                : "音声生成中にエラーが発生しました。時間をおいて再試行してください。",
+            );
+          }
+          return;
+        }
+      } catch (err) {
+        if (mySeq !== pollGenerationSeq) return;
+        createError.set(
+          describeApiError(err, "進捗確認中に通信エラーが発生しました。"),
+        );
+        pollingActive.set(false);
+        return;
+      }
+
+      if (mySeq === pollGenerationSeq) {
+        pollTimer = setTimeout(() => {
+          void pollOnce();
+        }, EPISODE_POLL_INTERVAL_MS);
+      }
+    };
+
+    pollTimer = setTimeout(() => {
+      void pollOnce();
+    }, EPISODE_POLL_INTERVAL_MS);
+  };
+
+  // Initial startup hydration (`Storage` preferences + `/api/episodes` + `/api/health`)
+  void (async () => {
+    const loaded = await loadPreferences();
+    batch(() => {
+      prefs.set(loaded);
+      selectedPresetId.set(loaded.defaultPreset);
+      selectedVoiceId.set(loaded.defaultVoice);
+      selectedDuration.set(loaded.defaultDurationTier);
+      selectedPlaybackMode.set(loaded.playbackMode);
+      selectedAmbientId.set(loaded.defaultAmbient);
+      selectedGainStep.set(loaded.defaultGainStep);
+      devToken.set(loaded.devToken);
+      if (loaded.devToken.length > 0) {
+        showDevTokenInput.set(true);
+      }
+    });
+    adapter.setVoiceVolume(loaded.voiceVolumePercent / 100);
+    adapter.setAmbient(loaded.defaultAmbient);
+    adapter.setAmbientGainStep(loaded.defaultGainStep);
+    adapter.setSleepTimerMinutes(loaded.sleepTimerMinutes);
+    if (loaded.preferSingleTrackMix) {
+      adapter.setEngineMode("single_mix", "manual");
+    }
+    await Promise.allSettled([refreshEpisodes(), refreshHealthAndPresets()]);
+  })();
+
+  const currentPresetMeta = computed(
+    () =>
+      availablePresets().find((item) => item.id === selectedPresetId()) ??
+      PRESET_MAP[selectedPresetId()] ??
+      PRESETS[0]!,
+  );
+
+  const trimmedHintLength = computed(() => customHint().trim().length);
+
+  const createRequestValidation = computed(() =>
     validateCreateEpisodeRequest({
-      presetId: currentPreset().id,
-      voice: currentVoice().id,
-      durationTargetMin: DEFAULT_DURATION_TIER,
-      playbackMode: DEFAULT_PLAYBACK_MODE,
-      ambient: currentPreset().defaultAmbient,
-      gainStep: gainStep(),
+      presetId: selectedPresetId(),
+      voice: selectedVoiceId(),
+      durationTargetMin: selectedDuration(),
+      playbackMode: selectedPlaybackMode(),
+      ambient: selectedAmbientId(),
+      gainStep: selectedGainStep(),
+      ...(customHint().trim().length > 0 ? { customHint: customHint() } : {}),
     }),
   );
 
-  const cyclePreset = async () => {
-    const nextIndex = (presetIndex() + 1) % PRESETS.length;
-    presetIndex.set(nextIndex);
-    const nextPreset = PRESETS[nextIndex]!;
-    await Storage.setItem(STORAGE_PRESET_KEY, nextPreset.id);
+  const readyEpisodesCount = computed(
+    () => episodes().filter((ep) => ep.status === "ready").length,
+  );
+
+  const selectPreset = (preset: PresetMeta) => {
+    batch(() => {
+      selectedPresetId.set(preset.id);
+      selectedVoiceId.set(preset.defaultVoice);
+      selectedAmbientId.set(preset.defaultAmbient);
+    });
+    void persistPreferencePatch({
+      defaultPreset: preset.id,
+      defaultVoice: preset.defaultVoice,
+      defaultAmbient: preset.defaultAmbient,
+    });
   };
 
-  const cycleVoice = () => {
-    voiceIndex.update((index) => (index + 1) % VOICES.length);
+  const selectVoice = (voiceId: VoiceId) => {
+    selectedVoiceId.set(voiceId);
+    void persistPreferencePatch({ defaultVoice: voiceId });
   };
 
-  const cycleGainStep = () => {
-    const currentIdx = GAIN_STEPS.indexOf(gainStep());
-    const nextCandidate = GAIN_STEPS[(currentIdx + 1) % GAIN_STEPS.length] ?? DEFAULT_GAIN_STEP;
-    const parsed = parseGainStepParam(String(nextCandidate));
-    if (parsed !== null) {
-      gainStep.set(parsed);
+  const selectDuration = (tier: DurationTier) => {
+    selectedDuration.set(tier);
+    void persistPreferencePatch({ defaultDurationTier: tier });
+  };
+
+  const selectPlaybackMode = (mode: PlaybackMode) => {
+    selectedPlaybackMode.set(mode);
+    void persistPreferencePatch({ playbackMode: mode });
+  };
+
+  const selectCreateAmbient = (ambientId: AmbientId) => {
+    selectedAmbientId.set(ambientId);
+    void persistPreferencePatch({ defaultAmbient: ambientId });
+  };
+
+  const selectCreateGainStep = (step: GainStep) => {
+    selectedGainStep.set(step);
+    void persistPreferencePatch({ defaultGainStep: step });
+  };
+
+  const handleSubmitCreate = async () => {
+    if (submittingCreate()) return;
+    const check = createRequestValidation();
+    if (!check.ok) {
+      createError.set(`入力内容をご確認ください: ${check.error}`);
+      return;
+    }
+
+    stopPolling();
+    submittingCreate.set(true);
+    createError.set(null);
+
+    try {
+      const created = await api.createEpisode(check.value, {
+        devToken: devToken(),
+      });
+      activeGeneration.set(created);
+      upsertEpisodeInLibrary(created);
+      serverBadge.set("online");
+
+      if (!isTerminalEpisodeStatus(created.status)) {
+        startPollingEpisode(created.id);
+      } else if (created.status === "failed") {
+        createError.set(
+          created.errorCode
+            ? `生成に失敗しました（コード: ${created.errorCode}）`
+            : "音声生成に失敗しました。",
+        );
+      }
+    } catch (err) {
+      createError.set(
+        describeApiError(err, "エピソード作成リクエストに失敗しました。"),
+      );
+    } finally {
+      submittingCreate.set(false);
     }
   };
 
-  const contractLabel = computed(() => {
-    const result = contractCheck();
-    return result.ok ? "契約検証: OK" : `契約検証: NG (${result.error})`;
+  const openEpisodeInPlayer = (
+    episode: EpisodeSummary,
+    ambientOverride?: AmbientId,
+    gainOverride?: GainStep,
+  ) => {
+    if (episode.status !== "ready") {
+      activeGeneration.set(episode);
+      createError.set(null);
+      activeTab.set("create");
+      if (!isTerminalEpisodeStatus(episode.status)) {
+        startPollingEpisode(episode.id);
+      }
+      return;
+    }
+
+    const presetDefaultAmbient =
+      PRESET_MAP[episode.presetId]?.defaultAmbient ?? prefs().defaultAmbient;
+    exportFeedback.set(null);
+    adapter.loadEpisode(episode, {
+      ambient: ambientOverride ?? presetDefaultAmbient,
+      gainStep: gainOverride ?? prefs().defaultGainStep,
+    });
+    activeTab.set("player");
+  };
+
+  const handleDeleteEpisode = async (episode: EpisodeSummary) => {
+    if (deletingId() === episode.id) return;
+    deletingId.set(episode.id);
+    libraryNotice.set(null);
+    try {
+      await api.deleteEpisode(episode.id, { devToken: devToken() });
+      episodes.update((list) => list.filter((item) => item.id !== episode.id));
+      if (adapter.episode()?.id === episode.id) {
+        adapter.clearEpisode();
+      }
+      if (activeGeneration()?.id === episode.id) {
+        stopPolling();
+        activeGeneration.set(null);
+      }
+      libraryNotice.set(`「${episode.title}」を削除しました。`);
+    } catch (err) {
+      libraryNotice.set(
+        describeApiError(err, `「${episode.title}」の削除に失敗しました。`),
+      );
+    } finally {
+      deletingId.set(null);
+    }
+  };
+
+  const handleExportMp3 = async () => {
+    exportFeedback.set(null);
+    try {
+      const outcome = await adapter.exportMixMp3();
+      if (!outcome) return;
+      exportFeedback.set(
+        outcome.opened
+          ? "完全版 MP3 の書き出しリンクを開きました。端末のブラウザ／ファイルから保存できます。"
+          : `書き出し URL を開けませんでした: ${outcome.url}`,
+      );
+    } catch (err) {
+      exportFeedback.set(
+        describeApiError(err, "MP3 書き出しリンクの起動に失敗しました。"),
+      );
+    }
+  };
+
+  const progressRatio = computed(() => {
+    const dur = adapter.durationSec();
+    const pos = adapter.currentTimeSec();
+    if (!Number.isFinite(dur) || dur <= 0) return 0;
+    return clampUnit(pos / dur);
   });
 
-  const checkServerHealth = async () => {
-    try {
-      const audioReady = await AudioPlayer.available();
-      const response = await fetch(`${DEV_SERVER_BASE_URL}/api/health`);
-      const payload: unknown = await response.json();
-      if (!isHealthResponse(payload)) {
-        serverStatus.set("invalid-contract");
-        return;
-      }
-      const ffmpegLabel = payload.capabilities.ffmpeg.available
-        ? `ffmpeg ${payload.capabilities.ffmpeg.version ?? "ok"}`
-        : "ffmpeg missing";
-      serverStatus.set(
-        `${payload.ok ? "ready" : "degraded"} (${ffmpegLabel}, audio:${audioReady ? "on" : "off"})`,
-      );
-    } catch {
-      serverStatus.set("offline");
+  const lockScreenHint = resolveLockScreenHint(platform.os);
+
+  const serverStatusText = computed(() => {
+    switch (serverBadge()) {
+      case "online":
+        return "接続済";
+      case "degraded":
+        return "一部制限";
+      case "offline":
+        return "オフライン";
+      case "checking":
+        return "確認中";
     }
-  };
+  });
+
+  const isAudioActive = computed(() => {
+    const st = adapter.status();
+    return st === "playing" || st === "ambient_tail" || st === "loading";
+  });
 
   return (
-    <View class="flex-1 bg-background px-6 py-8 gap-4 justify-center">
-      <Text class="text-2xl font-semibold text-foreground">yoshiyoshi · よしよし</Text>
-      <Text class="text-base text-foreground">{currentPreset().titleJa}</Text>
-      <Text class="text-sm text-muted-foreground">
-        {`上限ポーズ: ${currentPreset().pauseMaxMs}ms · 環境音: ${AMBIENT_MAP[currentPreset().defaultAmbient].labelJa}`}
-      </Text>
-      <Text class="text-sm text-foreground">{`声: ${currentVoice().labelJa}`}</Text>
-      <Text class="text-sm text-foreground">{`環境音ゲイン: ${gainStep()}%`}</Text>
-      <Text class="text-sm text-foreground">{contractLabel()}</Text>
-      <Text class="text-sm text-muted-foreground">{`サーバー状態: ${serverStatus()}`}</Text>
+    <View
+      class="flex-1 bg-background"
+      style={{
+        paddingTop: Math.max(14, safeArea().top + 8),
+        paddingBottom: Math.max(12, safeArea().bottom + 8),
+      }}
+    >
+      {/* Top Serene Brand Bar & 3-View Navigation */}
+      <View class="w-full max-w-[760px] self-center px-4 pb-3 gap-3">
+        <View class="flex-row items-center justify-between gap-3">
+          <View class="gap-0.5">
+            <Text class="text-xl font-semibold text-foreground">
+              yoshiyoshi · よしよし
+            </Text>
+            <Text class="text-xs text-muted-foreground">
+              眠りのための日本語ささやき ASMR
+            </Text>
+          </View>
 
-      <View class="flex-row flex-wrap gap-3 pt-2">
-        <View
-          role="button"
-          onPress={() => void cyclePreset()}
-          class="rounded-md bg-primary px-4 py-2"
-        >
-          <Text class="text-sm text-primary-foreground">プリセット切替</Text>
+          <View
+            role="button"
+            testID="header-server-badge"
+            onPress={() => void refreshHealthAndPresets()}
+            class="flex-row items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5"
+            activeStyle={{ opacity: 0.75 }}
+          >
+            <View
+              class={`h-2 w-2 rounded-full ${
+                serverBadge() === "online"
+                  ? "bg-primary"
+                  : serverBadge() === "offline"
+                    ? "bg-destructive"
+                    : "bg-muted-foreground"
+              }`}
+            />
+            <Text class="text-xs text-muted-foreground">
+              {`サーバー: ${serverStatusText()}`}
+            </Text>
+          </View>
         </View>
+
+        {/* Primary 3-View Tab Bar */}
         <View
-          role="button"
-          onPress={cycleVoice}
-          class="rounded-md bg-secondary px-4 py-2"
+          role="tablist"
+          class="flex-row rounded-xl border border-border bg-card p-1 gap-1"
         >
-          <Text class="text-sm text-secondary-foreground">声切替</Text>
-        </View>
-        <View
-          role="button"
-          onPress={cycleGainStep}
-          class="rounded-md bg-secondary px-4 py-2"
-        >
-          <Text class="text-sm text-secondary-foreground">音量ステップ切替</Text>
-        </View>
-        <View
-          role="button"
-          onPress={() => void checkServerHealth()}
-          class="rounded-md bg-primary px-4 py-2"
-        >
-          <Text class="text-sm text-primary-foreground">サーバー確認</Text>
+          <View
+            role="tab"
+            testID="nav-tab-library"
+            accessibilityState={{ selected: activeTab() === "library" }}
+            onPress={() => activeTab.set("library")}
+            class={`flex-1 flex-row items-center justify-center gap-1.5 rounded-lg py-2 px-2 ${
+              activeTab() === "library" ? "bg-primary" : "bg-transparent"
+            }`}
+          >
+            <Text
+              class={`text-sm font-medium ${
+                activeTab() === "library"
+                  ? "text-primary-foreground"
+                  : "text-muted-foreground"
+              }`}
+            >
+              ライブラリ
+            </Text>
+            <If when={readyEpisodesCount() > 0}>
+              <Text
+                class={`text-xs ${
+                  activeTab() === "library"
+                    ? "text-primary-foreground"
+                    : "text-primary"
+                }`}
+                style={{ fontVariant: ["tabular-nums"] }}
+              >
+                {`(${readyEpisodesCount()})`}
+              </Text>
+            </If>
+          </View>
+
+          <View
+            role="tab"
+            testID="nav-tab-create"
+            accessibilityState={{ selected: activeTab() === "create" }}
+            onPress={() => activeTab.set("create")}
+            class={`flex-1 flex-row items-center justify-center gap-1.5 rounded-lg py-2 px-2 ${
+              activeTab() === "create" ? "bg-primary" : "bg-transparent"
+            }`}
+          >
+            <Text
+              class={`text-sm font-medium ${
+                activeTab() === "create"
+                  ? "text-primary-foreground"
+                  : "text-muted-foreground"
+              }`}
+            >
+              おやすみ工房
+            </Text>
+            <If when={pollingActive()}>
+              <View
+                class={`h-2 w-2 rounded-full ${
+                  activeTab() === "create"
+                    ? "bg-primary-foreground"
+                    : "bg-primary"
+                }`}
+              />
+            </If>
+          </View>
+
+          <View
+            role="tab"
+            testID="nav-tab-player"
+            accessibilityState={{ selected: activeTab() === "player" }}
+            onPress={() => activeTab.set("player")}
+            class={`flex-1 flex-row items-center justify-center gap-1.5 rounded-lg py-2 px-2 ${
+              activeTab() === "player" ? "bg-primary" : "bg-transparent"
+            }`}
+          >
+            <Text
+              class={`text-sm font-medium ${
+                activeTab() === "player"
+                  ? "text-primary-foreground"
+                  : "text-muted-foreground"
+              }`}
+            >
+              プレーヤー
+            </Text>
+            <If when={isAudioActive()}>
+              <View
+                class={`h-2 w-2 rounded-full ${
+                  activeTab() === "player"
+                    ? "bg-primary-foreground"
+                    : "bg-primary"
+                }`}
+              />
+            </If>
+          </View>
         </View>
       </View>
+
+      {/* Main Scrollable Content Area */}
+      <Scroll
+        testID="main-scroll"
+        class="flex-1"
+        contentClass="w-full max-w-[760px] self-center px-4 pb-8 gap-4"
+      >
+        {/* ==================== VIEW 1: LIBRARY ==================== */}
+        <If when={activeTab() === "library"}>
+          <View testID="view-library" class="gap-4">
+            <View class="flex-row items-center justify-between">
+              <View class="gap-0.5">
+                <Text class="text-lg font-semibold text-foreground">
+                  マイ・おやすみライブラリ
+                </Text>
+                <Text class="text-xs text-muted-foreground">
+                  生成済みのささやきと厳選エピソード
+                </Text>
+              </View>
+
+              <View
+                role="button"
+                testID="library-refresh-btn"
+                disabled={libraryLoading()}
+                onPress={() => void refreshEpisodes()}
+                class="rounded-xl border border-border bg-secondary px-3.5 py-2"
+                activeStyle={{ opacity: 0.75 }}
+                disabledStyle={{ opacity: 0.5 }}
+              >
+                <Text class="text-xs font-medium text-secondary-foreground">
+                  {libraryLoading() ? "更新中..." : "一覧を更新"}
+                </Text>
+              </View>
+            </View>
+
+            <If when={libraryNotice()}>
+              {(msg) => (
+                <View class="rounded-xl border border-border bg-accent px-3.5 py-2.5">
+                  <Text class="text-xs text-accent-foreground">{msg()}</Text>
+                </View>
+              )}
+            </If>
+
+            {/* Offline / Error State */}
+            <If when={libraryError()}>
+              {(errMsg) => (
+                <SectionCard
+                  testID="library-error-card"
+                  title={
+                    libraryOffline()
+                      ? "サーバーに接続できません（オフライン）"
+                      : "エピソード一覧を読み込めませんでした"
+                  }
+                  subtitle={errMsg()}
+                >
+                  <View class="flex-row flex-wrap gap-2.5 pt-1">
+                    <View
+                      role="button"
+                      testID="library-retry-btn"
+                      onPress={() => void refreshEpisodes()}
+                      class="rounded-xl bg-primary px-4 py-2.5"
+                      activeStyle={{ opacity: 0.8 }}
+                    >
+                      <Text class="text-xs font-semibold text-primary-foreground">
+                        再試行する
+                      </Text>
+                    </View>
+                    <View
+                      role="button"
+                      onPress={() => activeTab.set("create")}
+                      class="rounded-xl border border-border bg-secondary px-4 py-2.5"
+                      activeStyle={{ opacity: 0.8 }}
+                    >
+                      <Text class="text-xs font-medium text-secondary-foreground">
+                        おやすみ工房を開く
+                      </Text>
+                    </View>
+                  </View>
+                </SectionCard>
+              )}
+            </If>
+
+            {/* Empty State */}
+            <If
+              when={
+                !libraryError() &&
+                !libraryLoading() &&
+                episodes().length === 0
+              }
+            >
+              <SectionCard
+                testID="library-empty-card"
+                title="まだエピソードがありません"
+                subtitle="今夜の気分に寄り添う、あなただけの日本語ささやきをつくりましょう。"
+              >
+                <View class="pt-1 items-start">
+                  <View
+                    role="button"
+                    testID="library-empty-create-btn"
+                    onPress={() => activeTab.set("create")}
+                    class="rounded-xl bg-primary px-5 py-3"
+                    activeStyle={{ opacity: 0.85 }}
+                  >
+                    <Text class="text-sm font-semibold text-primary-foreground">
+                      工房で最初の音声をつくる
+                    </Text>
+                  </View>
+                </View>
+              </SectionCard>
+            </If>
+
+            {/* Episode Cards */}
+            <Each of={episodes()} key={(ep) => ep.id}>
+              {(ep) => {
+                const presetMeta = () => PRESET_MAP[ep().presetId];
+                const voiceMeta = () => VOICE_MAP[ep().voice];
+                const durationLabel = () =>
+                  ep().durationActualSec !== null
+                    ? formatClockSec(ep().durationActualSec)
+                    : `目標 ${ep().durationTargetMin}分`;
+
+                return (
+                  <View
+                    testID={`episode-card-${ep().id}`}
+                    class="rounded-2xl border border-border bg-card p-4 gap-3"
+                  >
+                    <View class="flex-row items-start justify-between gap-3">
+                      <View class="flex-1 gap-1">
+                        <View class="flex-row flex-wrap items-center gap-2">
+                          <Text class="text-base font-semibold text-card-foreground">
+                            {ep().title}
+                          </Text>
+                          <If when={ep().visibility === "public_curated"}>
+                            <View class="rounded-md bg-secondary px-2 py-0.5">
+                              <Text class="text-xs text-primary">厳選</Text>
+                            </View>
+                          </If>
+                        </View>
+                        <Text class="text-xs text-muted-foreground">
+                          {`${presetMeta()?.titleJa ?? ep().presetId} · ${voiceMeta()?.labelJa ?? ep().voice}`}
+                        </Text>
+                      </View>
+
+                      <StatusBadge
+                        status={ep().status}
+                        label={formatEpisodeStageLabel(ep())}
+                      />
+                    </View>
+
+                    <View class="flex-row items-center justify-between gap-3 pt-1">
+                      <Text
+                        class="text-xs text-muted-foreground"
+                        style={{ fontVariant: ["tabular-nums"] }}
+                      >
+                        {`再生時間: ${durationLabel()}`}
+                      </Text>
+
+                      <View class="flex-row items-center gap-2">
+                        <View
+                          role="button"
+                          testID={`episode-delete-${ep().id}`}
+                          disabled={deletingId() === ep().id}
+                          onPress={() => void handleDeleteEpisode(ep())}
+                          class="rounded-xl border border-border bg-secondary px-3 py-2"
+                          activeStyle={{ opacity: 0.75 }}
+                          disabledStyle={{ opacity: 0.45 }}
+                        >
+                          <Text class="text-xs text-destructive">
+                            {deletingId() === ep().id ? "削除中..." : "削除"}
+                          </Text>
+                        </View>
+
+                        <View
+                          role="button"
+                          testID={`episode-open-${ep().id}`}
+                          onPress={() => openEpisodeInPlayer(ep())}
+                          class={`rounded-xl px-4 py-2 ${
+                            ep().status === "ready"
+                              ? "bg-primary"
+                              : "border border-border bg-accent"
+                          }`}
+                          activeStyle={{ opacity: 0.85 }}
+                        >
+                          <Text
+                            class={`text-xs font-semibold ${
+                              ep().status === "ready"
+                                ? "text-primary-foreground"
+                                : "text-accent-foreground"
+                            }`}
+                          >
+                            {ep().status === "ready" ? "聴く" : "進捗を見る"}
+                          </Text>
+                        </View>
+                      </View>
+                    </View>
+                  </View>
+                );
+              }}
+            </Each>
+          </View>
+        </If>
+
+        {/* ==================== VIEW 2: CREATE (WORKSHOP) ==================== */}
+        <If when={activeTab() === "create"}>
+          <View testID="view-create" class="gap-4">
+            {/* Active Generation Progress Card */}
+            <If when={activeGeneration()}>
+              {(job) => (
+                <SectionCard
+                  testID="generation-progress-card"
+                  title={`生成ステータス: ${job().title}`}
+                  subtitle={formatEpisodeStageLabel(job())}
+                  rightSlot={
+                    <StatusBadge
+                      status={job().status}
+                      label={formatEpisodeStageLabel(job())}
+                    />
+                  }
+                >
+                  {/* Visual Progress Bar */}
+                  <View class="h-2.5 w-full overflow-hidden rounded-full bg-secondary">
+                    <View
+                      class={`h-full rounded-full ${
+                        job().status === "failed"
+                          ? "bg-destructive"
+                          : "bg-primary"
+                      }`}
+                      style={{
+                        width: `${computeGenerationProgressPercent(job())}%`,
+                      }}
+                    />
+                  </View>
+
+                  {/* 5-Stage Pipeline Steps */}
+                  <View class="flex-row flex-wrap gap-1.5">
+                    <Each of={PIPELINE_STEPS} key={(step) => step.status}>
+                      {(step, idx) => {
+                        const rank = () => pipelineStepRank(job().status);
+                        const active = () => rank() >= idx();
+                        return (
+                          <View
+                            class={`rounded-lg px-2.5 py-1 border ${
+                              active()
+                                ? "border-primary/50 bg-primary/15"
+                                : "border-border bg-secondary/50"
+                            }`}
+                          >
+                            <Text
+                              class={`text-xs ${
+                                active()
+                                  ? "text-primary font-medium"
+                                  : "text-muted-foreground"
+                              }`}
+                            >
+                              {step().label}
+                            </Text>
+                          </View>
+                        );
+                      }}
+                    </Each>
+                  </View>
+
+                  <If when={job().status === "ready"}>
+                    <View class="flex-row items-center justify-between gap-3 pt-1">
+                      <Text class="text-xs text-primary">
+                        バイノーラル整音が完了しました。すぐにお聴きいただけます。
+                      </Text>
+                      <View
+                        role="button"
+                        testID="open-ready-episode-btn"
+                        onPress={() =>
+                          openEpisodeInPlayer(
+                            job(),
+                            selectedAmbientId(),
+                            selectedGainStep(),
+                          )
+                        }
+                        class="rounded-xl bg-primary px-4 py-2.5"
+                        activeStyle={{ opacity: 0.85 }}
+                      >
+                        <Text class="text-xs font-semibold text-primary-foreground">
+                          プレーヤーで聴く
+                        </Text>
+                      </View>
+                    </View>
+                  </If>
+
+                  <If when={job().status === "failed"}>
+                    <View class="flex-row items-center justify-between gap-3 pt-1">
+                      <Text class="flex-1 text-xs text-destructive">
+                        {createError() ??
+                          (job().errorCode
+                            ? `エラー: ${job().errorCode}`
+                            : "生成に失敗しました。")}
+                      </Text>
+                      <View
+                        role="button"
+                        testID="retry-create-btn"
+                        onPress={() => void handleSubmitCreate()}
+                        class="rounded-xl bg-primary px-4 py-2"
+                        activeStyle={{ opacity: 0.85 }}
+                      >
+                        <Text class="text-xs font-semibold text-primary-foreground">
+                          再試行
+                        </Text>
+                      </View>
+                    </View>
+                  </If>
+                </SectionCard>
+              )}
+            </If>
+
+            {/* 1. Scene Preset Selector (4 Japanese ASMR Scenarios) */}
+            <SectionCard
+              title="1. おやすみシナリオ（4種）"
+              subtitle="すべてのシナリオは穏やかな挨拶から徐々に眠りへ沈む構成です"
+            >
+              <View class="gap-2.5">
+                <Each of={availablePresets()} key={(preset) => preset.id}>
+                  {(preset) => {
+                    const isSelected = () => selectedPresetId() === preset().id;
+                    return (
+                      <View
+                        role="radio"
+                        testID={`preset-option-${preset().id}`}
+                        accessibilityState={{ checked: isSelected() }}
+                        onPress={() => selectPreset(preset())}
+                        class={`rounded-xl border p-3.5 gap-1.5 ${
+                          isSelected()
+                            ? "border-primary bg-primary/15"
+                            : "border-border bg-secondary/40"
+                        }`}
+                        activeStyle={{ opacity: 0.85 }}
+                      >
+                        <View class="flex-row items-center justify-between gap-2">
+                          <Text class="text-sm font-semibold text-foreground">
+                            {preset().titleJa}
+                          </Text>
+                          <Text class="text-xs text-primary">
+                            {preset().labelZh}
+                          </Text>
+                        </View>
+                        <Text class="text-xs text-muted-foreground">
+                          {preset().descriptionJa}
+                        </Text>
+                        <Text class="text-xs text-muted-foreground">
+                          {`上限ポーズ: ${preset().pauseMaxMs}ms · 推奨環境音: ${AMBIENT_MAP[preset().defaultAmbient].labelJa}`}
+                        </Text>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
+            </SectionCard>
+
+            {/* 2. Voice Selector (4 Japanese Voices) */}
+            <SectionCard
+              title="2. 声色（4種）"
+              subtitle={`現在のシナリオ推奨: ${VOICE_MAP[currentPresetMeta().defaultVoice].name}`}
+            >
+              <View class="gap-2">
+                <Each of={availableVoices()} key={(v) => v.id}>
+                  {(v) => {
+                    const isSelected = () => selectedVoiceId() === v().id;
+                    return (
+                      <View
+                        role="radio"
+                        testID={`voice-option-${v().id}`}
+                        accessibilityState={{ checked: isSelected() }}
+                        onPress={() => selectVoice(v().id)}
+                        class={`rounded-xl border px-3.5 py-3 gap-1 ${
+                          isSelected()
+                            ? "border-primary bg-primary/15"
+                            : "border-border bg-secondary/40"
+                        }`}
+                        activeStyle={{ opacity: 0.85 }}
+                      >
+                        <View class="flex-row items-center justify-between">
+                          <Text class="text-sm font-medium text-foreground">
+                            {v().labelJa}
+                          </Text>
+                          <Text class="text-xs text-muted-foreground">
+                            {v().labelZh}
+                          </Text>
+                        </View>
+                        <Text class="text-xs text-muted-foreground">
+                          {v().toneSummary}
+                        </Text>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
+            </SectionCard>
+
+            {/* 3. Duration Tier + Honest Wait Estimate & Playback Mode */}
+            <SectionCard
+              title="3. 長さと聴き方"
+              subtitle={DURATION_WAIT_HINTS[selectedDuration()].detailJa}
+            >
+              <View class="gap-3">
+                <View class="flex-row flex-wrap gap-2">
+                  <Each of={DURATION_TIERS} key={(tier) => tier}>
+                    {(tier) => {
+                      const isSelected = () => selectedDuration() === tier();
+                      return (
+                        <View
+                          role="radio"
+                          testID={`duration-option-${tier()}`}
+                          accessibilityState={{ checked: isSelected() }}
+                          onPress={() => selectDuration(tier())}
+                          class={`flex-1 min-w-[72px] rounded-xl border px-3 py-2.5 items-center gap-0.5 ${
+                            isSelected()
+                              ? "border-primary bg-primary"
+                              : "border-border bg-secondary"
+                          }`}
+                          activeStyle={{ opacity: 0.85 }}
+                        >
+                          <Text
+                            class={`text-sm font-semibold ${
+                              isSelected()
+                                ? "text-primary-foreground"
+                                : "text-foreground"
+                            }`}
+                            style={{ fontVariant: ["tabular-nums"] }}
+                          >
+                            {`${tier()}分`}
+                          </Text>
+                          <Text
+                            class={`text-xs ${
+                              isSelected()
+                                ? "text-primary-foreground"
+                                : "text-muted-foreground"
+                            }`}
+                          >
+                            {DURATION_WAIT_HINTS[tier()].shortJa}
+                          </Text>
+                        </View>
+                      );
+                    }}
+                  </Each>
+                </View>
+
+                <View class="flex-row flex-wrap gap-2 pt-1">
+                  <Each of={PLAYBACK_MODES} key={(m) => m}>
+                    {(mode) => {
+                      const isSelected = () => selectedPlaybackMode() === mode();
+                      const label = () =>
+                        mode() === "headphones"
+                          ? "ヘッドホン双耳（立体音響）"
+                          : "スピーカー外放（自然定位）";
+                      return (
+                        <View
+                          role="radio"
+                          testID={`mode-option-${mode()}`}
+                          accessibilityState={{ checked: isSelected() }}
+                          onPress={() => selectPlaybackMode(mode())}
+                          class={`flex-1 min-w-[140px] rounded-xl border px-3.5 py-2.5 ${
+                            isSelected()
+                              ? "border-primary bg-primary/15"
+                              : "border-border bg-secondary/40"
+                          }`}
+                          activeStyle={{ opacity: 0.85 }}
+                        >
+                          <Text
+                            class={`text-xs font-semibold ${
+                              isSelected() ? "text-primary" : "text-foreground"
+                            }`}
+                          >
+                            {label()}
+                          </Text>
+                        </View>
+                      );
+                    }}
+                  </Each>
+                </View>
+              </View>
+            </SectionCard>
+
+            {/* 4. Default Ambient & Discrete Gain Step */}
+            <SectionCard
+              title="4. 既定の環境音とバランス"
+              subtitle="再生中いつでも切り替え・微調整できます"
+            >
+              <View class="gap-3">
+                <View class="flex-row flex-wrap gap-2">
+                  <Each of={availableAmbients()} key={(amb) => amb.id}>
+                    {(amb) => {
+                      const isSelected = () => selectedAmbientId() === amb().id;
+                      return (
+                        <View
+                          role="radio"
+                          testID={`create-ambient-${amb().id}`}
+                          accessibilityState={{ checked: isSelected() }}
+                          onPress={() => selectCreateAmbient(amb().id)}
+                          class={`rounded-xl border px-3 py-2 ${
+                            isSelected()
+                              ? "border-primary bg-primary"
+                              : "border-border bg-secondary"
+                          }`}
+                          activeStyle={{ opacity: 0.85 }}
+                        >
+                          <Text
+                            class={`text-xs font-medium ${
+                              isSelected()
+                                ? "text-primary-foreground"
+                                : "text-secondary-foreground"
+                            }`}
+                          >
+                            {amb().labelJa}
+                          </Text>
+                        </View>
+                      );
+                    }}
+                  </Each>
+                </View>
+
+                <View class="gap-1.5">
+                  <Text class="text-xs text-muted-foreground">
+                    環境音の初期音量ステップ（5段階）
+                  </Text>
+                  <View class="flex-row flex-wrap gap-2">
+                    <Each of={GAIN_STEPS} key={(step) => step}>
+                      {(step) => {
+                        const isSelected = () => selectedGainStep() === step();
+                        return (
+                          <View
+                            role="radio"
+                            testID={`create-gain-${step()}`}
+                            accessibilityState={{ checked: isSelected() }}
+                            onPress={() => selectCreateGainStep(step())}
+                            class={`flex-1 min-w-[52px] items-center rounded-xl border py-2 ${
+                              isSelected()
+                                ? "border-primary bg-primary/20"
+                                : "border-border bg-secondary/50"
+                            }`}
+                            activeStyle={{ opacity: 0.85 }}
+                          >
+                            <Text
+                              class={`text-xs font-semibold ${
+                                isSelected() ? "text-primary" : "text-foreground"
+                              }`}
+                              style={{ fontVariant: ["tabular-nums"] }}
+                            >
+                              {`${step()}%`}
+                            </Text>
+                          </View>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                </View>
+              </View>
+            </SectionCard>
+
+            {/* 5. Optional One-Sentence Situation Hint */}
+            <SectionCard
+              title="5. ひとことシチュエーション補足（任意）"
+              subtitle="今夜の気分や添えてほしい言葉を短く伝えられます"
+              rightSlot={
+                <Text
+                  testID="custom-hint-counter"
+                  class={`text-xs ${
+                    trimmedHintLength() > MAX_CUSTOM_HINT_CHARS
+                      ? "text-destructive"
+                      : "text-muted-foreground"
+                  }`}
+                  style={{ fontVariant: ["tabular-nums"] }}
+                >
+                  {`${trimmedHintLength()} / ${MAX_CUSTOM_HINT_CHARS}`}
+                </Text>
+              }
+            >
+              <Input
+                testID="custom-hint-input"
+                value={customHint()}
+                maxLength={MAX_CUSTOM_HINT_CHARS}
+                placeholder="例：今日一日よく頑張ったねと優しく撫でるように声をかけてほしい"
+                onChange={(e) => customHint.set(e.value)}
+                class="rounded-xl border border-border bg-input px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-foreground"
+              />
+
+              <View class="flex-row flex-wrap gap-1.5">
+                <Each of={QUICK_MOOD_HINTS} key={(h) => h}>
+                  {(hint) => (
+                    <View
+                      role="button"
+                      onPress={() => customHint.set(hint())}
+                      class="rounded-lg border border-border bg-secondary/60 px-2.5 py-1.5"
+                      activeStyle={{ opacity: 0.8 }}
+                    >
+                      <Text class="text-xs text-secondary-foreground">
+                        {`＋ ${hint()}`}
+                      </Text>
+                    </View>
+                  )}
+                </Each>
+                <If when={customHint().length > 0}>
+                  <View
+                    role="button"
+                    testID="clear-custom-hint-btn"
+                    onPress={() => customHint.set("")}
+                    class="rounded-lg border border-border bg-secondary px-2.5 py-1.5"
+                  >
+                    <Text class="text-xs text-muted-foreground">クリア</Text>
+                  </View>
+                </If>
+              </View>
+
+              {/* Optional Dev Bearer Token Disclosure (for LAN `0.0.0.0` testing) */}
+              <View class="pt-1 gap-2">
+                <View
+                  role="button"
+                  testID="toggle-dev-token-btn"
+                  onPress={() => showDevTokenInput.update((open) => !open)}
+                  class="self-start"
+                >
+                  <Text class="text-xs text-muted-foreground">
+                    {showDevTokenInput()
+                      ? "▾ LAN 開発トークン設定を隠す"
+                      : "▸ LAN 開発トークン（任意・Bearer 認証時のみ）"}
+                  </Text>
+                </View>
+
+                <If when={showDevTokenInput()}>
+                  <Input
+                    testID="dev-token-input"
+                    masked
+                    maxLength={MAX_DEV_TOKEN_CHARS}
+                    value={devToken()}
+                    placeholder="YOSHI_DEV_TOKEN（ローカル 127.0.0.1 では空欄のままで構いません）"
+                    onChange={(e) => {
+                      devToken.set(e.value);
+                      void persistPreferencePatch({ devToken: e.value });
+                    }}
+                    class="rounded-xl border border-border bg-input px-3.5 py-2 text-xs text-foreground placeholder:text-muted-foreground"
+                  />
+                </If>
+              </View>
+            </SectionCard>
+
+            <If when={createError() && activeGeneration()?.status !== "failed"}>
+              {(errMsg) => (
+                <View
+                  testID="create-error-banner"
+                  class="rounded-xl border border-destructive/40 bg-destructive/15 px-4 py-3"
+                >
+                  <Text class="text-xs text-destructive">{errMsg()}</Text>
+                </View>
+              )}
+            </If>
+
+            {/* Submit CTA */}
+            <View
+              role="button"
+              testID="create-submit-btn"
+              disabled={
+                submittingCreate() ||
+                pollingActive() ||
+                !createRequestValidation().ok
+              }
+              onPress={() => void handleSubmitCreate()}
+              class="items-center justify-center rounded-2xl bg-primary py-4 px-6"
+              activeStyle={{ opacity: 0.85 }}
+              disabledStyle={{ opacity: 0.5 }}
+            >
+              <Text class="text-base font-semibold text-primary-foreground">
+                {submittingCreate()
+                  ? "リクエスト送信中..."
+                  : pollingActive()
+                    ? "音声を丁寧に紡いでいます..."
+                    : "今夜のささやきを生成する"}
+              </Text>
+            </View>
+          </View>
+        </If>
+
+        {/* ==================== VIEW 3: IMMERSIVE PLAYER ==================== */}
+        <If when={activeTab() === "player"}>
+          <View testID="view-player" class="gap-4">
+            <If
+              when={adapter.episode()}
+              else={
+                <SectionCard
+                  testID="player-empty-card"
+                  title="再生中のエピソードがありません"
+                  subtitle="ライブラリから選ぶか、おやすみ工房で新しいささやきを生成してください。"
+                >
+                  <View class="flex-row flex-wrap gap-2.5 pt-1">
+                    <View
+                      role="button"
+                      testID="player-goto-library-btn"
+                      onPress={() => activeTab.set("library")}
+                      class="rounded-xl bg-primary px-4 py-2.5"
+                    >
+                      <Text class="text-xs font-semibold text-primary-foreground">
+                        ライブラリから選ぶ
+                      </Text>
+                    </View>
+                    <View
+                      role="button"
+                      testID="player-goto-create-btn"
+                      onPress={() => activeTab.set("create")}
+                      class="rounded-xl border border-border bg-secondary px-4 py-2.5"
+                    >
+                      <Text class="text-xs font-medium text-secondary-foreground">
+                        おやすみ工房へ
+                      </Text>
+                    </View>
+                  </View>
+                </SectionCard>
+              }
+            >
+              {(ep) => (
+                <View class="gap-4">
+                  {/* Hero Transport Card */}
+                  <SectionCard testID="player-hero-card" class="p-5 gap-4">
+                    <View class="gap-1.5 items-center">
+                      <Text class="text-xs text-primary font-medium">
+                        {`${PRESET_MAP[ep().presetId]?.titleJa ?? ep().presetId} · ${VOICE_MAP[ep().voice]?.name ?? ep().voice}`}
+                      </Text>
+                      <Text class="text-xl font-semibold text-foreground text-center">
+                        {ep().title}
+                      </Text>
+                      <Text
+                        testID="player-lifecycle-label"
+                        class="text-xs text-muted-foreground text-center"
+                      >
+                        {adapter.status() === "ambient_tail"
+                          ? "声の再生完了 · 環境音で穏やかに継続中"
+                          : adapter.status() === "playing"
+                            ? adapter.engineMode() === "dual"
+                              ? "再生中 · 双耳2トラック独立ミキサー"
+                              : "再生中 · 単一トラック混音 (/mix)"
+                            : adapter.status() === "loading" || adapter.buffering()
+                              ? "音声ストリームを準備中..."
+                              : adapter.status() === "paused"
+                                ? "一時停止中"
+                                : adapter.status() === "ended"
+                                  ? "おやすみなさい · 再生終了"
+                                  : "再生ボタンを押して始めましょう"}
+                      </Text>
+                    </View>
+
+                    {/* Seekable Progress Bar */}
+                    <View class="gap-1.5 pt-1">
+                      <View
+                        role="adjustable"
+                        testID="player-progress-track"
+                        accessibilityLabel="再生位置"
+                        onLayout={(e) => {
+                          if (e.bounds.size.width > 0) {
+                            progressTrackWidth.set(e.bounds.size.width);
+                          }
+                        }}
+                        onPress={(e) => {
+                          const width = progressTrackWidth();
+                          const dur = adapter.durationSec();
+                          if (width > 0 && Number.isFinite(dur) && dur > 0) {
+                            adapter.seekTo(clampUnit(e.position.x / width) * dur);
+                          }
+                        }}
+                        class="h-7 justify-center"
+                      >
+                        <View class="h-2.5 w-full overflow-hidden rounded-full bg-secondary border border-border/60">
+                          <View
+                            class="h-full rounded-full bg-primary"
+                            style={{
+                              width: `${Math.round(progressRatio() * 100)}%`,
+                            }}
+                          />
+                        </View>
+                      </View>
+
+                      <View class="flex-row items-center justify-between">
+                        <Text
+                          testID="player-current-time"
+                          class="text-xs text-muted-foreground"
+                          style={{ fontVariant: ["tabular-nums"] }}
+                        >
+                          {formatClockSec(adapter.currentTimeSec())}
+                        </Text>
+                        <Text
+                          testID="player-duration"
+                          class="text-xs text-muted-foreground"
+                          style={{ fontVariant: ["tabular-nums"] }}
+                        >
+                          {formatClockSec(adapter.durationSec())}
+                        </Text>
+                      </View>
+                    </View>
+
+                    {/* Primary Transport Controls (-15s / Big Play-Pause / +15s) */}
+                    <View class="flex-row items-center justify-center gap-5 pt-1">
+                      <View
+                        role="button"
+                        testID="player-seek-back-15"
+                        onPress={() => adapter.seekBy(-15)}
+                        class="h-12 px-4 items-center justify-center rounded-xl border border-border bg-secondary"
+                        activeStyle={{ opacity: 0.75 }}
+                      >
+                        <Text
+                          class="text-xs font-semibold text-secondary-foreground"
+                          style={{ fontVariant: ["tabular-nums"] }}
+                        >
+                          −15秒
+                        </Text>
+                      </View>
+
+                      <View
+                        role="button"
+                        testID="player-play-toggle"
+                        onPress={() => void adapter.togglePlayPause()}
+                        class="h-16 min-w-[136px] px-7 items-center justify-center rounded-full bg-primary"
+                        activeStyle={{ opacity: 0.85 }}
+                      >
+                        <Text class="text-base font-semibold text-primary-foreground">
+                          {isAudioActive()
+                            ? "一時停止"
+                            : adapter.status() === "ended"
+                              ? "もう一度聴く"
+                              : "再生する"}
+                        </Text>
+                      </View>
+
+                      <View
+                        role="button"
+                        testID="player-seek-forward-15"
+                        onPress={() => adapter.seekBy(15)}
+                        class="h-12 px-4 items-center justify-center rounded-xl border border-border bg-secondary"
+                        activeStyle={{ opacity: 0.75 }}
+                      >
+                        <Text
+                          class="text-xs font-semibold text-secondary-foreground"
+                          style={{ fontVariant: ["tabular-nums"] }}
+                        >
+                          ＋15秒
+                        </Text>
+                      </View>
+                    </View>
+
+                    <If when={adapter.statusNotice()}>
+                      {(notice) => (
+                        <View
+                          testID="player-status-notice"
+                          class="rounded-xl border border-primary/30 bg-primary/10 px-3.5 py-2.5"
+                        >
+                          <Text class="text-xs text-primary text-center">
+                            {notice()}
+                          </Text>
+                        </View>
+                      )}
+                    </If>
+
+                    <If when={adapter.errorMessage()}>
+                      {(errMsg) => (
+                        <View
+                          testID="player-error-banner"
+                          class="rounded-xl border border-destructive/40 bg-destructive/15 px-3.5 py-2.5"
+                        >
+                          <Text class="text-xs text-destructive text-center">
+                            {errMsg()}
+                          </Text>
+                        </View>
+                      )}
+                    </If>
+                  </SectionCard>
+
+                  {/* Dual-Track / Single-Track Mix Control Card */}
+                  <SectionCard
+                    testID="player-mixer-card"
+                    title="ミキサー（声と環境音）"
+                    subtitle={
+                      adapter.engineMode() === "dual"
+                        ? "2トラック独立再生 · リアルタイム音量調整"
+                        : "単一トラック混音 (/mix) · 5段階プリミックス再生"
+                    }
+                    rightSlot={
+                      <View
+                        role="button"
+                        testID="player-engine-mode-toggle"
+                        onPress={() => {
+                          const next =
+                            adapter.engineMode() === "dual"
+                              ? "single_mix"
+                              : "dual";
+                          adapter.setEngineMode(next, "manual");
+                          void persistPreferencePatch({
+                            preferSingleTrackMix: next === "single_mix",
+                          });
+                        }}
+                        class="rounded-lg border border-border bg-secondary px-2.5 py-1.5"
+                        activeStyle={{ opacity: 0.8 }}
+                      >
+                        <Text class="text-xs text-secondary-foreground">
+                          {adapter.engineMode() === "dual"
+                            ? "単一混音へ切替"
+                            : "2トラックへ戻す"}
+                        </Text>
+                      </View>
+                    }
+                  >
+                    <If when={adapter.reloadNotice()}>
+                      {(msg) => (
+                        <View
+                          testID="player-reload-notice"
+                          class="rounded-xl border border-border bg-accent px-3 py-2"
+                        >
+                          <Text class="text-xs text-accent-foreground">
+                            {msg()}
+                          </Text>
+                        </View>
+                      )}
+                    </If>
+
+                    {/* Voice Volume */}
+                    <If
+                      when={adapter.engineMode() === "dual"}
+                      else={
+                        <View class="flex-row items-center justify-between rounded-xl bg-secondary/40 px-3 py-2.5">
+                          <Text class="text-xs text-muted-foreground">
+                            ささやき声の音量
+                          </Text>
+                          <Text class="text-xs text-foreground">
+                            最適基準固定 (-18 LUFS · 単一混音)
+                          </Text>
+                        </View>
+                      }
+                    >
+                      <TactileSlider
+                        label="ささやき声の音量"
+                        valueText={`${Math.round(adapter.voiceVolume() * 100)}%`}
+                        value={adapter.voiceVolume()}
+                        trackTestID="voice-volume-track"
+                        decTestID="voice-volume-dec"
+                        incTestID="voice-volume-inc"
+                        onChange={(v) => {
+                          adapter.setVoiceVolume(v);
+                          void persistPreferencePatch({
+                            voiceVolumePercent: Math.round(v * 100),
+                          });
+                        }}
+                      />
+                    </If>
+
+                    {/* Ambient Bed Switcher */}
+                    <View class="gap-1.5 pt-1">
+                      <Text class="text-xs text-muted-foreground">
+                        自然環境音ループ
+                      </Text>
+                      <View class="flex-row flex-wrap gap-2">
+                        <Each of={availableAmbients()} key={(amb) => amb.id}>
+                          {(amb) => {
+                            const isSelected = () =>
+                              adapter.ambient() === amb().id;
+                            return (
+                              <View
+                                role="radio"
+                                testID={`player-ambient-${amb().id}`}
+                                accessibilityState={{ checked: isSelected() }}
+                                onPress={() => {
+                                  adapter.setAmbient(amb().id);
+                                  void persistPreferencePatch({
+                                    defaultAmbient: amb().id,
+                                  });
+                                }}
+                                class={`rounded-xl border px-3 py-2 ${
+                                  isSelected()
+                                    ? "border-primary bg-primary"
+                                    : "border-border bg-secondary"
+                                }`}
+                                activeStyle={{ opacity: 0.85 }}
+                              >
+                                <Text
+                                  class={`text-xs font-medium ${
+                                    isSelected()
+                                      ? "text-primary-foreground"
+                                      : "text-secondary-foreground"
+                                  }`}
+                                >
+                                  {amb().labelJa}
+                                </Text>
+                              </View>
+                            );
+                          }}
+                        </Each>
+                      </View>
+                    </View>
+
+                    {/* Ambient Volume: Continuous in Dual Mode vs 5 Discrete Steps in Single /mix Mode */}
+                    <If
+                      when={adapter.engineMode() === "dual"}
+                      else={
+                        <View class="gap-2 pt-1">
+                          <View class="flex-row items-center justify-between">
+                            <Text class="text-xs text-muted-foreground">
+                              環境音バランス（5段階・切替時に再読み込み）
+                            </Text>
+                            <Text
+                              class="text-xs font-semibold text-primary"
+                              style={{ fontVariant: ["tabular-nums"] }}
+                            >
+                              {`${adapter.ambientGainStep()}%`}
+                            </Text>
+                          </View>
+                          <View class="flex-row flex-wrap gap-2">
+                            <Each of={GAIN_STEPS} key={(step) => step}>
+                              {(step) => {
+                                const isSelected = () =>
+                                  adapter.ambientGainStep() === step();
+                                return (
+                                  <View
+                                    role="radio"
+                                    testID={`player-gain-step-${step()}`}
+                                    accessibilityState={{
+                                      checked: isSelected(),
+                                    }}
+                                    onPress={() => {
+                                      adapter.setAmbientGainStep(step());
+                                      void persistPreferencePatch({
+                                        defaultGainStep: step(),
+                                      });
+                                    }}
+                                    class={`flex-1 min-w-[52px] items-center rounded-xl border py-2 ${
+                                      isSelected()
+                                        ? "border-primary bg-primary"
+                                        : "border-border bg-secondary"
+                                    }`}
+                                    activeStyle={{ opacity: 0.85 }}
+                                  >
+                                    <Text
+                                      class={`text-xs font-semibold ${
+                                        isSelected()
+                                          ? "text-primary-foreground"
+                                          : "text-secondary-foreground"
+                                      }`}
+                                      style={{ fontVariant: ["tabular-nums"] }}
+                                    >
+                                      {`${step()}%`}
+                                    </Text>
+                                  </View>
+                                );
+                              }}
+                            </Each>
+                          </View>
+                        </View>
+                      }
+                    >
+                      <TactileSlider
+                        label="環境音の音量"
+                        valueText={`${Math.round(adapter.ambientVolume() * 100)}%`}
+                        value={adapter.ambientVolume()}
+                        disabled={adapter.ambient() === "none"}
+                        trackTestID="ambient-volume-track"
+                        decTestID="ambient-volume-dec"
+                        incTestID="ambient-volume-inc"
+                        onChange={(v) => {
+                          adapter.setAmbientVolume(v);
+                          void persistPreferencePatch({
+                            defaultGainStep: adapter.ambientGainStep(),
+                          });
+                        }}
+                      />
+                    </If>
+                  </SectionCard>
+
+                  {/* Sleep Timer Card */}
+                  <SectionCard
+                    testID="player-sleep-card"
+                    title="スリープタイマー"
+                    subtitle="終了10秒前から指数カーブで静かにフェードアウト停止します"
+                  >
+                    <View class="flex-row flex-wrap gap-2">
+                      <Each of={SLEEP_TIMER_OPTIONS} key={(opt) => opt}>
+                        {(opt) => {
+                          const isSelected = () =>
+                            adapter.sleepTimerMinutes() === opt();
+                          const label = () =>
+                            opt() === 0 ? "オフ" : `${opt()}分`;
+                          return (
+                            <View
+                              role="radio"
+                              testID={`sleep-timer-${opt()}`}
+                              accessibilityState={{ checked: isSelected() }}
+                              onPress={() => {
+                                adapter.setSleepTimerMinutes(opt());
+                                void persistPreferencePatch({
+                                  sleepTimerMinutes: opt(),
+                                });
+                              }}
+                              class={`flex-1 min-w-[64px] items-center rounded-xl border py-2.5 ${
+                                isSelected()
+                                  ? "border-primary bg-primary"
+                                  : "border-border bg-secondary"
+                              }`}
+                              activeStyle={{ opacity: 0.85 }}
+                            >
+                              <Text
+                                class={`text-xs font-semibold ${
+                                  isSelected()
+                                    ? "text-primary-foreground"
+                                    : "text-secondary-foreground"
+                                }`}
+                              >
+                                {label()}
+                              </Text>
+                            </View>
+                          );
+                        }}
+                      </Each>
+                    </View>
+
+                    <View class="flex-row items-center justify-between pt-1">
+                      <Text
+                        testID="sleep-timer-status"
+                        class="flex-1 text-xs text-muted-foreground"
+                        style={{ fontVariant: ["tabular-nums"] }}
+                      >
+                        {adapter.sleepTimerMinutes() > 0
+                          ? `タイマー残り: ${formatRemainingCountdown(adapter.sleepRemainingMs())}（声の終了後も環境音をタイマーまで継続）`
+                          : adapter.ambient() !== "none"
+                            ? `オフ選択中（省電力保護: 環境音は最大60分で自動フェードアウト停止 · 残り ${formatRemainingCountdown(adapter.sleepRemainingMs())}）`
+                            : "オフ選択中（本編終了時に自動停止）"}
+                      </Text>
+
+                      <If when={adapter.fadeMultiplier() < 0.995}>
+                        <Text
+                          testID="sleep-fade-indicator"
+                          class="text-xs font-medium text-primary"
+                          style={{ fontVariant: ["tabular-nums"] }}
+                        >
+                          {`フェード中 ${Math.round(adapter.fadeMultiplier() * 100)}%`}
+                        </Text>
+                      </If>
+                    </View>
+                  </SectionCard>
+
+                  {/* Export Full MP3 & Honest Lock-Screen Guidance */}
+                  <SectionCard
+                    testID="player-export-card"
+                    title="完全版 MP3 書き出し・ロック画面再生"
+                    subtitle={lockScreenHint.badge}
+                  >
+                    <Text class="text-xs text-muted-foreground">
+                      {lockScreenHint.detail}
+                    </Text>
+
+                    <View
+                      role="button"
+                      testID="player-export-mp3-btn"
+                      onPress={() => void handleExportMp3()}
+                      class="items-center justify-center rounded-xl border border-primary bg-primary/15 py-3 px-4"
+                      activeStyle={{ opacity: 0.85 }}
+                    >
+                      <Text class="text-sm font-semibold text-primary">
+                        {`完全版 MP3 を書き出す（環境音: ${AMBIENT_MAP[adapter.ambient()].labelJa} · ${adapter.ambientGainStep()}%）`}
+                      </Text>
+                    </View>
+
+                    <If when={exportFeedback()}>
+                      {(msg) => (
+                        <Text
+                          testID="player-export-feedback"
+                          class="text-xs text-muted-foreground"
+                        >
+                          {msg()}
+                        </Text>
+                      )}
+                    </If>
+                  </SectionCard>
+                </View>
+              )}
+            </If>
+          </View>
+        </If>
+      </Scroll>
+
+      {/* Persistent Mini-Player Dock when browsing Library or Create while an episode is loaded */}
+      <If when={activeTab() !== "player" ? adapter.episode() : null}>
+        {(ep) => (
+          <View
+            testID="mini-player-dock"
+            class="w-full max-w-[760px] self-center px-4 pt-2"
+          >
+            <View class="flex-row items-center justify-between gap-3 rounded-2xl border border-border bg-card px-4 py-3">
+              <View
+                role="button"
+                onPress={() => activeTab.set("player")}
+                class="flex-1 gap-0.5"
+              >
+                <Text class="text-sm font-medium text-foreground line-clamp-1">
+                  {ep().title}
+                </Text>
+                <Text
+                  class="text-xs text-muted-foreground"
+                  style={{ fontVariant: ["tabular-nums"] }}
+                >
+                  {`${formatClockSec(adapter.currentTimeSec())} / ${formatClockSec(adapter.durationSec())} · ${AMBIENT_MAP[adapter.ambient()].labelJa}`}
+                </Text>
+              </View>
+
+              <View class="flex-row items-center gap-2">
+                <View
+                  role="button"
+                  testID="mini-player-toggle"
+                  onPress={() => void adapter.togglePlayPause()}
+                  class="rounded-xl bg-primary px-3.5 py-2"
+                >
+                  <Text class="text-xs font-semibold text-primary-foreground">
+                    {isAudioActive() ? "一時停止" : "再生"}
+                  </Text>
+                </View>
+                <View
+                  role="button"
+                  onPress={() => activeTab.set("player")}
+                  class="rounded-xl border border-border bg-secondary px-3 py-2"
+                >
+                  <Text class="text-xs text-secondary-foreground">開く</Text>
+                </View>
+              </View>
+            </View>
+          </View>
+        )}
+      </If>
     </View>
   );
 }

@@ -3,8 +3,60 @@
   "id": "me.eruoo.yoshiyoshi",
   "version": "0.1.0",
   "build": 1,
+  "appearance": "dark",
+  "web": {
+    "host": "web/audio-host.js"
+  },
+  "theme": {
+    "cssVars": {
+      "theme": {
+        "radius": "0.875rem"
+      },
+      "light": {
+        "background": "#121016",
+        "foreground": "#efe8dc",
+        "card": "#1b1821",
+        "card-foreground": "#efe8dc",
+        "popover": "#1f1b26",
+        "popover-foreground": "#efe8dc",
+        "primary": "#d8a366",
+        "primary-foreground": "#19130e",
+        "secondary": "#262230",
+        "secondary-foreground": "#dfd6c7",
+        "muted": "#211d29",
+        "muted-foreground": "#9e9488",
+        "accent": "#2d2738",
+        "accent-foreground": "#f3ece1",
+        "destructive": "#c96b6b",
+        "border": "#2e2938",
+        "input": "#262230",
+        "ring": "#d8a366"
+      },
+      "dark": {
+        "background": "#121016",
+        "foreground": "#efe8dc",
+        "card": "#1b1821",
+        "card-foreground": "#efe8dc",
+        "popover": "#1f1b26",
+        "popover-foreground": "#efe8dc",
+        "primary": "#d8a366",
+        "primary-foreground": "#19130e",
+        "secondary": "#262230",
+        "secondary-foreground": "#dfd6c7",
+        "muted": "#211d29",
+        "muted-foreground": "#9e9488",
+        "accent": "#2d2738",
+        "accent-foreground": "#f3ece1",
+        "destructive": "#c96b6b",
+        "border": "#2e2938",
+        "input": "#262230",
+        "ring": "#d8a366"
+      }
+    }
+  },
   "capabilities": {
     "audio": true,
+    "host": ["yoshi.audio.*"],
     "openUrl": {
       "schemes": ["https", "http"]
     },

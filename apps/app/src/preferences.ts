@@ -1,0 +1,216 @@
+import {
+  DEFAULT_DURATION_TIER,
+  DEFAULT_GAIN_STEP,
+  DEFAULT_PLAYBACK_MODE,
+  DEFAULT_SLEEP_TIMER_MINUTES,
+  PRESETS,
+  isAmbientId,
+  isDurationTier,
+  isGainStep,
+  isPlaybackMode,
+  isPresetId,
+  isSleepTimerMinutes,
+  isVoiceId,
+  type AmbientId,
+  type DurationTier,
+  type GainStep,
+  type PlaybackMode,
+  type PresetId,
+  type SleepTimerMinutes,
+  type VoiceId,
+} from "@yoshiyoshi/shared";
+import { Storage, type StorageModule } from "nsh";
+
+export const PREFERENCES_STORAGE_KEY = "yoshiyoshi:preferences:v1";
+const LEGACY_PRESET_STORAGE_KEY = "yoshiyoshi:selectedPresetId";
+
+/**
+ * Hard guard well below NSH Storage's 5 MiB ceiling:
+ * preferences only persist lightweight scalar settings (< 4 KiB),
+ * never audio binaries or episode scripts.
+ */
+export const MAX_PREFERENCES_BYTES = 4096;
+export const MAX_DEV_TOKEN_CHARS = 256;
+
+export interface UserPreferences {
+  readonly defaultPreset: PresetId;
+  readonly defaultVoice: VoiceId;
+  readonly defaultDurationTier: DurationTier;
+  readonly defaultAmbient: AmbientId;
+  readonly defaultGainStep: GainStep;
+  readonly playbackMode: PlaybackMode;
+  readonly sleepTimerMinutes: SleepTimerMinutes;
+  readonly voiceVolumePercent: number;
+  readonly preferSingleTrackMix: boolean;
+  readonly devToken: string;
+}
+
+export type StorageLike = Pick<StorageModule, "getItem" | "setItem" | "removeItem">;
+
+const INITIAL_PRESET = PRESETS[0]!;
+
+export const DEFAULT_USER_PREFERENCES: UserPreferences = {
+  defaultPreset: INITIAL_PRESET.id,
+  defaultVoice: INITIAL_PRESET.defaultVoice,
+  defaultDurationTier: DEFAULT_DURATION_TIER,
+  defaultAmbient: INITIAL_PRESET.defaultAmbient,
+  defaultGainStep: DEFAULT_GAIN_STEP,
+  playbackMode: DEFAULT_PLAYBACK_MODE,
+  sleepTimerMinutes: DEFAULT_SLEEP_TIMER_MINUTES,
+  voiceVolumePercent: 100,
+  preferSingleTrackMix: false,
+  devToken: "",
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function sanitizeVoiceVolumePercent(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return DEFAULT_USER_PREFERENCES.voiceVolumePercent;
+  }
+  return Math.min(100, Math.max(0, Math.round(value)));
+}
+
+function sanitizeDevToken(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_DEV_TOKEN_CHARS) {
+    return "";
+  }
+  // Bearer token should only hold printable non-whitespace ASCII characters.
+  if (!/^[\x21-\x7e]+$/.test(trimmed)) {
+    return "";
+  }
+  return trimmed;
+}
+
+export function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+export function sanitizePreferences(raw: unknown): UserPreferences {
+  if (!isRecord(raw)) {
+    return { ...DEFAULT_USER_PREFERENCES };
+  }
+
+  const defaultPreset = isPresetId(raw.defaultPreset)
+    ? raw.defaultPreset
+    : DEFAULT_USER_PREFERENCES.defaultPreset;
+  const defaultVoice = isVoiceId(raw.defaultVoice)
+    ? raw.defaultVoice
+    : DEFAULT_USER_PREFERENCES.defaultVoice;
+  const defaultDurationTier = isDurationTier(raw.defaultDurationTier)
+    ? raw.defaultDurationTier
+    : DEFAULT_USER_PREFERENCES.defaultDurationTier;
+  const defaultAmbient = isAmbientId(raw.defaultAmbient)
+    ? raw.defaultAmbient
+    : DEFAULT_USER_PREFERENCES.defaultAmbient;
+  const defaultGainStep = isGainStep(raw.defaultGainStep)
+    ? raw.defaultGainStep
+    : DEFAULT_USER_PREFERENCES.defaultGainStep;
+  const playbackMode = isPlaybackMode(raw.playbackMode)
+    ? raw.playbackMode
+    : DEFAULT_USER_PREFERENCES.playbackMode;
+  const sleepTimerMinutes = isSleepTimerMinutes(raw.sleepTimerMinutes)
+    ? raw.sleepTimerMinutes
+    : DEFAULT_USER_PREFERENCES.sleepTimerMinutes;
+  const voiceVolumePercent = sanitizeVoiceVolumePercent(raw.voiceVolumePercent);
+  const preferSingleTrackMix =
+    typeof raw.preferSingleTrackMix === "boolean"
+      ? raw.preferSingleTrackMix
+      : DEFAULT_USER_PREFERENCES.preferSingleTrackMix;
+  const devToken = sanitizeDevToken(raw.devToken);
+
+  return {
+    defaultPreset,
+    defaultVoice,
+    defaultDurationTier,
+    defaultAmbient,
+    defaultGainStep,
+    playbackMode,
+    sleepTimerMinutes,
+    voiceVolumePercent,
+    preferSingleTrackMix,
+    devToken,
+  };
+}
+
+export async function loadPreferences(
+  storage: StorageLike = Storage,
+): Promise<UserPreferences> {
+  try {
+    const raw = await storage.getItem(PREFERENCES_STORAGE_KEY);
+    if (typeof raw === "string" && raw.trim().length > 0) {
+      if (utf8ByteLength(raw) >= MAX_PREFERENCES_BYTES) {
+        return { ...DEFAULT_USER_PREFERENCES };
+      }
+      const parsed: unknown = JSON.parse(raw);
+      return sanitizePreferences(parsed);
+    }
+
+    const legacyPreset = await storage.getItem(LEGACY_PRESET_STORAGE_KEY);
+    if (isPresetId(legacyPreset)) {
+      const matched = PRESETS.find((preset) => preset.id === legacyPreset);
+      return {
+        ...DEFAULT_USER_PREFERENCES,
+        defaultPreset: legacyPreset,
+        ...(matched
+          ? {
+              defaultVoice: matched.defaultVoice,
+              defaultAmbient: matched.defaultAmbient,
+            }
+          : {}),
+      };
+    }
+  } catch {
+    // Corrupt JSON or blocked device storage safely falls back to defaults.
+  }
+  return { ...DEFAULT_USER_PREFERENCES };
+}
+
+export interface SavePreferencesResult {
+  readonly saved: boolean;
+  readonly bytes: number;
+  readonly preferences: UserPreferences;
+  readonly error?: string;
+}
+
+export async function savePreferences(
+  next: Partial<UserPreferences>,
+  current: UserPreferences = DEFAULT_USER_PREFERENCES,
+  storage: StorageLike = Storage,
+): Promise<SavePreferencesResult> {
+  const sanitized = sanitizePreferences({
+    ...current,
+    ...next,
+  });
+  const serialized = JSON.stringify(sanitized);
+  const bytes = utf8ByteLength(serialized);
+
+  if (bytes >= MAX_PREFERENCES_BYTES) {
+    return {
+      saved: false,
+      bytes,
+      preferences: current,
+      error: `Preferences payload (${bytes} B) exceeds ${MAX_PREFERENCES_BYTES} B budget`,
+    };
+  }
+
+  try {
+    await storage.setItem(PREFERENCES_STORAGE_KEY, serialized);
+    return {
+      saved: true,
+      bytes,
+      preferences: sanitized,
+    };
+  } catch (err) {
+    return {
+      saved: false,
+      bytes,
+      preferences: sanitized,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
