@@ -768,7 +768,9 @@ export function inspectSegmentAudio(
     options.expectedCharCount > 0
   ) {
     charsPerSec =
-      durationSec > 0 ? options.expectedCharCount / durationSec : Infinity;
+      activeDurationSec > 0
+        ? options.expectedCharCount / activeDurationSec
+        : Infinity;
     if (charsPerSec < minCharsPerSec || charsPerSec > maxCharsPerSec) {
       issues.push("ABNORMAL_SPEECH_RATE");
     }

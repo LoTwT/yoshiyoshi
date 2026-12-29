@@ -218,6 +218,70 @@ test("AudioMixer coalesces concurrent same-key requests (single-flight), caps gl
     const siblingRes = await healthySibling;
     assert.equal(siblingRes.passthrough, false);
 
+    // All-waiters-abort cleanup: when all callers abort, immediate retry on the same key must spawn a fresh job and succeed
+    const slowShutdownDir = path.join(tmpDir, "abort-reconnect-cache");
+    let abortableAttempt = 0;
+    const reconnectMixer = new AudioMixer({
+      cacheDir: slowShutdownDir,
+      resolveAmbientTrackPath: () => ambientPath,
+      renderMix: async (job) => {
+        abortableAttempt += 1;
+        const attemptNum = abortableAttempt;
+        if (attemptNum === 1) {
+          // Simulate ffmpeg taking ~40ms to exit after SIGTERM/abort signal
+          await new Promise<void>((_resolve, reject) => {
+            const onAbort = (): void => {
+              setTimeout(() => {
+                reject(new Error("first render exited after abort grace window"));
+              }, 40);
+            };
+            if (job.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            job.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+          return;
+        }
+        await delay(10);
+        await writeFile(job.outputTempMp3Path, Buffer.alloc(FILE_BYTES, 0x33));
+      },
+    });
+
+    const cancel1 = new AbortController();
+    const cancel2 = new AbortController();
+    const waiter1 = reconnectMixer.mix({
+      episodeId: "ep_reconnect",
+      voiceMp3Path: voicePath,
+      ambient: "rain",
+      gainStep: 40,
+      signal: cancel1.signal,
+    });
+    const waiter2 = reconnectMixer.mix({
+      episodeId: "ep_reconnect",
+      voiceMp3Path: voicePath,
+      ambient: "rain",
+      gainStep: 40,
+      signal: cancel2.signal,
+    });
+    await delay(5);
+    cancel1.abort();
+    cancel2.abort();
+    await assert.rejects(() => waiter1);
+    await assert.rejects(() => waiter2);
+
+    // Retry immediately while attempt 1 is still inside its 40ms shutdown window
+    const retryRes = await reconnectMixer.mix({
+      episodeId: "ep_reconnect",
+      voiceMp3Path: voicePath,
+      ambient: "rain",
+      gainStep: 40,
+    });
+    assert.equal(retryRes.passthrough, false);
+    assert.equal(abortableAttempt, 2);
+    const retryStat = await stat(retryRes.filePath);
+    assert.equal(retryStat.size, FILE_BYTES);
+
     // 2. Global semaphore limit (maxConcurrency = 2) across 6 distinct keys
     const concurrencyBatch = await Promise.all(
       [1, 2, 3, 4, 5, 6].map((idx) =>
@@ -282,6 +346,59 @@ test("AudioMixer coalesces concurrent same-key requests (single-flight), caps gl
     assert.equal(statB, null, "Expected oldest LRU entry B to be evicted from disk");
     assert.ok(statC !== null && statC.isFile(), "Expected newest entry C to stay cached");
     assert.equal(lruMixer.getCacheStats().totalBytes, 20_000);
+
+    // 4. Interleaved cache-hit read vs concurrent LRU eviction & invalidateEpisode must never resolve to an ENOENT path
+    for (let round = 0; round < 15; round += 1) {
+      const baseEp = `ep_race_${round}`;
+      await lruMixer.mix({
+        episodeId: baseEp,
+        voiceMp3Path: voicePath,
+        ambient: "rain",
+        gainStep: 20,
+      });
+      await lruMixer.mix({
+        episodeId: `ep_filler_${round}`,
+        voiceMp3Path: voicePath,
+        ambient: "fireplace",
+        gainStep: 40,
+      });
+
+      const readAndVerifyTask = lruMixer
+        .mix({
+          episodeId: baseEp,
+          voiceMp3Path: voicePath,
+          ambient: "rain",
+          gainStep: 20,
+        })
+        .then(async (res) => {
+          const bytes = await readFile(res.filePath);
+          assert.equal(bytes.byteLength, FILE_BYTES);
+          return res;
+        });
+
+      // Trigger concurrent LRU eviction and episode invalidation across microtask/I/O boundaries
+      // while `tryReadCacheHit` is in flight on `stat` / `utimes`.
+      const delayedInvalidation = new Promise<number>((resolve, reject) => {
+        setImmediate(() => {
+          lruMixer.invalidateEpisode(baseEp).then(resolve, reject);
+        });
+      });
+
+      const evictorTask = lruMixer
+        .mix({
+          episodeId: `ep_evictor_${round}`,
+          voiceMp3Path: voicePath,
+          ambient: "night_breeze",
+          gainStep: 80,
+        })
+        .then(async (res) => {
+          const bytes = await readFile(res.filePath);
+          assert.equal(bytes.byteLength, FILE_BYTES);
+          return res;
+        });
+
+      await Promise.all([readAndVerifyTask, evictorTask, delayedInvalidation]);
+    }
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

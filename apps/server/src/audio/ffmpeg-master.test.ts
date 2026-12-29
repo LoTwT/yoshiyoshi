@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -10,8 +10,11 @@ import {
   parseLoudnormPass1Stats,
   runSubprocess,
 } from "./ffmpeg-master.ts";
-import { encodeFloat32WavBuffer } from "./wav.ts";
-import { writeFile } from "node:fs/promises";
+import {
+  encodeFloat32WavBuffer,
+  parseWavBuffer,
+  pcmS16LeToMonoFloat32,
+} from "./wav.ts";
 
 /**
  * Deterministically synthesizes a natural whisper-like mono waveform (voiced harmonics + gentle breath noise)
@@ -185,6 +188,171 @@ test("FfmpegMaster masters binaural WAV into 96kbps 44.1kHz stereo MP3 at -18±1
     assert.ok(
       eburTruePeakDbtp <= -1.5,
       `Expected ebur128 true peak <= -1.5 dBTP, got ${eburTruePeakDbtp} dBTP`,
+    );
+
+    // 3. Verify CBR MP3 structure (`-write_xing 1` CBR "Info" index header + 313/314-byte CBR frames)
+    const mp3Bytes = await readFile(outputMp3Path);
+    const headerWindow = mp3Bytes.subarray(0, 2048);
+    assert.ok(
+      headerWindow.includes(Buffer.from("Info", "ascii")),
+      'Expected CBR "-write_xing 1" MP3 header to contain "Info" index tag',
+    );
+    assert.equal(
+      headerWindow.includes(Buffer.from("Xing", "ascii")),
+      false,
+      'Expected CBR MP3 header not to contain VBR "Xing" tag',
+    );
+
+    const packetsOut = await runSubprocess("ffprobe", [
+      "-v",
+      "error",
+      "-select_streams",
+      "a:0",
+      "-show_packets",
+      "-of",
+      "json",
+      outputMp3Path,
+    ]);
+    const packetsJson = JSON.parse(packetsOut.stdout) as {
+      readonly packets?: ReadonlyArray<{ readonly size?: string }>;
+    };
+    const packets = packetsJson.packets ?? [];
+    assert.ok(packets.length > 50, "Expected multiple MP3 audio frames");
+    for (const pkt of packets) {
+      const byteSize = Number(pkt.size ?? "0");
+      assert.ok(
+        byteSize === 313 || byteSize === 314,
+        `Expected 96kbps/44.1kHz CBR frame size (313 or 314 bytes), got ${byteSize}`,
+      );
+    }
+
+    // 4. Verify accurate MP3 seek (`ffmpeg -ss <offset>`) within MP3 frame tolerance (<= 0.08s)
+    const fullDecodedWavPath = path.join(tmpDir, "decoded-full.wav");
+    const seekDecodedWavPath = path.join(tmpDir, "decoded-seek.wav");
+    const seekOffsetSec = 2.4;
+
+    await runSubprocess("ffmpeg", [
+      "-nostdin",
+      "-hide_banner",
+      "-y",
+      "-i",
+      outputMp3Path,
+      "-c:a",
+      "pcm_s16le",
+      fullDecodedWavPath,
+    ]);
+    await runSubprocess("ffmpeg", [
+      "-nostdin",
+      "-hide_banner",
+      "-y",
+      "-ss",
+      seekOffsetSec.toFixed(2),
+      "-i",
+      outputMp3Path,
+      "-c:a",
+      "pcm_s16le",
+      seekDecodedWavPath,
+    ]);
+
+    const fullDecoded = parseWavBuffer(await readFile(fullDecodedWavPath));
+    const seekDecoded = parseWavBuffer(await readFile(seekDecodedWavPath));
+    const expectedRemainingSec = fullDecoded.durationSec - seekOffsetSec;
+    assert.ok(
+      Math.abs(seekDecoded.durationSec - expectedRemainingSec) <= 0.08,
+      `Expected seeked remaining duration ~${expectedRemainingSec.toFixed(3)}s (±0.08s), got ${seekDecoded.durationSec.toFixed(3)}s`,
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("FfmpegMaster actively attenuates ~6kHz sibilance bursts relative to low-frequency fundamental", async () => {
+  const tmpDir = await mkdtemp(
+    path.join(os.tmpdir(), "yoshiyoshi-ffmpeg-deess-"),
+  );
+  const sibilantWavPath = path.join(tmpDir, "sibilant.wav");
+  const masteredMp3Path = path.join(tmpDir, "deessed.mp3");
+  const decodedWavPath = path.join(tmpDir, "deessed-decoded.wav");
+
+  try {
+    const sampleRate = 24_000;
+    const durationSec = 4.0;
+    const totalFrames = sampleRate * durationSec;
+    const mono = new Float32Array(totalFrames);
+
+    // First half (0.3s..1.7s): 220Hz voiced fundamental; Second half (2.3s..3.7s): ~6.2kHz sibilance bursts
+    for (let i = 0; i < totalFrames; i += 1) {
+      const t = i / sampleRate;
+      if (t >= 0.3 && t <= 1.7) {
+        mono[i] = 0.16 * Math.sin(2 * Math.PI * 220 * t);
+      } else if (t >= 2.3 && t <= 3.7) {
+        const burstGate = Math.sin(2 * Math.PI * 6 * t) > 0.15 ? 1 : 0;
+        mono[i] = 0.22 * burstGate * Math.sin(2 * Math.PI * 6200 * t);
+      }
+    }
+
+    const computeWindowRms = (
+      buf: Float32Array,
+      rate: number,
+      startSec: number,
+      endSec: number,
+    ): number => {
+      const startIdx = Math.round(startSec * rate);
+      const endIdx = Math.min(buf.length, Math.round(endSec * rate));
+      let sumSq = 0;
+      for (let i = startIdx; i < endIdx; i += 1) {
+        const v = buf[i] ?? 0;
+        sumSq += v * v;
+      }
+      return Math.sqrt(sumSq / Math.max(1, endIdx - startIdx));
+    };
+
+    const preFundamentalRms = computeWindowRms(mono, sampleRate, 0.4, 1.6);
+    const preSibilanceRms = computeWindowRms(mono, sampleRate, 2.4, 3.6);
+    const preRatio = preSibilanceRms / preFundamentalRms;
+
+    await writeFile(
+      sibilantWavPath,
+      encodeFloat32WavBuffer([mono, mono], sampleRate),
+    );
+
+    const master = new FfmpegMaster();
+    const res = await master.masterWavToMp3({
+      inputWavPath: sibilantWavPath,
+      outputMp3Path: masteredMp3Path,
+    });
+    assert.equal(res.pass2?.normalizationType, "linear");
+
+    await runSubprocess("ffmpeg", [
+      "-nostdin",
+      "-hide_banner",
+      "-y",
+      "-i",
+      masteredMp3Path,
+      "-c:a",
+      "pcm_s16le",
+      decodedWavPath,
+    ]);
+
+    const decoded = parseWavBuffer(await readFile(decodedWavPath));
+    const postMono = pcmS16LeToMonoFloat32(decoded);
+    const postFundamentalRms = computeWindowRms(
+      postMono,
+      decoded.sampleRate,
+      0.4,
+      1.6,
+    );
+    const postSibilanceRms = computeWindowRms(
+      postMono,
+      decoded.sampleRate,
+      2.4,
+      3.6,
+    );
+    const postRatio = postSibilanceRms / postFundamentalRms;
+
+    assert.ok(
+      postRatio < preRatio * 0.55,
+      `Expected active de-esser attenuation on 6.2kHz sibilance bursts (postRatio=${postRatio.toFixed(4)} vs preRatio=${preRatio.toFixed(4)})`,
     );
   } finally {
     await rm(tmpDir, { recursive: true, force: true });

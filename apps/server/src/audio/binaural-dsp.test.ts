@@ -368,6 +368,35 @@ test("inspectSegmentAudio validates RMS, clipping ratio, and spoken character ra
   assert.equal(okReport.ok, true);
   assert.deepEqual(okReport.issues, []);
 
+  // Speech rate must use activeDurationSec, not edge-silence-padded total durationSec:
+  // 1) 2.0s active speech (7 chars -> 3.5 chars/s) padded with 6.0s of leading/trailing silence (8.0s total) remains valid
+  const paddedHealthy = new Float32Array(sampleRate * 8);
+  paddedHealthy.set(healthy, sampleRate * 3);
+  const paddedReport = inspectSegmentAudio(
+    { samples: paddedHealthy, sampleRate },
+    { expectedCharCount: 7 },
+  );
+  assert.equal(paddedReport.ok, true);
+  assert.ok(
+    paddedReport.charsPerSec !== null &&
+      Math.abs(paddedReport.charsPerSec - 3.5) < 0.05,
+    `Expected charsPerSec ~3.5 based on activeDurationSec, got ${String(paddedReport.charsPerSec)}`,
+  );
+
+  // 2) Truncated 0.2s burst + 2.8s trailing silence (3.0s total) for 10 chars -> 50 chars/s -> ABNORMAL_SPEECH_RATE
+  const truncatedWithTailSilence = new Float32Array(sampleRate * 3);
+  const burstFrames = Math.round(0.2 * sampleRate);
+  for (let i = 0; i < burstFrames; i += 1) {
+    truncatedWithTailSilence[i] =
+      0.5 * Math.sin((2 * Math.PI * 240 * i) / sampleRate);
+  }
+  const truncatedReport = inspectSegmentAudio(
+    { samples: truncatedWithTailSilence, sampleRate },
+    { expectedCharCount: 10 },
+  );
+  assert.equal(truncatedReport.ok, false);
+  assert.ok(truncatedReport.issues.includes("ABNORMAL_SPEECH_RATE"));
+
   const silent = new Float32Array(sampleRate);
   const silentReport = inspectSegmentAudio({ samples: silent, sampleRate });
   assert.equal(silentReport.ok, false);

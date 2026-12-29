@@ -4,7 +4,7 @@ import { mkdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 
 export const MASTER_PRE_FILTER_CHAIN =
-  "highpass=f=60,equalizer=f=180:t=q:w=1.2:g=1.5,deesser,alimiter=limit=-2dB:level=false";
+  "highpass=f=60,equalizer=f=180:t=q:w=1.2:g=1.5,deesser=i=0.35:m=0.5:f=0.5,alimiter=limit=-2dB:level=false";
 
 export const DEFAULT_TARGET_LUFS = -18;
 export const DEFAULT_TARGET_TRUE_PEAK_DBTP = -2;
@@ -407,7 +407,7 @@ export function buildPass2MasterFilter(
 
 /**
  * `ffmpeg 9.1` two-pass linear mastering engine:
- * - Pre-filter chain: `highpass=f=60,equalizer=f=180:t=q:w=1.2:g=1.5,deesser,alimiter=limit=-2dB:level=false`
+ * - Pre-filter chain: `highpass=f=60,equalizer=f=180:t=q:w=1.2:g=1.5,deesser=i=0.35:m=0.5:f=0.5,alimiter=limit=-2dB:level=false`
  * - Pass 1: measures EBU R128 stats (`I=-18:TP=-2:LRA=9:print_format=json`)
  * - Pass 2: applies linear loudness normalization (`linear=true` + all `measured_*`) and encodes
  *   `96kbps` CBR `44.1kHz` stereo MP3 (`-c:a libmp3lame -b:a 96k -ar 44100 -write_xing 1`, never `-cbr 1`)

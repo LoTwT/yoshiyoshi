@@ -303,6 +303,7 @@ export class AudioMixer {
   private readonly lruEntries = new Map<string, CachedMixEntry>();
   private readonly inFlight = new Map<string, InFlightMixState>();
   private readonly pinnedKeys = new Map<string, number>();
+  private readonly pendingDeletions = new Map<string, Promise<void>>();
   private totalCachedBytes = 0;
   private initPromise: Promise<void> | null = null;
 
@@ -432,6 +433,20 @@ export class AudioMixer {
     return existing;
   }
 
+  private scheduleEntryFileDeletion(entry: CachedMixEntry): Promise<void> {
+    const prior = this.pendingDeletions.get(entry.key) ?? Promise.resolve();
+    const task = prior
+      .then(() => rm(entry.filePath, { force: true }))
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.pendingDeletions.get(entry.key) === task) {
+          this.pendingDeletions.delete(entry.key);
+        }
+      });
+    this.pendingDeletions.set(entry.key, task);
+    return task;
+  }
+
   private async evictIfNeeded(): Promise<void> {
     if (this.totalCachedBytes <= this.maxCacheBytes) {
       return;
@@ -449,9 +464,7 @@ export class AudioMixer {
     }
 
     await Promise.all(
-      candidates.map((entry) =>
-        rm(entry.filePath, { force: true }).catch(() => undefined),
-      ),
+      candidates.map((entry) => this.scheduleEntryFileDeletion(entry)),
     );
   }
 
@@ -462,27 +475,37 @@ export class AudioMixer {
     if (!existing) {
       return null;
     }
-    const st = await stat(existing.filePath).catch(() => null);
-    if (st === null || !st.isFile() || st.size <= 0) {
-      if (this.lruEntries.get(cacheKey) === existing) {
-        this.removeEntryFromIndex(cacheKey);
-      }
-      return null;
-    }
 
-    const current = this.lruEntries.get(cacheKey);
-    if (current) {
-      this.touchEntry(current);
+    this.pinKey(cacheKey);
+    try {
+      const st = await stat(existing.filePath).catch(() => null);
+      if (st === null || !st.isFile() || st.size <= 0) {
+        if (this.lruEntries.get(cacheKey) === existing) {
+          this.removeEntryFromIndex(cacheKey);
+        }
+        return null;
+      }
+      if (this.lruEntries.get(cacheKey) !== existing) {
+        return null;
+      }
+
+      this.touchEntry(existing);
       const now = new Date();
       await utimes(existing.filePath, now, now).catch(() => undefined);
+      if (this.lruEntries.get(cacheKey) !== existing) {
+        return null;
+      }
+
+      return {
+        filePath: existing.filePath,
+        passthrough: false,
+        cacheHit: true,
+        cacheKey,
+        sizeBytes: st.size,
+      };
+    } finally {
+      this.unpinKey(cacheKey);
     }
-    return {
-      filePath: existing.filePath,
-      passthrough: false,
-      cacheHit: true,
-      cacheKey,
-      sizeBytes: st.size,
-    };
   }
 
   private async resolveAmbientPath(ambient: AmbientTrackId): Promise<string> {
@@ -661,9 +684,9 @@ export class AudioMixer {
     }
 
     // Single-flight coalescing: concurrent identical requests await the exact same job,
-    // while isolating individual caller aborts so one cancelled caller never kills siblings.
+    // while isolating individual caller aborts and immediately evicting aborted flights.
     let flight = this.inFlight.get(cacheKey);
-    if (flight === undefined) {
+    if (flight === undefined || flight.controller.signal.aborted) {
       const controller = new AbortController();
       const jobPromise = this.runCoalescedMixJob({
         cacheKey,
@@ -691,6 +714,7 @@ export class AudioMixer {
     }
 
     return this.awaitInFlightWithCallerSignal(
+      cacheKey,
       flight,
       selection.episodeId,
       request.signal,
@@ -698,6 +722,7 @@ export class AudioMixer {
   }
 
   private async awaitInFlightWithCallerSignal(
+    cacheKey: string,
     flight: InFlightMixState,
     episodeId: string,
     callerSignal?: AbortSignal,
@@ -719,6 +744,9 @@ export class AudioMixer {
         flight.waiters -= 1;
         if (flight.waiters <= 0) {
           flight.controller.abort();
+          if (this.inFlight.get(cacheKey) === flight) {
+            this.inFlight.delete(cacheKey);
+          }
         }
         reject(
           new AudioMixerError(
@@ -779,6 +807,11 @@ export class AudioMixer {
     );
 
     try {
+      const pendingDelete = this.pendingDeletions.get(params.cacheKey);
+      if (pendingDelete !== undefined) {
+        await pendingDelete;
+      }
+
       const doubleCheckedHit = await this.tryReadCacheHit(params.cacheKey);
       if (doubleCheckedHit !== null) {
         return doubleCheckedHit;
@@ -795,6 +828,13 @@ export class AudioMixer {
         timeoutMs: params.timeoutMs,
         signal: params.signal,
       });
+
+      if (params.signal?.aborted) {
+        throw new AudioMixerError(
+          "MIX_RENDER_FAILED",
+          `Mix job aborted before cache commit for episode=${params.episodeId}`,
+        );
+      }
 
       const outStat = await stat(tempMp3Path).catch((cause: unknown) => {
         throw new AudioMixerError(
@@ -857,9 +897,7 @@ export class AudioMixer {
       }
     }
     await Promise.all(
-      toDelete.map((entry) =>
-        rm(entry.filePath, { force: true }).catch(() => undefined),
-      ),
+      toDelete.map((entry) => this.scheduleEntryFileDeletion(entry)),
     );
     return toDelete.length;
   }
