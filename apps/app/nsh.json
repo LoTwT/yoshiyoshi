@@ -1,0 +1,20 @@
+{
+  "name": "yoshiyoshi",
+  "id": "me.eruoo.yoshiyoshi",
+  "version": "0.1.0",
+  "build": 1,
+  "capabilities": {
+    "audio": true,
+    "openUrl": {
+      "schemes": ["https", "http"]
+    },
+    "network": {
+      "hosts": ["127.0.0.1", "localhost", "10.0.2.2"],
+      "http": [
+        { "host": "127.0.0.1", "schemes": ["http", "https"] },
+        { "host": "localhost", "schemes": ["http", "https"] },
+        { "host": "10.0.2.2", "schemes": ["http", "https"] }
+      ]
+    }
+  }
+}

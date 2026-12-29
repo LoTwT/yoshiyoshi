@@ -17,6 +17,7 @@ node_modules/
 dist/
 build/
 .turbo/
+*.tsbuildinfo
 
 # NSH
 .nsh/
