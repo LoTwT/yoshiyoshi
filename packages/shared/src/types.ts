@@ -1,6 +1,8 @@
 import type {
   AmbientId,
   AmbientMeta,
+  AuthMode,
+  AuthRole,
   DEFAULT_LOCALE,
   DurationTier,
   EpisodeStatus,
@@ -89,6 +91,33 @@ export interface MixEpisodeQuery {
   readonly ambient: AmbientId;
   readonly gainStep: GainStep;
   readonly download?: 0 | 1;
+}
+
+export interface MixUrlResponse {
+  readonly url: string;
+  readonly expiresAt: string | null;
+}
+
+export interface PatchEpisodeRequest {
+  readonly isFavorite?: boolean;
+  readonly title?: string;
+}
+
+export interface QuotaSnapshot {
+  readonly dayBucket: string;
+  readonly timezone: string;
+  readonly dailyLimitMinutes: number;
+  readonly usedMinutes: number;
+  readonly remainingMinutes: number;
+}
+
+export interface AuthMeResponse {
+  readonly authenticated: boolean;
+  readonly authMode: AuthMode;
+  readonly role: AuthRole;
+  readonly ownerId: string | null;
+  readonly label: string | null;
+  readonly quota: QuotaSnapshot | null;
 }
 
 export interface ApiErrorResponse {

@@ -1,6 +1,8 @@
 import {
   AMBIENT_IDS,
   AMBIENT_TRACK_IDS,
+  AUTH_MODES,
+  AUTH_ROLES,
   DEFAULT_LOCALE,
   DURATION_TIERS,
   EPISODE_STATUSES,
@@ -13,6 +15,8 @@ import {
   type AmbientId,
   type AmbientMeta,
   type AmbientTrackId,
+  type AuthMode,
+  type AuthRole,
   type DurationTier,
   type EpisodeStatus,
   type EpisodeVisibility,
@@ -25,9 +29,13 @@ import {
   type VoiceMeta,
 } from "./presets.ts";
 import type {
+  AuthMeResponse,
   CreateEpisodeRequest,
   HealthResponse,
+  MixUrlResponse,
+  PatchEpisodeRequest,
   PresetsResponse,
+  QuotaSnapshot,
 } from "./types.ts";
 
 export type ValidationResult<T> =
@@ -117,6 +125,14 @@ export function isEpisodeVisibility(value: unknown): value is EpisodeVisibility 
   return includesLiteral(EPISODE_VISIBILITIES, value);
 }
 
+export function isAuthMode(value: unknown): value is AuthMode {
+  return includesLiteral(AUTH_MODES, value);
+}
+
+export function isAuthRole(value: unknown): value is AuthRole {
+  return includesLiteral(AUTH_ROLES, value);
+}
+
 export function isEpisodeStatus(value: unknown): value is EpisodeStatus {
   return includesLiteral(EPISODE_STATUSES, value);
 }
@@ -198,6 +214,105 @@ export function parseGainStepParam(
 }
 
 export const MAX_CUSTOM_HINT_CHARS = 120;
+export const MAX_EPISODE_TITLE_CHARS = 80;
+
+export function validatePatchEpisodeRequest(
+  input: unknown,
+): ValidationResult<PatchEpisodeRequest> {
+  if (!isRecord(input)) {
+    return { ok: false, error: "Request body must be a JSON object" };
+  }
+
+  let hasField = false;
+  let isFavorite: boolean | undefined;
+  let title: string | undefined;
+
+  if (input.isFavorite !== undefined) {
+    if (typeof input.isFavorite !== "boolean") {
+      return { ok: false, error: "isFavorite must be a boolean" };
+    }
+    isFavorite = input.isFavorite;
+    hasField = true;
+  }
+
+  if (input.title !== undefined) {
+    if (typeof input.title !== "string") {
+      return { ok: false, error: "title must be a string" };
+    }
+    const trimmed = input.title.trim();
+    if (trimmed.length === 0) {
+      return { ok: false, error: "title must not be empty" };
+    }
+    if (trimmed.length > MAX_EPISODE_TITLE_CHARS) {
+      return {
+        ok: false,
+        error: `title must be at most ${MAX_EPISODE_TITLE_CHARS} characters`,
+      };
+    }
+    if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+      return {
+        ok: false,
+        error: "title must not contain control characters",
+      };
+    }
+    title = trimmed;
+    hasField = true;
+  }
+
+  if (!hasField) {
+    return {
+      ok: false,
+      error: "At least one of isFavorite or title must be provided",
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      ...(isFavorite !== undefined ? { isFavorite } : {}),
+      ...(title !== undefined ? { title } : {}),
+    },
+  };
+}
+
+export function isQuotaSnapshot(value: unknown): value is QuotaSnapshot {
+  if (!isRecord(value)) return false;
+  if (
+    typeof value.dayBucket !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(value.dayBucket)
+  ) {
+    return false;
+  }
+  if (!isNonEmptyString(value.timezone)) return false;
+  if (!isFiniteNumber(value.dailyLimitMinutes) || value.dailyLimitMinutes < 0) {
+    return false;
+  }
+  if (!isFiniteNumber(value.usedMinutes) || value.usedMinutes < 0) return false;
+  if (!isFiniteNumber(value.remainingMinutes) || value.remainingMinutes < 0) {
+    return false;
+  }
+  return true;
+}
+
+export function isAuthMeResponse(value: unknown): value is AuthMeResponse {
+  if (!isRecord(value)) return false;
+  if (typeof value.authenticated !== "boolean") return false;
+  if (!isAuthMode(value.authMode)) return false;
+  if (!isAuthRole(value.role)) return false;
+  if (value.ownerId !== null && !isNonEmptyString(value.ownerId)) return false;
+  if (value.label !== null && typeof value.label !== "string") return false;
+  if (value.quota !== null && !isQuotaSnapshot(value.quota)) return false;
+  return true;
+}
+
+export function isMixUrlResponse(value: unknown): value is MixUrlResponse {
+  if (!isRecord(value)) return false;
+  if (!isNonEmptyString(value.url)) return false;
+  if (value.expiresAt !== null && !isNonEmptyString(value.expiresAt)) {
+    return false;
+  }
+  return true;
+}
 
 export function validateCreateEpisodeRequest(
   input: unknown,

@@ -8,6 +8,7 @@ import {
   PRESETS,
   SLEEP_TIMER_OPTIONS,
   VOICES,
+  type AuthMeResponse,
   type EpisodeDetail,
   type EpisodeSummary,
   type HealthResponse,
@@ -41,10 +42,31 @@ const PRESETS_STUB: PresetsResponse = {
   sleepTimerOptions: SLEEP_TIMER_OPTIONS,
 };
 
+const DEV_ME_STUB: AuthMeResponse = {
+  authenticated: true,
+  authMode: "dev",
+  role: "dev",
+  ownerId: "dev:local",
+  label: "ローカル開発",
+  quota: {
+    dayBucket: "2026-12-29",
+    timezone: "Asia/Tokyo",
+    dailyLimitMinutes: 10,
+    usedMinutes: 3,
+    remainingMinutes: 7,
+  },
+};
+
 function makeEpisode(overrides: Partial<EpisodeDetail> = {}): EpisodeDetail {
+  const id = overrides.id ?? "ep_rain_01";
+  const visibility = overrides.visibility ?? "private";
+  const defaultAudioUrl =
+    visibility === "public_curated"
+      ? `/api/audio/${id}`
+      : `/api/audio/${id}?exp=1900000000&sig=test_sig_${id}`;
   return {
-    id: "ep_rain_01",
-    visibility: "private",
+    id,
+    visibility,
     title: "雨夜のやさしい頭なでなで",
     presetId: "rainy_night_talk",
     voice: "Despina",
@@ -54,9 +76,11 @@ function makeEpisode(overrides: Partial<EpisodeDetail> = {}): EpisodeDetail {
     progressDone: 4,
     progressTotal: 4,
     errorCode: null,
-    audioUrl: "/api/audio/ep_rain_01",
+    audioUrl: defaultAudioUrl,
+    isFavorite: false,
     createdAt: "2026-12-29T14:00:00.000Z",
-    expiresAt: "2027-01-05T14:00:00.000Z",
+    expiresAt:
+      visibility === "public_curated" ? null : "2027-01-05T14:00:00.000Z",
     segments: null,
     ...overrides,
   };
@@ -71,11 +95,12 @@ function baseNetwork(
   return {
     "GET http://127.0.0.1:8787/api/health": { status: 200, body: HEALTH_STUB },
     "GET http://127.0.0.1:8787/api/presets": { status: 200, body: PRESETS_STUB },
+    "GET http://127.0.0.1:8787/api/me": { status: 200, body: DEV_ME_STUB },
     ...extra,
   };
 }
 
-test("Library renders empty state CTA, recovers from offline error, lists episodes, and deletes an episode", async () => {
+test("Library renders empty state CTA, recovers from offline error, lists episodes, disables delete on curated/in-progress cards, and deletes own private episode", async () => {
   let offline = true;
   const currentEpisodes: EpisodeSummary[] = [
     makeEpisode(),
@@ -87,11 +112,21 @@ test("Library renders empty state CTA, recovers from offline error, lists episod
       voice: "Aoede",
       durationActualSec: 300,
     }),
+    makeEpisode({
+      id: "ep_generating_03",
+      visibility: "private",
+      title: "生成中のエピソード",
+      status: "synthesizing",
+      progressDone: 1,
+      progressTotal: 4,
+      durationActualSec: null,
+      audioUrl: null,
+    }),
   ];
 
   const app = await open("./App.tsx", {
     width: 420,
-    height: 1100,
+    height: 1200,
     network: baseNetwork({
       "GET http://127.0.0.1:8787/api/episodes": () => {
         if (offline) {
@@ -100,9 +135,11 @@ test("Library renders empty state CTA, recovers from offline error, lists episod
         return { status: 200, body: { episodes: currentEpisodes } };
       },
       "DELETE http://127.0.0.1:8787/api/episodes/ep_rain_01": () => {
-        const idx = currentEpisodes.findIndex((item) => item.id === "ep_rain_01");
+        const idx = currentEpisodes.findIndex(
+          (item) => item.id === "ep_rain_01",
+        );
         if (idx >= 0) currentEpisodes.splice(idx, 1);
-        return { status: 204 };
+        return { status: 200, body: { ok: true, id: "ep_rain_01" } };
       },
     }),
   });
@@ -118,6 +155,11 @@ test("Library renders empty state CTA, recovers from offline error, lists episod
   expect(app.texts()).toContain("厳選・ゆったり呼吸ガイド");
   expect(app.texts()).toContain("厳選");
   expect(app.texts()).toContain("再生時間: 03:05");
+
+  // Delete button is enabled ONLY for terminal private episodes; disabled for public_curated and non-terminal
+  expect(app.enabled("id:episode-delete-ep_rain_01")).toBe(true);
+  expect(app.enabled("id:episode-delete-ep_curated_02")).toBe(false);
+  expect(app.enabled("id:episode-delete-ep_generating_03")).toBe(false);
 
   await app.press("id:episode-delete-ep_rain_01");
   await app.waitUntil(() => !app.shows("id:episode-card-ep_rain_01"));
@@ -137,6 +179,298 @@ test("Library renders empty state CTA, recovers from offline error, lists episod
   await emptyApp.waitFor("id:library-empty-card");
   await emptyApp.press("id:library-empty-create-btn");
   expect(emptyApp.shows("id:view-create")).toBe(true);
+});
+
+test("Library filters Curated / Mine / Favorites and toggles star favorites via PATCH (authenticated) and Storage fallback (guest visitor)", async () => {
+  // 1) Authenticated mode: star toggle dispatches PATCH /api/episodes/:id and updates Favorites filter
+  const episodesState: EpisodeSummary[] = [
+    makeEpisode({
+      id: "curated_comfort",
+      visibility: "public_curated",
+      title: "【厳選】頭なでなで",
+      isFavorite: false,
+    }),
+    makeEpisode({
+      id: "private_mine",
+      visibility: "private",
+      title: "マイ雨夜ささやき",
+      isFavorite: false,
+    }),
+  ];
+  const patchCalls: Array<{ id: string; body: unknown }> = [];
+
+  const authApp = await open("./App.tsx", {
+    width: 430,
+    height: 1100,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/episodes": () => ({
+        status: 200,
+        body: { episodes: episodesState },
+      }),
+      "PATCH http://127.0.0.1:8787/api/episodes/curated_comfort": (req) => {
+        const parsed = req.body
+          ? (JSON.parse(req.body) as { isFavorite?: boolean })
+          : {};
+        patchCalls.push({ id: "curated_comfort", body: parsed });
+        episodesState[0] = {
+          ...episodesState[0]!,
+          isFavorite: Boolean(parsed.isFavorite),
+        };
+        return { status: 200, body: episodesState[0] };
+      },
+    }),
+  });
+
+  await authApp.waitFor("id:episode-card-curated_comfort");
+
+  // Filter: Curated only
+  await authApp.press("id:library-filter-curated");
+  expect(authApp.shows("id:episode-card-curated_comfort")).toBe(true);
+  expect(authApp.shows("id:episode-card-private_mine")).toBe(false);
+
+  // Filter: Mine only
+  await authApp.press("id:library-filter-mine");
+  expect(authApp.shows("id:episode-card-curated_comfort")).toBe(false);
+  expect(authApp.shows("id:episode-card-private_mine")).toBe(true);
+
+  // Filter: Favorites (initially empty)
+  await authApp.press("id:library-filter-favorites");
+  expect(authApp.shows("id:library-filter-empty-card")).toBe(true);
+
+  // Return to All, star `curated_comfort`, and verify Favorites filter shows it
+  await authApp.press("id:library-reset-filter-btn");
+  await authApp.press("id:episode-fav-curated_comfort");
+  await authApp.waitUntil(() => patchCalls.length === 1);
+  expect(patchCalls[0]).toEqual({
+    id: "curated_comfort",
+    body: { isFavorite: true },
+  });
+
+  await authApp.press("id:library-filter-favorites");
+  expect(authApp.shows("id:episode-card-curated_comfort")).toBe(true);
+  expect(authApp.shows("id:episode-card-private_mine")).toBe(false);
+
+  // 2) Unconfigured-token visitor in strict invite mode: curated star falls back to lightweight Storage (< 4 KiB)
+  const guestApp = await open("./App.tsx", {
+    width: 390,
+    height: 900,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/me": {
+        status: 200,
+        body: {
+          authenticated: false,
+          authMode: "invite",
+          role: "visitor",
+          ownerId: null,
+          label: null,
+          quota: null,
+        } satisfies AuthMeResponse,
+      },
+      "GET http://127.0.0.1:8787/api/episodes": {
+        status: 200,
+        body: {
+          episodes: [
+            makeEpisode({
+              id: "curated_guest_01",
+              visibility: "public_curated",
+              title: "【厳選】ゲスト呼吸ガイド",
+              isFavorite: false,
+            }),
+          ],
+        },
+      },
+    }),
+  });
+
+  await guestApp.waitFor("id:episode-fav-curated_guest_01");
+  await guestApp.press("id:episode-fav-curated_guest_01");
+  await guestApp.waitUntil(() => {
+    const raw = guestApp.storage()[PREFERENCES_STORAGE_KEY];
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { guestFavoriteIds?: string[] };
+    return Boolean(parsed.guestFavoriteIds?.includes("curated_guest_01"));
+  });
+  expect(
+    guestApp.storage()[PREFERENCES_STORAGE_KEY]!.length,
+  ).toBeLessThan(4096);
+
+  await guestApp.press("id:library-filter-favorites");
+  expect(guestApp.shows("id:episode-card-curated_guest_01")).toBe(true);
+});
+
+test("Settings configures invite Bearer token (<4 KiB Storage), displays /api/me daily quota, handles 401 validation failure, and clears token", async () => {
+  const VALID_INVITE = "yoshi_valid_friend_invite_code_12345";
+  const SECOND_INVITE = "yoshi_second_friend_invite_code_67890";
+
+  const app = await open("./App.tsx", {
+    width: 430,
+    height: 1000,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/me": (req) => {
+        const auth = req.headers.authorization ?? req.headers.Authorization;
+        if (!auth) {
+          return {
+            status: 200,
+            body: {
+              authenticated: false,
+              authMode: "invite",
+              role: "visitor",
+              ownerId: null,
+              label: null,
+              quota: null,
+            } satisfies AuthMeResponse,
+          };
+        }
+        if (auth === `Bearer ${VALID_INVITE}`) {
+          return {
+            status: 200,
+            body: {
+              authenticated: true,
+              authMode: "invite",
+              role: "invite",
+              ownerId: "inv_friend_01",
+              label: "テスト友人",
+              quota: {
+                dayBucket: "2026-12-29",
+                timezone: "Asia/Tokyo",
+                dailyLimitMinutes: 15,
+                usedMinutes: 4,
+                remainingMinutes: 11,
+              },
+            } satisfies AuthMeResponse,
+          };
+        }
+        if (auth === `Bearer ${SECOND_INVITE}`) {
+          return {
+            status: 200,
+            body: {
+              authenticated: true,
+              authMode: "invite",
+              role: "invite",
+              ownerId: "inv_friend_02",
+              label: "友人B",
+              quota: {
+                dayBucket: "2026-12-29",
+                timezone: "Asia/Tokyo",
+                dailyLimitMinutes: 10,
+                usedMinutes: 0,
+                remainingMinutes: 10,
+              },
+            } satisfies AuthMeResponse,
+          };
+        }
+        return {
+          status: 401,
+          body: {
+            error: {
+              code: "UNAUTHORIZED",
+              message: "Invalid or revoked Authorization Bearer token",
+            },
+          },
+        };
+      },
+      "GET http://127.0.0.1:8787/api/episodes": (req) => {
+        const auth = req.headers.authorization ?? req.headers.Authorization;
+        const list: EpisodeSummary[] = [
+          makeEpisode({
+            id: "curated_01",
+            visibility: "public_curated",
+            title: "厳選エピソード",
+          }),
+        ];
+        if (auth === `Bearer ${VALID_INVITE}`) {
+          list.unshift(
+            makeEpisode({
+              id: "friend_priv_01",
+              visibility: "private",
+              title: "友人のプライベート音声",
+            }),
+          );
+        } else if (auth === `Bearer ${SECOND_INVITE}`) {
+          list.unshift(
+            makeEpisode({
+              id: "friend_priv_02",
+              visibility: "private",
+              title: "友人Bの専用ささやき",
+            }),
+          );
+        }
+        return { status: 200, body: { episodes: list } };
+      },
+    }),
+  });
+
+  await app.press("id:nav-tab-settings");
+  expect(app.shows("id:view-settings")).toBe(true);
+  expect(app.texts()).toContain("ゲスト・未認証 (厳選のみ視聴可)");
+
+  // Enter invalid invite code -> shows 401 error
+  await app.type("id:settings-invite-input", "wrong_invite_code");
+  await app.press("id:settings-validate-btn");
+  await app.waitFor("id:settings-auth-error");
+  expect(
+    app.texts().some((t) => t.includes("UNAUTHORIZED")),
+  ).toBe(true);
+
+  // Clear and enter valid invite code -> validates /api/me, persists <4 KiB Storage, shows quota (残り 11 分, 4 / 15 分)
+  await app.clear("id:settings-invite-input");
+  await app.type("id:settings-invite-input", VALID_INVITE);
+  await app.press("id:settings-validate-btn");
+  await app.waitFor("id:settings-auth-feedback");
+
+  expect(app.texts()).toContain("残り 11 分");
+  expect(app.texts()).toContain("本日使用: 4 分 / 上限 15 分");
+  expect(
+    app.texts().some((t) => t.includes("テスト友人")),
+  ).toBe(true);
+
+  const rawSaved = app.storage()[PREFERENCES_STORAGE_KEY]!;
+  expect(rawSaved.length).toBeLessThan(4096);
+  expect((JSON.parse(rawSaved) as { devToken: string }).devToken).toBe(
+    VALID_INVITE,
+  );
+
+  // Switch back to Library -> friend's private episode is now loaded; open it in Player so mini-player-dock mounts
+  await app.press("id:nav-tab-library");
+  expect(app.shows("id:episode-card-friend_priv_01")).toBe(true);
+  await app.press("id:episode-open-friend_priv_01");
+  expect(app.shows("id:view-player")).toBe(true);
+  expect(app.texts()).toContain("友人のプライベート音声");
+
+  // Navigate to Settings -> persistent mini-player-dock displays the loaded private episode
+  await app.press("id:nav-tab-settings");
+  expect(app.shows("id:mini-player-dock")).toBe(true);
+
+  // Switch to SECOND_INVITE -> previous user's private episode (`friend_priv_01`) is immediately unloaded from Player & mini-player-dock!
+  await app.clear("id:settings-invite-input");
+  await app.type("id:settings-invite-input", SECOND_INVITE);
+  await app.press("id:settings-validate-btn");
+  await app.waitFor("id:settings-auth-feedback");
+  expect(app.shows("id:mini-player-dock")).toBe(false);
+  expect(app.texts()).not.toContain("友人のプライベート音声");
+
+  // Load friend B's own private episode (`friend_priv_02`), return to Settings, and test one-click Clear
+  await app.press("id:nav-tab-library");
+  await app.press("id:episode-open-friend_priv_02");
+  expect(app.texts()).toContain("友人Bの専用ささやき");
+  await app.press("id:nav-tab-settings");
+  expect(app.shows("id:mini-player-dock")).toBe(true);
+
+  // One-click Clear in Settings removes token, returns to visitor state, and unloads `friend_priv_02` from Player & mini-player-dock!
+  await app.press("id:settings-clear-token-btn");
+  await app.waitUntil(() => {
+    const raw = app.storage()[PREFERENCES_STORAGE_KEY];
+    return Boolean(
+      raw && (JSON.parse(raw) as { devToken: string }).devToken === "",
+    );
+  });
+  expect(app.texts()).toContain("招待コードをクリアしました。");
+  expect(app.shows("id:mini-player-dock")).toBe(false);
+  expect(app.texts()).not.toContain("友人Bの専用ささやき");
+
+  await app.press("id:nav-tab-player");
+  expect(app.shows("id:player-empty-card")).toBe(true);
+  expect(app.texts()).not.toContain("友人Bの専用ささやき");
 });
 
 test("Create submits request with options & Bearer token, polls stages until ready, and opens Player", async () => {
@@ -184,7 +518,7 @@ test("Create submits request with options & Bearer token, polls stages until rea
       status: "ready",
       progressDone: 5,
       progressTotal: 5,
-      audioUrl: "/api/audio/ep_gen_99",
+      audioUrl: "/api/audio/ep_gen_99?exp=1900000000&sig=gen99_sig",
     }),
   ];
 
@@ -204,7 +538,9 @@ test("Create submits request with options & Bearer token, polls stages until rea
       "POST http://127.0.0.1:8787/api/episodes": (req) => {
         capturedAuthHeader =
           req.headers.authorization ?? req.headers.Authorization;
-        capturedPostBody = req.body ? (JSON.parse(req.body) as Record<string, unknown>) : null;
+        capturedPostBody = req.body
+          ? (JSON.parse(req.body) as Record<string, unknown>)
+          : null;
         return {
           status: 202,
           body: {
@@ -244,7 +580,9 @@ test("Create submits request with options & Bearer token, polls stages until rea
 
   const sampleHint = "暖炉のそばでゆっくり数えてほしい";
   await app.type("id:custom-hint-input", sampleHint);
-  expect(app.texts()).toContain(`${sampleHint.length} / ${MAX_CUSTOM_HINT_CHARS}`);
+  expect(app.texts()).toContain(
+    `${sampleHint.length} / ${MAX_CUSTOM_HINT_CHARS}`,
+  );
 
   await app.press("id:toggle-dev-token-btn");
   await app.type("id:dev-token-input", "secret-lan-token");
@@ -297,7 +635,6 @@ test("Create displays failure errorCode when episode polling ends in failed and 
       },
       "POST http://127.0.0.1:8787/api/episodes": () => {
         attempt += 1;
-        // Second attempt returns direct EpisodeSummary (without `{ episode }` wrapper) to verify both response shapes
         const summary = makeEpisode({
           id: `ep_try_${attempt}`,
           status: "queued",
@@ -333,33 +670,73 @@ test("Create displays failure errorCode when episode polling ends in failed and 
   await app.clock!.runFor(1250);
 
   await app.waitFor("id:retry-create-btn");
-  expect(
-    app.texts().some((line) => line.includes("SAFETY_BLOCKED")),
-  ).toBe(true);
+  expect(app.texts().some((line) => line.includes("SAFETY_BLOCKED"))).toBe(
+    true,
+  );
 
   await app.press("id:retry-create-btn");
   await app.clock!.runFor(1250);
   await app.waitFor("id:open-ready-episode-btn");
 });
 
-test("Player drives dual-track audio, seeks ±15s, continues ambient after voice ends, switches to single-track /mix, and exports MP3 via openUrl", async () => {
+test("Player drives dual-track audio, auto-renews expired 403 audioUrl with seek restoration, switches to signed single-track /mix, and exports signed MP3 via openUrl", async () => {
+  let getDetailCalls = 0;
+  let mixSignCalls = 0;
+
   const readyEpisode = makeEpisode({
     id: "ep_player_01",
+    visibility: "private",
     title: "雨音のささやきテスト",
     presetId: "rainy_night_talk",
     voice: "Despina",
     durationActualSec: 180,
-    audioUrl: "/api/audio/ep_player_01",
+    audioUrl: "/api/audio/ep_player_01?exp=1800000000&sig=initial_sig",
   });
 
   const app = await open("./App.tsx", {
     width: 760,
     height: 1750,
     clock: {},
+    host: {
+      handlers: {
+        "yoshi.audio.capabilities": {
+          gainBridge: true,
+          volumeReadOnly: false,
+          mediaSession: true,
+        },
+        "yoshi.audio.mediaSession": null,
+      },
+    },
     network: baseNetwork({
       "GET http://127.0.0.1:8787/api/episodes": {
         status: 200,
         body: { episodes: [readyEpisode] },
+      },
+      "GET http://127.0.0.1:8787/api/episodes/ep_player_01": () => {
+        getDetailCalls += 1;
+        return {
+          status: 200,
+          body: makeEpisode({
+            ...readyEpisode,
+            audioUrl: `/api/audio/ep_player_01?exp=1999999999&sig=renewed_sig_${getDetailCalls}`,
+          }),
+        };
+      },
+      "GET http://127.0.0.1:8787/api/episodes/ep_player_01/mix-url*": (
+        req,
+      ) => {
+        mixSignCalls += 1;
+        const parsed = new URL(req.url);
+        const ambient = parsed.searchParams.get("ambient") ?? "rain";
+        const gainStep = parsed.searchParams.get("gainStep") ?? "40";
+        const download = parsed.searchParams.get("download") ?? "0";
+        return {
+          status: 200,
+          body: {
+            url: `/api/episodes/ep_player_01/mix?ambient=${ambient}&gainStep=${gainStep}&download=${download}&exp=1999999999&sig=signed_mix_${mixSignCalls}`,
+            expiresAt: "2033-05-18T03:33:19.000Z",
+          },
+        };
       },
     }),
   });
@@ -374,10 +751,12 @@ test("Player drives dual-track audio, seeks ±15s, continues ambient after voice
   const openedSources = initialCalls
     .filter((c) => c.command === "open")
     .map((c) => c.src);
-  expect(openedSources).toContain("http://127.0.0.1:8787/api/audio/ep_player_01");
+  expect(openedSources).toContain(
+    "http://127.0.0.1:8787/api/audio/ep_player_01?exp=1800000000&sig=initial_sig",
+  );
   expect(openedSources).toContain("http://127.0.0.1:8787/api/ambient/rain");
 
-  // Seek +15s and -15s
+  // Seek +15s, +15s, -15s -> position at 00:15
   await app.press("id:player-seek-forward-15");
   expect(app.texts()).toContain("00:15");
   await app.press("id:player-seek-forward-15");
@@ -385,44 +764,69 @@ test("Player drives dual-track audio, seeks ±15s, continues ambient after voice
   await app.press("id:player-seek-back-15");
   expect(app.texts()).toContain("00:15");
 
+  // Simulate mid-playback HTTP 403 expired signature error -> automatically calls GET /api/episodes/ep_player_01 once,
+  // opens the newly signed audioUrl, and seeks back to 15s!
+  await app.host.send("yoshi.audio.action", {
+    action: "stream_error",
+    code: "403",
+    message: "HTTP 403 INVALID_MEDIA_SIGNATURE",
+  });
+  await app.waitUntil(() => getDetailCalls === 1);
+  await app.waitFor("id:player-status-notice");
+
+  const renewedVoiceOpen = app
+    .audio()
+    .find(
+      (c) =>
+        c.command === "open" &&
+        c.src.includes("sig=renewed_sig_1"),
+    );
+  expect(renewedVoiceOpen?.src).toBe(
+    "http://127.0.0.1:8787/api/audio/ep_player_01?exp=1999999999&sig=renewed_sig_1",
+  );
+  const renewedSeek = app
+    .audio()
+    .find(
+      (c) =>
+        c.command === "seek" &&
+        c.src.includes("sig=renewed_sig_1"),
+    );
+  expect(renewedSeek?.position).toBe(15);
+
   // End non-looping voice track: ambient loop must continue until sleep timer expires
   await app.endAudio();
-  expect(
-    app.texts().some((line) => line.includes("声の再生完了")),
-  ).toBe(true);
+  expect(app.texts().some((line) => line.includes("声の再生完了"))).toBe(true);
 
   // Select 15-min sleep timer and run into final 10-second fade-out window, then completion
   await app.press("id:sleep-timer-15");
   await app.clock!.fastForward(15 * 60_000 - 5_000);
-  expect(
-    app.texts().some((line) => line.startsWith("フェード中")),
-  ).toBe(true);
+  expect(app.texts().some((line) => line.startsWith("フェード中"))).toBe(true);
   await app.clock!.fastForward(5_500);
   expect(
     app.texts().some((line) => line.includes("スリープタイマー終了により")),
   ).toBe(true);
 
-  // Switch to single-track /mix mode, start playback, change discrete gainStep -> reloads /mix URL
+  // Switch to single-track /mix mode, start playback, change discrete gainStep -> fetches signed /mix-url!
   await app.press("id:player-engine-mode-toggle");
   await app.press("id:player-play-toggle");
   await app.press("id:player-gain-step-80");
-
-  const mixOpens = app
-    .audio()
-    .filter((c) => c.command === "open" && c.src.includes("/mix?"));
-  expect(
-    mixOpens.some((c) =>
-      c.src.includes(
-        "/api/episodes/ep_player_01/mix?ambient=rain&gainStep=80&download=0",
+  await app.waitUntil(() =>
+    app
+      .audio()
+      .some(
+        (c) =>
+          c.command === "open" &&
+          c.src.includes("gainStep=80&download=0") &&
+          c.src.includes("sig=signed_mix_"),
       ),
-    ),
-  ).toBe(true);
+  );
 
-  // Export complete MP3 via top-level `openUrl()` (`download=1`)
+  // Export complete MP3 via top-level `openUrl()` using server-issued signed `download=1` URL
   await app.press("id:player-export-mp3-btn");
-  expect(app.openedUrls()).toEqual([
-    "http://127.0.0.1:8787/api/episodes/ep_player_01/mix?ambient=rain&gainStep=80&download=1",
-  ]);
+  await app.waitUntil(() => app.openedUrls().length === 1);
+  expect(app.openedUrls()[0]).toMatch(
+    /^http:\/\/127\.0\.0\.1:8787\/api\/episodes\/ep_player_01\/mix\?ambient=rain&gainStep=80&download=1&exp=1999999999&sig=signed_mix_\d+$/,
+  );
 });
 
 test("Storage recovers safely from corrupt JSON and persists lightweight preferences on mobile portrait", async () => {

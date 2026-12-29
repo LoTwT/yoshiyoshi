@@ -1,11 +1,14 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { BlockList, isIP } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   AMBIENTS,
+  DEFAULT_DAILY_GLOBAL_MINUTES,
+  DEFAULT_DAILY_USER_MINUTES,
   DEFAULT_LOCALE,
+  DEFAULT_QUOTA_TIMEZONE,
   DURATION_TIERS,
   GAIN_STEPS,
   PLAYBACK_MODES,
@@ -17,17 +20,37 @@ import {
   isTerminalEpisodeStatus,
   parseGainStepParam,
   validateCreateEpisodeRequest,
+  validatePatchEpisodeRequest,
+  type AmbientId,
   type AmbientTrackId,
   type ApiErrorResponse,
+  type AuthMeResponse,
+  type AuthMode,
+  type AuthRole,
+  type EpisodeDetail,
+  type EpisodeSummary,
   type FfmpegHealthInfo,
   type GainStep,
   type HealthResponse,
   type ListEpisodesResponse,
+  type MixUrlResponse,
   type PresetsResponse,
 } from "@yoshiyoshi/shared";
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { AudioMixer, AudioMixerError } from "./audio/mixer.ts";
+import {
+  MIN_SIGNING_SECRET_CHARS,
+  MediaUrlSigner,
+} from "./auth/media-signer.ts";
+import {
+  computeQuotaDayBucket,
+  validateQuotaTimeZone,
+} from "./auth/quota-date.ts";
+import {
+  SlidingWindowAuthRateLimiter,
+  type AuthRateLimiterOptions,
+} from "./auth/rate-limiter.ts";
 import { probeFfmpeg } from "./ffmpeg.ts";
 import { GeminiTtsClient, ScriptPlanner } from "./gemini/index.ts";
 import { serveAudioFileWithRange } from "./http/range-stream.ts";
@@ -38,7 +61,12 @@ import {
   type TtsClientLike,
 } from "./pipeline/episode-runner.ts";
 import { LocalAudioStore, type AudioStore } from "./storage/audio-store.ts";
-import { EpisodeRepository } from "./storage/episode-repository.ts";
+import {
+  DEFAULT_GLOBAL_CONCURRENCY_LIMIT,
+  DEFAULT_USER_CONCURRENCY_LIMIT,
+  EpisodeRepository,
+  type StoredEpisodeRecord,
+} from "./storage/episode-repository.ts";
 
 const DEFAULT_REPO_DATA_DIR = path.resolve(
   fileURLToPath(new URL("../../../data", import.meta.url)),
@@ -48,10 +76,13 @@ const SAFE_EPISODE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const DEFAULT_DEV_ORIGIN_PATTERN =
   /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|10\.0\.2\.2)(?::\d{1,5})?$/i;
 
+export const DEFAULT_TTL_CLEANUP_INTERVAL_MS = 15 * 60_000;
+
 export const AUDIO_CORS_ALLOW_METHODS = [
   "GET",
   "HEAD",
   "POST",
+  "PATCH",
   "DELETE",
   "OPTIONS",
 ] as const;
@@ -108,11 +139,65 @@ export function isLoopbackHost(host: string): boolean {
   return false;
 }
 
+/**
+ * Normalizes a socket or proxy header IP candidate:
+ * - Strips surrounding IPv6 brackets (`[::1]` or `[::1]:12345`);
+ * - Strips `::ffff:` IPv4-mapped IPv6 prefix when followed by a valid IPv4 literal;
+ * - Validates strictly via `node:net` `isIP(...) !== 0`, returning `null` on invalid input.
+ */
+export function normalizeClientIpCandidate(
+  rawIp: string | null | undefined,
+): string | null {
+  if (typeof rawIp !== "string") {
+    return null;
+  }
+  let candidate = rawIp.trim();
+  if (candidate.length === 0 || candidate.length > 128) {
+    return null;
+  }
+
+  if (candidate.startsWith("[")) {
+    if (candidate.endsWith("]")) {
+      candidate = candidate.slice(1, -1).trim();
+    } else {
+      const bracketPortIdx = candidate.indexOf("]:");
+      if (bracketPortIdx > 1) {
+        const portPart = candidate.slice(bracketPortIdx + 2);
+        if (/^\d{1,5}$/.test(portPart)) {
+          candidate = candidate.slice(1, bracketPortIdx).trim();
+        }
+      }
+    }
+  }
+
+  if (/^::ffff:/i.test(candidate)) {
+    const mappedIpv4 = candidate.slice(7);
+    if (isIP(mappedIpv4) === 4) {
+      return mappedIpv4;
+    }
+  }
+
+  const version = isIP(candidate);
+  if (version === 4) {
+    return candidate;
+  }
+  if (version === 6) {
+    return candidate.toLowerCase();
+  }
+  return null;
+}
+
 export interface ResolvedServerConfig {
   readonly host: string;
   readonly port: number;
   readonly isLoopback: boolean;
+  readonly authMode: AuthMode;
+  readonly signingSecret: string | null;
   readonly devToken: string | null;
+  readonly quotaTimezone: string;
+  readonly dailyGlobalMinutes: number;
+  readonly defaultDailyUserMinutes: number;
+  readonly trustProxy: boolean;
   readonly corsOrigins: readonly string[] | "*" | null;
   readonly dataDir: string;
   readonly dbPath: string;
@@ -134,12 +219,61 @@ export function resolveServerConfig(
   const isLoopback = isLoopbackHost(host);
   const devToken = env.YOSHI_DEV_TOKEN?.trim() || null;
 
-  // Phase 1 fail-closed guard: binding any non-loopback address strictly requires YOSHI_DEV_TOKEN.
-  if (!isLoopback && devToken === null) {
+  const rawAuthMode = env.YOSHI_AUTH_MODE?.trim().toLowerCase() ?? "";
+  if (rawAuthMode !== "" && rawAuthMode !== "dev" && rawAuthMode !== "invite") {
     throw new Error(
-      `Refusing to bind non-loopback YOSHI_HOST (${rawHost}) without a non-empty YOSHI_DEV_TOKEN`,
+      `Invalid YOSHI_AUTH_MODE: ${String(env.YOSHI_AUTH_MODE)} (expected 'dev' or 'invite')`,
     );
   }
+  if (!isLoopback && rawAuthMode === "dev") {
+    throw new Error(
+      `Refusing YOSHI_AUTH_MODE=dev on non-loopback YOSHI_HOST (${rawHost}); strict invite mode is mandatory`,
+    );
+  }
+  const authMode: AuthMode =
+    !isLoopback || rawAuthMode === "invite" ? "invite" : "dev";
+
+  const rawSigningSecret = env.YOSHI_SIGNING_SECRET?.trim() ?? "";
+  if (
+    authMode === "invite" &&
+    rawSigningSecret.length < MIN_SIGNING_SECRET_CHARS
+  ) {
+    throw new Error(
+      `Refusing to start in invite auth mode (YOSHI_HOST=${rawHost}) without YOSHI_SIGNING_SECRET of at least ${MIN_SIGNING_SECRET_CHARS} characters`,
+    );
+  }
+  if (
+    authMode === "dev" &&
+    rawSigningSecret.length > 0 &&
+    rawSigningSecret.length < MIN_SIGNING_SECRET_CHARS
+  ) {
+    throw new Error(
+      `YOSHI_SIGNING_SECRET must be at least ${MIN_SIGNING_SECRET_CHARS} characters when provided`,
+    );
+  }
+  const signingSecret =
+    rawSigningSecret.length >= MIN_SIGNING_SECRET_CHARS
+      ? rawSigningSecret
+      : null;
+
+  const quotaTimezone = validateQuotaTimeZone(
+    env.YOSHI_QUOTA_TIMEZONE?.trim() || DEFAULT_QUOTA_TIMEZONE,
+  );
+
+  const rawGlobalMinutes = env.YOSHI_DAILY_GLOBAL_MINUTES?.trim();
+  let dailyGlobalMinutes: number = DEFAULT_DAILY_GLOBAL_MINUTES;
+  if (rawGlobalMinutes !== undefined && rawGlobalMinutes.length > 0) {
+    const parsedGlobal = Number(rawGlobalMinutes);
+    if (!Number.isInteger(parsedGlobal) || parsedGlobal < 1) {
+      throw new RangeError(
+        `Invalid YOSHI_DAILY_GLOBAL_MINUTES: ${rawGlobalMinutes} (expected positive integer)`,
+      );
+    }
+    dailyGlobalMinutes = parsedGlobal;
+  }
+
+  const rawTrustProxy = env.YOSHI_TRUST_PROXY?.trim().toLowerCase() ?? "";
+  const trustProxy = rawTrustProxy === "1" || rawTrustProxy === "true";
 
   const rawCors = env.YOSHI_CORS_ORIGINS?.trim() ?? "";
   let corsOrigins: readonly string[] | "*" | null = null;
@@ -166,7 +300,13 @@ export function resolveServerConfig(
     host,
     port: parsedPort,
     isLoopback,
+    authMode,
+    signingSecret,
     devToken,
+    quotaTimezone,
+    dailyGlobalMinutes,
+    defaultDailyUserMinutes: DEFAULT_DAILY_USER_MINUTES,
+    trustProxy,
     corsOrigins,
     dataDir,
     dbPath,
@@ -197,6 +337,11 @@ export function verifyBearerTokenTimingSafe(
   return hashesMatch && providedBuf.byteLength === expectedBuf.byteLength;
 }
 
+export interface CleanupExpiredEpisodesResult {
+  readonly scannedCount: number;
+  readonly deletedIds: readonly string[];
+}
+
 export interface ServerAppOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly ffmpegProbe?: () => Promise<FfmpegHealthInfo>;
@@ -211,7 +356,13 @@ export interface ServerAppOptions {
   readonly ttsClient?: TtsClientLike;
   readonly ffmpegMaster?: AudioMasterLike;
   readonly maxPipelineConcurrency?: number;
+  readonly userConcurrencyLimit?: number;
+  readonly globalConcurrencyLimit?: number;
   readonly episodeTimeoutMsOverride?: number;
+  readonly ttlCleanupIntervalMs?: number | null;
+  readonly authRateLimiterOptions?: AuthRateLimiterOptions;
+  readonly resolveClientIp?: (c: Context) => string;
+  readonly now?: () => number;
 }
 
 export interface ServerRuntime {
@@ -221,12 +372,25 @@ export interface ServerRuntime {
   readonly audioStore: AudioStore;
   readonly mixer: AudioMixer;
   readonly runner: EpisodeRunner;
+  readonly signer: MediaUrlSigner;
+  cleanupExpiredPrivateEpisodes(
+    nowOverride?: Date,
+  ): Promise<CleanupExpiredEpisodesResult>;
   close(): Promise<void>;
+}
+
+interface ResolvedCallerIdentity {
+  readonly authenticated: boolean;
+  readonly role: AuthRole;
+  readonly ownerId: string | null;
+  readonly inviteTokenId: string | null;
+  readonly label: string | null;
+  readonly dailyLimitMinutes: number | null;
 }
 
 function jsonError(
   c: Context,
-  status: 400 | 401 | 403 | 404 | 409 | 415 | 500 | 503,
+  status: 400 | 401 | 403 | 404 | 409 | 415 | 429 | 500 | 503,
   code: string,
   message: string,
 ): Response {
@@ -247,12 +411,84 @@ function isJsonContentType(contentType: string | undefined): boolean {
   return mediaType === "application/json";
 }
 
+function parseMixQueryValues(input: {
+  readonly rawAmbient: unknown;
+  readonly rawGainStep: unknown;
+  readonly rawDownload: unknown;
+}):
+  | {
+      readonly ok: true;
+      readonly ambient: AmbientId;
+      readonly gainStep: GainStep;
+      readonly download: 0 | 1;
+    }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly message: string;
+    } {
+  if (!isAmbientId(input.rawAmbient)) {
+    return {
+      ok: false,
+      code: "INVALID_AMBIENT",
+      message:
+        "Parameter ambient must be one of: none | rain | fireplace | night_breeze",
+    };
+  }
+
+  let gainStep: GainStep | null;
+  if (input.rawAmbient === "none" && input.rawGainStep === undefined) {
+    gainStep = 0;
+  } else if (
+    typeof input.rawGainStep === "string" ||
+    typeof input.rawGainStep === "number"
+  ) {
+    gainStep = parseGainStepParam(input.rawGainStep);
+  } else {
+    gainStep = null;
+  }
+
+  if (gainStep === null) {
+    return {
+      ok: false,
+      code: "INVALID_GAIN_STEP",
+      message: "Parameter gainStep must be one of: 0 | 20 | 40 | 60 | 80",
+    };
+  }
+
+  let download: 0 | 1 = 0;
+  if (input.rawDownload !== undefined) {
+    if (input.rawDownload === 0 || input.rawDownload === "0") {
+      download = 0;
+    } else if (input.rawDownload === 1 || input.rawDownload === "1") {
+      download = 1;
+    } else {
+      return {
+        ok: false,
+        code: "INVALID_DOWNLOAD_PARAM",
+        message: "Parameter download must be 0 or 1",
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    ambient: input.rawAmbient,
+    gainStep,
+    download,
+  };
+}
+
 async function resolveAmbientFile(
   ambientDir: string,
   trackId: AmbientTrackId,
 ): Promise<
   | { readonly ok: true; readonly filePath: string }
-  | { readonly ok: false; readonly code: "FORBIDDEN_AMBIENT_FORMAT" | "AMBIENT_NOT_FOUND"; readonly message: string }
+  | {
+      readonly ok: false;
+      readonly code: "FORBIDDEN_AMBIENT_FORMAT" | "AMBIENT_NOT_FOUND";
+      readonly message: string;
+    }
 > {
   const mp3Path = path.join(ambientDir, `${trackId}.mp3`);
   const mp3Stat = await stat(mp3Path).catch(() => null);
@@ -290,6 +526,7 @@ export function createServerRuntime(
   const config = resolveServerConfig(env);
   const ffmpegProbe = options.ffmpegProbe ?? (() => probeFfmpeg());
   const version = options.version ?? "0.1.0";
+  const nowFn = options.now ?? (() => Date.now());
 
   const hasExplicitDiskPersistence = Boolean(
     options.dataDir ||
@@ -325,6 +562,25 @@ export function createServerRuntime(
       ambientDir: effectiveAmbientDir,
     });
 
+  const effectiveSigningSecret =
+    config.signingSecret ?? randomBytes(32).toString("base64url");
+  const signer = new MediaUrlSigner({
+    secret: effectiveSigningSecret,
+    now: nowFn,
+  });
+
+  const authRateLimiter = new SlidingWindowAuthRateLimiter({
+    now: nowFn,
+    ...options.authRateLimiterOptions,
+  });
+
+  const userConcurrencyLimit =
+    options.userConcurrencyLimit ?? DEFAULT_USER_CONCURRENCY_LIMIT;
+  const globalConcurrencyLimit =
+    options.globalConcurrencyLimit ??
+    options.maxPipelineConcurrency ??
+    DEFAULT_GLOBAL_CONCURRENCY_LIMIT;
+
   const hasCustomGeminiClients =
     options.scriptPlanner !== undefined && options.ttsClient !== undefined;
   const resolveGeminiKey = (): string => env.GEMINI_API_KEY?.trim() ?? "";
@@ -347,14 +603,91 @@ export function createServerRuntime(
     scriptPlanner,
     ttsClient,
     ffmpegMaster: options.ffmpegMaster,
-    maxConcurrency: options.maxPipelineConcurrency,
+    maxConcurrency:
+      options.maxPipelineConcurrency ?? DEFAULT_GLOBAL_CONCURRENCY_LIMIT,
     episodeTimeoutMsOverride: options.episodeTimeoutMsOverride,
   });
 
+  let closed = false;
+  let activeCleanupPromise: Promise<CleanupExpiredEpisodesResult> | null = null;
+
+  const runTtlCleanupOnce = async (
+    nowOverride?: Date,
+  ): Promise<CleanupExpiredEpisodesResult> => {
+    if (closed) {
+      return { scannedCount: 0, deletedIds: [] };
+    }
+    const effectiveNow = nowOverride ?? new Date(nowFn());
+    const candidates =
+      repository.listExpiredUnfavoritedPrivateCandidates(effectiveNow);
+    const deletedIds: string[] = [];
+
+    for (const candidate of candidates) {
+      if (closed || runner.isEpisodeActive(candidate.id)) {
+        continue;
+      }
+      const deleted = repository.deleteExpiredUnfavoritedPrivateEpisode(
+        candidate.id,
+        effectiveNow,
+      );
+      if (!deleted) {
+        continue;
+      }
+      deletedIds.push(deleted.id);
+      if (deleted.audioKey) {
+        await audioStore.delete(deleted.audioKey).catch(() => false);
+      }
+      await mixer.invalidateEpisode(deleted.id).catch(() => 0);
+    }
+
+    return {
+      scannedCount: candidates.length,
+      deletedIds,
+    };
+  };
+
+  const cleanupExpiredPrivateEpisodes = (
+    nowOverride?: Date,
+  ): Promise<CleanupExpiredEpisodesResult> => {
+    const prior = activeCleanupPromise ?? Promise.resolve({ scannedCount: 0, deletedIds: [] });
+    const next = prior.then(
+      () => runTtlCleanupOnce(nowOverride),
+      () => runTtlCleanupOnce(nowOverride),
+    );
+    const tracked = next.finally(() => {
+      if (activeCleanupPromise === tracked) {
+        activeCleanupPromise = null;
+      }
+    });
+    activeCleanupPromise = tracked;
+    return tracked;
+  };
+
+  // Initial synchronous-candidate check + periodic background TTL cleanup timer.
+  if (
+    repository.listExpiredUnfavoritedPrivateCandidates(new Date(nowFn()))
+      .length > 0
+  ) {
+    void cleanupExpiredPrivateEpisodes().catch(() => undefined);
+  }
+
+  const cleanupIntervalMs =
+    options.ttlCleanupIntervalMs === undefined
+      ? DEFAULT_TTL_CLEANUP_INTERVAL_MS
+      : options.ttlCleanupIntervalMs;
+  let ttlTimer: ReturnType<typeof setInterval> | null = null;
+  if (cleanupIntervalMs !== null && cleanupIntervalMs > 0) {
+    ttlTimer = setInterval(() => {
+      void cleanupExpiredPrivateEpisodes().catch(() => undefined);
+    }, cleanupIntervalMs);
+    ttlTimer.unref?.();
+  }
+
   const app = new Hono();
 
-  const configuredOriginSet =
-    Array.isArray(config.corsOrigins) ? new Set(config.corsOrigins) : null;
+  const configuredOriginSet = Array.isArray(config.corsOrigins)
+    ? new Set(config.corsOrigins)
+    : null;
 
   const isAllowedOrigin = (reqOrigin: string): boolean => {
     if (config.corsOrigins === "*") {
@@ -368,6 +701,195 @@ export function createServerRuntime(
     }
     return DEFAULT_DEV_ORIGIN_PATTERN.test(reqOrigin);
   };
+
+  const resolveClientIp = (c: Context): string => {
+    if (options.resolveClientIp) {
+      return options.resolveClientIp(c);
+    }
+    const envWithIncoming = c.env as
+      | {
+          readonly incoming?: {
+            readonly socket?: { readonly remoteAddress?: string };
+          };
+        }
+      | undefined;
+    const normalizedSocket =
+      normalizeClientIpCandidate(
+        envWithIncoming?.incoming?.socket?.remoteAddress,
+      ) ?? "unknown";
+
+    if (!config.trustProxy) {
+      return normalizedSocket;
+    }
+
+    const realIp = normalizeClientIpCandidate(c.req.header("x-real-ip"));
+    if (realIp !== null) {
+      return realIp;
+    }
+
+    const xff = c.req.header("x-forwarded-for");
+    if (xff && xff.length <= 2048) {
+      const segments = xff.split(",");
+      const rightmost = segments[segments.length - 1];
+      const trustedProxyAppendedIp = normalizeClientIpCandidate(rightmost);
+      if (trustedProxyAppendedIp !== null) {
+        return trustedProxyAppendedIp;
+      }
+    }
+
+    return normalizedSocket;
+  };
+
+  const resolveCallerAuth = (
+    c: Context,
+  ):
+    | { readonly ok: true; readonly identity: ResolvedCallerIdentity }
+    | { readonly ok: false; readonly response: Response } => {
+    const rawAuthHeader = c.req.header("authorization");
+    if (rawAuthHeader !== undefined && rawAuthHeader.trim().length > 0) {
+      const clientIp = resolveClientIp(c);
+      const preCheck = authRateLimiter.check(clientIp);
+      if (preCheck.blocked) {
+        c.header("Retry-After", String(preCheck.retryAfterSec));
+        return {
+          ok: false,
+          response: jsonError(
+            c,
+            429,
+            "TOO_MANY_AUTH_FAILURES",
+            "Too many failed authentication attempts; please retry later",
+          ),
+        };
+      }
+
+      const bearerMatch = /^Bearer\s+(\S+)$/i.exec(rawAuthHeader.trim());
+      const providedToken = bearerMatch?.[1] ?? null;
+
+      if (providedToken !== null) {
+        // 1) In both `invite` and `dev` modes, a valid active invite code runs under its real identity & quota.
+        const inviteRecord = repository.authenticateInviteCode(providedToken);
+        if (inviteRecord !== null) {
+          return {
+            ok: true,
+            identity: {
+              authenticated: true,
+              role: inviteRecord.isAdmin ? "admin" : "invite",
+              ownerId: inviteRecord.id,
+              inviteTokenId: inviteRecord.id,
+              label: inviteRecord.label,
+              dailyLimitMinutes: inviteRecord.dailyMinutesLimit,
+            },
+          };
+        }
+
+        // 2) In loopback `dev` mode with `YOSHI_DEV_TOKEN`, accept constant-time matching dev token.
+        if (
+          config.authMode === "dev" &&
+          config.devToken !== null &&
+          verifyBearerTokenTimingSafe(rawAuthHeader, config.devToken)
+        ) {
+          return {
+            ok: true,
+            identity: {
+              authenticated: true,
+              role: "dev",
+              ownerId: "dev:token",
+              inviteTokenId: null,
+              label: "開発トークン",
+              dailyLimitMinutes: config.defaultDailyUserMinutes,
+            },
+          };
+        }
+      }
+
+      const failedState = authRateLimiter.recordFailure(clientIp);
+      if (failedState.blocked) {
+        c.header("Retry-After", String(failedState.retryAfterSec));
+        return {
+          ok: false,
+          response: jsonError(
+            c,
+            429,
+            "TOO_MANY_AUTH_FAILURES",
+            "Too many failed authentication attempts; please retry later",
+          ),
+        };
+      }
+
+      c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+      return {
+        ok: false,
+        response: jsonError(
+          c,
+          401,
+          "UNAUTHORIZED",
+          "Invalid or revoked Authorization Bearer token",
+        ),
+      };
+    }
+
+    // No Authorization header provided:
+    if (config.authMode === "dev" && config.devToken === null) {
+      return {
+        ok: true,
+        identity: {
+          authenticated: true,
+          role: "dev",
+          ownerId: "dev:local",
+          inviteTokenId: null,
+          label: "ローカル開発",
+          dailyLimitMinutes: config.defaultDailyUserMinutes,
+        },
+      };
+    }
+
+    return {
+      ok: true,
+      identity: {
+        authenticated: false,
+        role: "visitor",
+        ownerId: null,
+        inviteTokenId: null,
+        label: null,
+        dailyLimitMinutes: null,
+      },
+    };
+  };
+
+  const resolveSignedAudioUrlForRecord = (
+    record: StoredEpisodeRecord,
+  ): string | null => {
+    if (record.status !== "ready" || record.audioKey === null) {
+      return null;
+    }
+    if (record.visibility === "public_curated") {
+      return `/api/audio/${encodeURIComponent(record.id)}`;
+    }
+    return signer.signAudioUrl({
+      episodeId: record.id,
+      audioKey: record.audioKey,
+      durationSec: record.durationActualSec,
+      durationTargetMin: record.durationTargetMin,
+    }).url;
+  };
+
+  const formatEpisodeSummary = (
+    record: StoredEpisodeRecord,
+    isFavorite: boolean,
+  ): EpisodeSummary =>
+    repository.toEpisodeSummary(record, {
+      isFavorite,
+      audioUrlOverride: resolveSignedAudioUrlForRecord(record),
+    });
+
+  const formatEpisodeDetail = (
+    record: StoredEpisodeRecord,
+    isFavorite: boolean,
+  ): EpisodeDetail =>
+    repository.toEpisodeDetail(record, {
+      isFavorite,
+      audioUrlOverride: resolveSignedAudioUrlForRecord(record),
+    });
 
   app.use(
     "/api/*",
@@ -413,23 +935,6 @@ export function createServerRuntime(
     return null;
   };
 
-  const enforceWriteAuth = (c: Context): Response | null => {
-    if (config.devToken === null) {
-      return null;
-    }
-    const authHeader = c.req.header("authorization");
-    if (!verifyBearerTokenTimingSafe(authHeader, config.devToken)) {
-      c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
-      return jsonError(
-        c,
-        401,
-        "UNAUTHORIZED",
-        "Missing or invalid Authorization Bearer token",
-      );
-    }
-    return null;
-  };
-
   app.get("/api/health", async (c) => {
     const ffmpeg = await ffmpegProbe();
     const { geminiApiKeyConfigured } = resolveServerConfig(env);
@@ -437,7 +942,7 @@ export function createServerRuntime(
       ok: ffmpeg.available,
       service: "yoshiyoshi-server",
       version,
-      timestamp: new Date().toISOString(),
+      timestamp: new Date(nowFn()).toISOString(),
       capabilities: {
         ffmpeg,
         geminiApiKeyConfigured,
@@ -460,9 +965,51 @@ export function createServerRuntime(
     return c.json(body, 200);
   });
 
+  app.get("/api/me", (c) => {
+    const authOutcome = resolveCallerAuth(c);
+    if (!authOutcome.ok) {
+      return authOutcome.response;
+    }
+    const { identity } = authOutcome;
+    const dayBucket = computeQuotaDayBucket(
+      new Date(nowFn()),
+      config.quotaTimezone,
+    );
+    const quota =
+      identity.authenticated &&
+      identity.ownerId !== null &&
+      identity.dailyLimitMinutes !== null
+        ? repository.getQuotaSnapshot({
+            ownerId: identity.ownerId,
+            dayBucket,
+            timezone: config.quotaTimezone,
+            dailyLimitMinutes: identity.dailyLimitMinutes,
+          })
+        : null;
+
+    const body: AuthMeResponse = {
+      authenticated: identity.authenticated,
+      authMode: config.authMode,
+      role: identity.role,
+      ownerId: identity.ownerId,
+      label: identity.label,
+      quota,
+    };
+    return c.json(body, 200);
+  });
+
   app.get("/api/episodes", (c) => {
+    const authOutcome = resolveCallerAuth(c);
+    if (!authOutcome.ok) {
+      return authOutcome.response;
+    }
+    const visibleRows = repository.listVisibleEpisodeRecords(
+      authOutcome.identity.ownerId,
+    );
     const body: ListEpisodesResponse = {
-      episodes: repository.listEpisodes(),
+      episodes: visibleRows.map(({ record, isFavorite }) =>
+        formatEpisodeSummary(record, isFavorite),
+      ),
     };
     return c.json(body, 200);
   });
@@ -473,9 +1020,19 @@ export function createServerRuntime(
       return originErr;
     }
 
-    const authErr = enforceWriteAuth(c);
-    if (authErr !== null) {
-      return authErr;
+    const authOutcome = resolveCallerAuth(c);
+    if (!authOutcome.ok) {
+      return authOutcome.response;
+    }
+    const { identity } = authOutcome;
+    if (!identity.authenticated || identity.ownerId === null) {
+      c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+      return jsonError(
+        c,
+        401,
+        "UNAUTHORIZED",
+        "Authentication Bearer token is required to create episodes",
+      );
     }
 
     if (!isJsonContentType(c.req.header("content-type"))) {
@@ -508,20 +1065,132 @@ export function createServerRuntime(
       );
     }
 
-    const episode = runner.enqueue(validated.value);
+    const nowDate = new Date(nowFn());
+    const dayBucket = computeQuotaDayBucket(nowDate, config.quotaTimezone);
+    const reserved = repository.reserveQuotaAndCreateEpisode({
+      ownerId: identity.ownerId,
+      inviteTokenId: identity.inviteTokenId,
+      dayBucket,
+      timezone: config.quotaTimezone,
+      userDailyLimitMinutes:
+        identity.dailyLimitMinutes ?? config.defaultDailyUserMinutes,
+      globalDailyLimitMinutes: config.dailyGlobalMinutes,
+      userConcurrencyLimit,
+      globalConcurrencyLimit,
+      now: nowDate,
+      episode: validated.value,
+    });
+
+    if (!reserved.ok) {
+      if (reserved.status === 401) {
+        c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+      }
+      return jsonError(c, reserved.status, reserved.code, reserved.message);
+    }
+
+    const episode = runner.enqueueReservedEpisode(reserved.record, {
+      isFavorite: false,
+    });
     return c.json(episode, 202);
   });
 
   app.get("/api/episodes/:id", (c) => {
-    const id = c.req.param("id");
+    const authOutcome = resolveCallerAuth(c);
+    if (!authOutcome.ok) {
+      return authOutcome.response;
+    }
+    const { identity } = authOutcome;
+
+    const id = c.req.param("id") ?? "";
     if (!SAFE_EPISODE_ID_PATTERN.test(id)) {
       return jsonError(c, 400, "INVALID_EPISODE_ID", "Invalid episode id");
     }
-    const detail = repository.getEpisodeDetail(id);
-    if (!detail) {
+    const record = repository.getEpisodeRecord(id);
+    if (!record) {
       return jsonError(c, 404, "EPISODE_NOT_FOUND", `Episode not found: ${id}`);
     }
-    return c.json(detail, 200);
+
+    if (
+      record.visibility === "private" &&
+      (!identity.authenticated || record.ownerId !== identity.ownerId)
+    ) {
+      return jsonError(
+        c,
+        403,
+        "FORBIDDEN",
+        "You do not have permission to access this private episode",
+      );
+    }
+
+    const isFavorite = repository.isEpisodeFavorited(identity.ownerId, id);
+    return c.json(formatEpisodeDetail(record, isFavorite), 200);
+  });
+
+  app.patch("/api/episodes/:id", async (c) => {
+    const originErr = enforceWriteOrigin(c);
+    if (originErr !== null) {
+      return originErr;
+    }
+
+    const authOutcome = resolveCallerAuth(c);
+    if (!authOutcome.ok) {
+      return authOutcome.response;
+    }
+    const { identity } = authOutcome;
+    if (!identity.authenticated || identity.ownerId === null) {
+      c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+      return jsonError(
+        c,
+        401,
+        "UNAUTHORIZED",
+        "Authentication Bearer token is required",
+      );
+    }
+
+    const id = c.req.param("id") ?? "";
+    if (!SAFE_EPISODE_ID_PATTERN.test(id)) {
+      return jsonError(c, 400, "INVALID_EPISODE_ID", "Invalid episode id");
+    }
+
+    if (!isJsonContentType(c.req.header("content-type"))) {
+      return jsonError(
+        c,
+        415,
+        "UNSUPPORTED_MEDIA_TYPE",
+        "Content-Type must be application/json",
+      );
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return jsonError(c, 400, "INVALID_JSON", "Request body must be valid JSON");
+    }
+
+    const validated = validatePatchEpisodeRequest(rawBody);
+    if (!validated.ok) {
+      return jsonError(c, 400, "VALIDATION_ERROR", validated.error);
+    }
+
+    const patched = repository.patchEpisode({
+      id,
+      ownerId: identity.ownerId,
+      ...validated.value,
+      nowIso: new Date(nowFn()).toISOString(),
+    });
+
+    if (!patched.ok) {
+      if (patched.reason === "NOT_FOUND") {
+        return jsonError(c, 404, "EPISODE_NOT_FOUND", patched.message);
+      }
+      return jsonError(c, 403, "FORBIDDEN", patched.message);
+    }
+
+    return c.json(
+      formatEpisodeSummary(patched.record, patched.isFavorite),
+      200,
+    );
   });
 
   app.delete("/api/episodes/:id", async (c) => {
@@ -530,12 +1199,22 @@ export function createServerRuntime(
       return originErr;
     }
 
-    const authErr = enforceWriteAuth(c);
-    if (authErr !== null) {
-      return authErr;
+    const authOutcome = resolveCallerAuth(c);
+    if (!authOutcome.ok) {
+      return authOutcome.response;
+    }
+    const { identity } = authOutcome;
+    if (!identity.authenticated || identity.ownerId === null) {
+      c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+      return jsonError(
+        c,
+        401,
+        "UNAUTHORIZED",
+        "Missing or invalid Authorization Bearer token",
+      );
     }
 
-    const id = c.req.param("id");
+    const id = c.req.param("id") ?? "";
     if (!SAFE_EPISODE_ID_PATTERN.test(id)) {
       return jsonError(c, 400, "INVALID_EPISODE_ID", "Invalid episode id");
     }
@@ -543,6 +1222,20 @@ export function createServerRuntime(
     const existing = repository.getEpisodeRecord(id);
     if (!existing) {
       return jsonError(c, 404, "EPISODE_NOT_FOUND", `Episode not found: ${id}`);
+    }
+
+    if (
+      existing.visibility !== "private" ||
+      existing.ownerId !== identity.ownerId
+    ) {
+      return jsonError(
+        c,
+        403,
+        "FORBIDDEN",
+        existing.visibility === "public_curated"
+          ? "Public curated episodes cannot be deleted"
+          : "Cannot delete another user's private episode",
+      );
     }
 
     if (
@@ -566,8 +1259,127 @@ export function createServerRuntime(
     return c.json({ ok: true, id }, 200);
   });
 
+  const handleIssueMixUrl = async (c: Context): Promise<Response> => {
+    if (c.req.method === "POST") {
+      const originErr = enforceWriteOrigin(c);
+      if (originErr !== null) {
+        return originErr;
+      }
+    }
+
+    const authOutcome = resolveCallerAuth(c);
+    if (!authOutcome.ok) {
+      return authOutcome.response;
+    }
+    const { identity } = authOutcome;
+
+    const id = c.req.param("id") ?? "";
+    if (!SAFE_EPISODE_ID_PATTERN.test(id)) {
+      return jsonError(c, 400, "INVALID_EPISODE_ID", "Invalid episode id");
+    }
+
+    let rawAmbient: unknown = c.req.query("ambient");
+    let rawGainStep: unknown = c.req.query("gainStep");
+    let rawDownload: unknown = c.req.query("download");
+
+    if (c.req.method === "POST" && rawAmbient === undefined) {
+      if (!isJsonContentType(c.req.header("content-type"))) {
+        return jsonError(
+          c,
+          415,
+          "UNSUPPORTED_MEDIA_TYPE",
+          "Content-Type must be application/json",
+        );
+      }
+      let rawBody: unknown;
+      try {
+        rawBody = await c.req.json();
+      } catch {
+        return jsonError(
+          c,
+          400,
+          "INVALID_JSON",
+          "Request body must be valid JSON",
+        );
+      }
+      if (typeof rawBody === "object" && rawBody !== null) {
+        const rec = rawBody as Record<string, unknown>;
+        rawAmbient = rec.ambient;
+        rawGainStep = rec.gainStep;
+        rawDownload = rec.download;
+      }
+    }
+
+    const parsedMix = parseMixQueryValues({
+      rawAmbient,
+      rawGainStep,
+      rawDownload,
+    });
+    if (!parsedMix.ok) {
+      return jsonError(c, 400, parsedMix.code, parsedMix.message);
+    }
+
+    const record = repository.getEpisodeRecord(id);
+    if (!record) {
+      return jsonError(c, 404, "EPISODE_NOT_FOUND", `Episode not found: ${id}`);
+    }
+
+    if (
+      record.visibility === "private" &&
+      (!identity.authenticated || record.ownerId !== identity.ownerId)
+    ) {
+      return jsonError(
+        c,
+        403,
+        "FORBIDDEN",
+        "You do not have permission to sign mix URLs for this private episode",
+      );
+    }
+
+    if (record.status !== "ready" || !record.audioKey) {
+      return jsonError(
+        c,
+        409,
+        "EPISODE_NOT_READY",
+        `Episode audio is not ready for mixing (status=${record.status})`,
+      );
+    }
+
+    if (record.visibility === "public_curated") {
+      const query = new URLSearchParams({
+        ambient: parsedMix.ambient,
+        gainStep: String(parsedMix.gainStep),
+        download: String(parsedMix.download),
+      });
+      const body: MixUrlResponse = {
+        url: `/api/episodes/${encodeURIComponent(record.id)}/mix?${query.toString()}`,
+        expiresAt: null,
+      };
+      return c.json(body, 200);
+    }
+
+    const signed = signer.signMixUrl({
+      episodeId: record.id,
+      audioKey: record.audioKey,
+      ambient: parsedMix.ambient,
+      gainStep: parsedMix.gainStep,
+      download: parsedMix.download,
+      durationSec: record.durationActualSec,
+      durationTargetMin: record.durationTargetMin,
+    });
+
+    const body: MixUrlResponse = {
+      url: signed.url,
+      expiresAt: signed.expiresAt,
+    };
+    return c.json(body, 200);
+  };
+
+  app.get("/api/episodes/:id/mix-url", handleIssueMixUrl);
+  app.post("/api/episodes/:id/mix-url", handleIssueMixUrl);
+
   app.on(["GET", "HEAD"], "/api/audio/:id", async (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") ?? "";
     if (!SAFE_EPISODE_ID_PATTERN.test(id)) {
       return jsonError(c, 400, "INVALID_EPISODE_ID", "Invalid episode id");
     }
@@ -576,6 +1388,26 @@ export function createServerRuntime(
     if (!record) {
       return jsonError(c, 404, "EPISODE_NOT_FOUND", `Episode not found: ${id}`);
     }
+
+    if (record.visibility === "private") {
+      if (
+        !record.audioKey ||
+        !signer.verifyAudioSignature({
+          episodeId: record.id,
+          audioKey: record.audioKey,
+          rawExp: c.req.query("exp"),
+          rawSig: c.req.query("sig"),
+        })
+      ) {
+        return jsonError(
+          c,
+          403,
+          "INVALID_MEDIA_SIGNATURE",
+          "Missing, invalid, or expired media signature for private audio",
+        );
+      }
+    }
+
     if (record.status !== "ready" || !record.audioKey) {
       return jsonError(
         c,
@@ -601,7 +1433,10 @@ export function createServerRuntime(
       rangeHeader: c.req.header("range"),
       ifRangeHeader: c.req.header("if-range"),
       contentType: "audio/mpeg",
-      cacheControl: "private, max-age=3600",
+      cacheControl:
+        record.visibility === "public_curated"
+          ? "public, max-age=3600"
+          : "private, max-age=3600",
     });
 
     if (!response) {
@@ -652,56 +1487,49 @@ export function createServerRuntime(
   });
 
   app.on(["GET", "HEAD"], "/api/episodes/:id/mix", async (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") ?? "";
     if (!SAFE_EPISODE_ID_PATTERN.test(id)) {
       return jsonError(c, 400, "INVALID_EPISODE_ID", "Invalid episode id");
     }
 
-    const rawAmbient = c.req.query("ambient");
-    if (!isAmbientId(rawAmbient)) {
-      return jsonError(
-        c,
-        400,
-        "INVALID_AMBIENT",
-        "Query parameter ambient must be one of: none | rain | fireplace | night_breeze",
-      );
+    const parsedMix = parseMixQueryValues({
+      rawAmbient: c.req.query("ambient"),
+      rawGainStep: c.req.query("gainStep"),
+      rawDownload: c.req.query("download"),
+    });
+    if (!parsedMix.ok) {
+      const message = parsedMix.message.replace(/^Parameter /, "Query parameter ");
+      return jsonError(c, 400, parsedMix.code, message);
     }
-
-    const rawGainStep = c.req.query("gainStep");
-    let gainStep: GainStep | null;
-    if (rawAmbient === "none" && rawGainStep === undefined) {
-      gainStep = 0;
-    } else {
-      gainStep = parseGainStepParam(rawGainStep);
-    }
-    if (gainStep === null) {
-      return jsonError(
-        c,
-        400,
-        "INVALID_GAIN_STEP",
-        "Query parameter gainStep must be one of: 0 | 20 | 40 | 60 | 80",
-      );
-    }
-
-    const rawDownload = c.req.query("download");
-    if (
-      rawDownload !== undefined &&
-      rawDownload !== "0" &&
-      rawDownload !== "1"
-    ) {
-      return jsonError(
-        c,
-        400,
-        "INVALID_DOWNLOAD_PARAM",
-        "Query parameter download must be 0 or 1",
-      );
-    }
-    const isDownload = rawDownload === "1";
+    const isDownload = parsedMix.download === 1;
 
     const record = repository.getEpisodeRecord(id);
     if (!record) {
       return jsonError(c, 404, "EPISODE_NOT_FOUND", `Episode not found: ${id}`);
     }
+
+    if (record.visibility === "private") {
+      if (
+        !record.audioKey ||
+        !signer.verifyMixSignature({
+          episodeId: record.id,
+          audioKey: record.audioKey,
+          ambient: parsedMix.ambient,
+          gainStep: parsedMix.gainStep,
+          download: parsedMix.download,
+          rawExp: c.req.query("exp"),
+          rawSig: c.req.query("sig"),
+        })
+      ) {
+        return jsonError(
+          c,
+          403,
+          "INVALID_MEDIA_SIGNATURE",
+          "Missing, invalid, or expired media signature for private episode mix",
+        );
+      }
+    }
+
     if (record.status !== "ready" || !record.audioKey) {
       return jsonError(
         c,
@@ -725,8 +1553,8 @@ export function createServerRuntime(
       const mixed = await mixer.mix({
         episodeId: record.id,
         voiceMp3Path: voiceInfo.filePath,
-        ambient: rawAmbient,
-        gainStep,
+        ambient: parsedMix.ambient,
+        gainStep: parsedMix.gainStep,
         signal: c.req.raw.signal,
       });
 
@@ -741,7 +1569,10 @@ export function createServerRuntime(
         rangeHeader: c.req.header("range"),
         ifRangeHeader: c.req.header("if-range"),
         contentType: "audio/mpeg",
-        cacheControl: "private, max-age=3600",
+        cacheControl:
+          record.visibility === "public_curated"
+            ? "public, max-age=3600"
+            : "private, max-age=3600",
         ...(isDownload
           ? {
               contentDisposition: `attachment; filename="yoshiyoshi-${record.id}.mp3"`,
@@ -794,7 +1625,17 @@ export function createServerRuntime(
     audioStore,
     mixer,
     runner,
+    signer,
+    cleanupExpiredPrivateEpisodes,
     async close(): Promise<void> {
+      closed = true;
+      if (ttlTimer !== null) {
+        clearInterval(ttlTimer);
+        ttlTimer = null;
+      }
+      if (activeCleanupPromise !== null) {
+        await activeCleanupPromise.catch(() => undefined);
+      }
       await runner.shutdown();
       if (ownsRepository) {
         repository.close();

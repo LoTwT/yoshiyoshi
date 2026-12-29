@@ -15,6 +15,8 @@ import {
   validateCreateEpisodeRequest,
   type AmbientId,
   type AmbientMeta,
+  type AuthMeResponse,
+  type AuthRole,
   type DurationTier,
   type EpisodeDetail,
   type EpisodeStatus,
@@ -55,7 +57,7 @@ import {
 } from "./src/api";
 import { SectionCard, StatusBadge, TactileSlider } from "./src/components";
 import {
-   PlaybackAdapter,
+  PlaybackAdapter,
   resolveLockScreenHint,
 } from "./src/playback-adapter";
 import {
@@ -71,7 +73,8 @@ import {
   formatRemainingCountdown,
 } from "./src/sleep-timer";
 
-export type MainTab = "library" | "create" | "player";
+export type MainTab = "library" | "create" | "player" | "settings";
+export type LibraryFilter = "all" | "curated" | "mine" | "favorites";
 
 const EPISODE_POLL_INTERVAL_MS = 1200;
 
@@ -146,6 +149,19 @@ function computeGenerationProgressPercent(episode: EpisodeSummary): number {
   }
 }
 
+function formatRoleLabelJa(role: AuthRole): string {
+  switch (role) {
+    case "admin":
+      return "管理者 (admin)";
+    case "invite":
+      return "招待メンバー (invite)";
+    case "dev":
+      return "ローカル開発 (dev)";
+    case "visitor":
+      return "ゲスト・未認証 (厳選のみ視聴可)";
+  }
+}
+
 function describeApiError(err: unknown, fallbackJa: string): string {
   if (err instanceof YoshiApiError) {
     if (err.kind === "offline") {
@@ -182,14 +198,26 @@ function App(): JSX.Element {
 
   // Library state
   const episodes = signal<readonly EpisodeSummary[]>([]);
+  const libraryFilter = signal<LibraryFilter>("all");
   const libraryLoading = signal(false);
   const libraryError = signal<string | null>(null);
   const libraryOffline = signal(false);
   const deletingId = signal<string | null>(null);
+  const favoritingId = signal<string | null>(null);
   const libraryNotice = signal<string | null>(null);
 
+  // Auth & Quota (/api/me + Settings view) state
+  const devToken = signal("");
+  const showDevTokenInput = signal(false);
+  const authMe = signal<AuthMeResponse | null>(null);
+  const settingsBusy = signal(false);
+  const settingsFeedback = signal<string | null>(null);
+  const settingsError = signal<string | null>(null);
+
   // Create (Japanese Bedtime Workshop) state
-  const selectedPresetId = signal<PresetId>(DEFAULT_USER_PREFERENCES.defaultPreset);
+  const selectedPresetId = signal<PresetId>(
+    DEFAULT_USER_PREFERENCES.defaultPreset,
+  );
   const selectedVoiceId = signal<VoiceId>(DEFAULT_USER_PREFERENCES.defaultVoice);
   const selectedDuration = signal<DurationTier>(
     DEFAULT_USER_PREFERENCES.defaultDurationTier,
@@ -200,10 +228,10 @@ function App(): JSX.Element {
   const selectedAmbientId = signal<AmbientId>(
     DEFAULT_USER_PREFERENCES.defaultAmbient,
   );
-  const selectedGainStep = signal<GainStep>(DEFAULT_USER_PREFERENCES.defaultGainStep);
+  const selectedGainStep = signal<GainStep>(
+    DEFAULT_USER_PREFERENCES.defaultGainStep,
+  );
   const customHint = signal("");
-  const devToken = signal("");
-  const showDevTokenInput = signal(false);
 
   const submittingCreate = signal(false);
   const createError = signal<string | null>(null);
@@ -219,15 +247,38 @@ function App(): JSX.Element {
     getDevToken: () => devToken(),
   });
 
+  const upsertEpisodeInLibrary = (updated: EpisodeSummary) => {
+    episodes.update((list) => {
+      const idx = list.findIndex((item) => item.id === updated.id);
+      if (idx === -1) {
+        return [updated, ...list];
+      }
+      const copy = [...list];
+      copy[idx] = updated;
+      return copy;
+    });
+  };
+
   const adapter = new PlaybackAdapter({
     baseUrl: DEFAULT_API_BASE_URL,
     initialAmbient: DEFAULT_USER_PREFERENCES.defaultAmbient,
     initialGainStep: DEFAULT_USER_PREFERENCES.defaultGainStep,
     initialSleepTimerMinutes: DEFAULT_USER_PREFERENCES.sleepTimerMinutes,
+    renewVoiceEpisode: (episodeId) => api.getEpisode(episodeId),
+    resolveSignedMixUrl: async (episodeId, query) => {
+      const res = await api.getMixUrl(episodeId, query, {
+        devToken: devToken(),
+      });
+      return res.url;
+    },
+    onEpisodeRenewed: (renewed) => {
+      upsertEpisodeInLibrary(renewed);
+    },
   });
 
   let pollTimer: number | undefined = undefined;
   let pollGenerationSeq = 0;
+  let libraryNeedsAuthRefresh = false;
 
   const stopPolling = () => {
     pollGenerationSeq += 1;
@@ -238,6 +289,40 @@ function App(): JSX.Element {
     pollingActive.set(false);
   };
 
+  /**
+   * Evicts any loaded `PlaybackAdapter` episode or polling `activeGeneration`
+   * whose visibility is `"private"` and which is no longer present in the
+   * current caller's visible `episodes()` list (or immediately upon token clear).
+   */
+  const purgeUnlistedPrivateSessionState = (options?: {
+    readonly forceClearActiveGeneration?: boolean;
+    readonly forceClearAllPrivate?: boolean;
+  }) => {
+    const forceAll = Boolean(options?.forceClearAllPrivate);
+    const forceGen = forceAll || Boolean(options?.forceClearActiveGeneration);
+    const visibleIds = new Set(episodes().map((item) => item.id));
+
+    const loadedEp = adapter.episode();
+    if (
+      loadedEp !== null &&
+      loadedEp.visibility === "private" &&
+      (forceAll || !visibleIds.has(loadedEp.id))
+    ) {
+      adapter.clearEpisode();
+      exportFeedback.set(null);
+    }
+
+    const currentGen = activeGeneration();
+    if (
+      currentGen !== null &&
+      currentGen.visibility === "private" &&
+      (forceGen || !visibleIds.has(currentGen.id))
+    ) {
+      stopPolling();
+      activeGeneration.set(null);
+    }
+  };
+
   cleanup(() => {
     stopPolling();
     adapter.dispose();
@@ -246,6 +331,32 @@ function App(): JSX.Element {
   const persistPreferencePatch = async (patch: Partial<UserPreferences>) => {
     const result = await savePreferences(patch, prefs());
     prefs.set(result.preferences);
+    return result;
+  };
+
+  const isEpisodeFavorited = (ep: EpisodeSummary): boolean => {
+    if (ep.isFavorite === true) {
+      return true;
+    }
+    if (
+      ep.visibility === "public_curated" &&
+      devToken().trim().length === 0 &&
+      authMe()?.authenticated !== true
+    ) {
+      return prefs().guestFavoriteIds.includes(ep.id);
+    }
+    return Boolean(ep.isFavorite);
+  };
+
+  const refreshAuthMeQuietly = async (tokenOverride?: string) => {
+    try {
+      const me = await api.getMe({
+        devToken: tokenOverride ?? devToken(),
+      });
+      authMe.set(me);
+    } catch {
+      // Optional background hydration must never block Library / Create / Player.
+    }
   };
 
   const refreshHealthAndPresets = async () => {
@@ -268,19 +379,8 @@ function App(): JSX.Element {
     }
   };
 
-  const upsertEpisodeInLibrary = (updated: EpisodeSummary) => {
-    episodes.update((list) => {
-      const idx = list.findIndex((item) => item.id === updated.id);
-      if (idx === -1) {
-        return [updated, ...list];
-      }
-      const copy = [...list];
-      copy[idx] = updated;
-      return copy;
-    });
-  };
-
   const refreshEpisodes = async () => {
+    libraryNeedsAuthRefresh = false;
     libraryLoading.set(true);
     libraryError.set(null);
     libraryNotice.set(null);
@@ -294,11 +394,14 @@ function App(): JSX.Element {
           serverBadge.set("online");
         }
       });
+      purgeUnlistedPrivateSessionState();
     } catch (err) {
       const isOffline = err instanceof YoshiApiError && err.kind === "offline";
       batch(() => {
         libraryOffline.set(isOffline);
-        libraryError.set(describeApiError(err, "エピソード一覧の取得に失敗しました。"));
+        libraryError.set(
+          describeApiError(err, "エピソード一覧の取得に失敗しました。"),
+        );
         if (isOffline) {
           serverBadge.set("offline");
         }
@@ -323,6 +426,7 @@ function App(): JSX.Element {
 
         if (isTerminalEpisodeStatus(detail.status)) {
           pollingActive.set(false);
+          void refreshAuthMeQuietly();
           if (detail.status === "failed") {
             createError.set(
               detail.errorCode
@@ -353,7 +457,7 @@ function App(): JSX.Element {
     }, EPISODE_POLL_INTERVAL_MS);
   };
 
-  // Initial startup hydration (`Storage` preferences + `/api/episodes` + `/api/health`)
+  // Initial startup hydration (`Storage` preferences + `/api/episodes` + `/api/health` + `/api/me`)
   void (async () => {
     const loaded = await loadPreferences();
     batch(() => {
@@ -376,7 +480,11 @@ function App(): JSX.Element {
     if (loaded.preferSingleTrackMix) {
       adapter.setEngineMode("single_mix", "manual");
     }
-    await Promise.allSettled([refreshEpisodes(), refreshHealthAndPresets()]);
+    await Promise.allSettled([
+      refreshEpisodes(),
+      refreshHealthAndPresets(),
+      refreshAuthMeQuietly(loaded.devToken),
+    ]);
   })();
 
   const currentPresetMeta = computed(
@@ -403,6 +511,30 @@ function App(): JSX.Element {
   const readyEpisodesCount = computed(
     () => episodes().filter((ep) => ep.status === "ready").length,
   );
+  const curatedEpisodesCount = computed(
+    () => episodes().filter((ep) => ep.visibility === "public_curated").length,
+  );
+  const mineEpisodesCount = computed(
+    () => episodes().filter((ep) => ep.visibility === "private").length,
+  );
+  const favoriteEpisodesCount = computed(
+    () => episodes().filter((ep) => isEpisodeFavorited(ep)).length,
+  );
+
+  const filteredEpisodes = computed(() => {
+    const list = episodes();
+    const filter = libraryFilter();
+    if (filter === "curated") {
+      return list.filter((ep) => ep.visibility === "public_curated");
+    }
+    if (filter === "mine") {
+      return list.filter((ep) => ep.visibility === "private");
+    }
+    if (filter === "favorites") {
+      return list.filter((ep) => isEpisodeFavorited(ep));
+    }
+    return list;
+  });
 
   const selectPreset = (preset: PresetMeta) => {
     batch(() => {
@@ -461,6 +593,7 @@ function App(): JSX.Element {
       activeGeneration.set(created);
       upsertEpisodeInLibrary(created);
       serverBadge.set("online");
+      void refreshAuthMeQuietly();
 
       if (!isTerminalEpisodeStatus(created.status)) {
         startPollingEpisode(created.id);
@@ -505,7 +638,73 @@ function App(): JSX.Element {
     activeTab.set("player");
   };
 
+  const toggleGuestLocalFavorite = async (
+    episode: EpisodeSummary,
+    nextFavorite: boolean,
+  ) => {
+    const currentGuestIds = prefs().guestFavoriteIds;
+    const nextGuestIds = nextFavorite
+      ? [episode.id, ...currentGuestIds.filter((id) => id !== episode.id)]
+      : currentGuestIds.filter((id) => id !== episode.id);
+    await persistPreferencePatch({ guestFavoriteIds: nextGuestIds });
+    libraryNotice.set(
+      nextFavorite
+        ? `「${episode.title}」を端末のお気に入りに保存しました。`
+        : `「${episode.title}」のお気に入りを解除しました。`,
+    );
+  };
+
+  const handleToggleFavorite = async (episode: EpisodeSummary) => {
+    if (favoritingId() === episode.id) return;
+    const nextFavorite = !isEpisodeFavorited(episode);
+    const hasBearerToken = devToken().trim().length > 0;
+    const isConfirmedVisitor =
+      !hasBearerToken && authMe()?.authenticated === false;
+
+    if (episode.visibility === "public_curated" && isConfirmedVisitor) {
+      await toggleGuestLocalFavorite(episode, nextFavorite);
+      return;
+    }
+
+    favoritingId.set(episode.id);
+    libraryNotice.set(null);
+    try {
+      const updated = await api.patchEpisode(
+        episode.id,
+        { isFavorite: nextFavorite },
+        { devToken: devToken() },
+      );
+      upsertEpisodeInLibrary(updated);
+      libraryNotice.set(
+        updated.isFavorite
+          ? `「${updated.title}」をお気に入りに追加しました。`
+          : `「${updated.title}」のお気に入りを解除しました。`,
+      );
+    } catch (err) {
+      if (
+        episode.visibility === "public_curated" &&
+        !hasBearerToken &&
+        err instanceof YoshiApiError &&
+        err.status === 401
+      ) {
+        await toggleGuestLocalFavorite(episode, nextFavorite);
+        return;
+      }
+      libraryNotice.set(
+        describeApiError(err, "お気に入り状態の更新に失敗しました。"),
+      );
+    } finally {
+      favoritingId.set(null);
+    }
+  };
+
   const handleDeleteEpisode = async (episode: EpisodeSummary) => {
+    if (
+      episode.visibility !== "private" ||
+      !isTerminalEpisodeStatus(episode.status)
+    ) {
+      return;
+    }
     if (deletingId() === episode.id) return;
     deletingId.set(episode.id);
     libraryNotice.set(null);
@@ -526,6 +725,121 @@ function App(): JSX.Element {
       );
     } finally {
       deletingId.set(null);
+    }
+  };
+
+  const handleValidateInviteToken = async () => {
+    if (settingsBusy()) return;
+    const trimmed = devToken().trim();
+    devToken.set(trimmed);
+    settingsBusy.set(true);
+    settingsError.set(null);
+    settingsFeedback.set(null);
+
+    try {
+      const saved = await persistPreferencePatch({ devToken: trimmed });
+      if (!saved.saved) {
+        settingsError.set(
+          saved.error ?? "設定の保存に失敗しました（4 KiB 上限超過）",
+        );
+        return;
+      }
+      const me = await api.getMe({ devToken: trimmed });
+      authMe.set(me);
+      serverBadge.set("online");
+      await refreshEpisodes();
+      if (libraryError() !== null || !me.authenticated) {
+        episodes.update((list) =>
+          list.filter((ep) => ep.visibility !== "private"),
+        );
+        purgeUnlistedPrivateSessionState({ forceClearAllPrivate: true });
+      } else {
+        purgeUnlistedPrivateSessionState();
+      }
+
+      if (me.authenticated) {
+        const labelPart = me.label ? ` (${me.label})` : "";
+        const quotaPart = me.quota
+          ? ` · 本日残り ${me.quota.remainingMinutes}/${me.quota.dailyLimitMinutes} 分`
+          : "";
+        settingsFeedback.set(
+          `認証を確認しました${labelPart}${quotaPart}`,
+        );
+      } else {
+        settingsFeedback.set(
+          "招待コード未設定のためゲストモードです（厳選エピソードの再生が可能）。",
+        );
+      }
+    } catch (err) {
+      if (
+        err instanceof YoshiApiError &&
+        (err.status === 401 || err.status === 403)
+      ) {
+        authMe.set(null);
+        episodes.update((list) =>
+          list.filter((ep) => ep.visibility !== "private"),
+        );
+        purgeUnlistedPrivateSessionState({ forceClearAllPrivate: true });
+      }
+      settingsError.set(
+        describeApiError(
+          err,
+          "招待コードの検証に失敗しました。コードをご確認ください。",
+        ),
+      );
+    } finally {
+      settingsBusy.set(false);
+    }
+  };
+
+  const handleClearInviteToken = async () => {
+    if (settingsBusy()) return;
+    settingsBusy.set(true);
+    settingsError.set(null);
+    settingsFeedback.set(null);
+
+    try {
+      devToken.set("");
+      await persistPreferencePatch({ devToken: "" });
+      let nextAuthenticated = false;
+      try {
+        const me = await api.getMe({ devToken: "" });
+        authMe.set(me);
+        nextAuthenticated = me.authenticated;
+      } catch {
+        authMe.set(null);
+      }
+      await refreshEpisodes();
+      if (libraryError() !== null || !nextAuthenticated) {
+        episodes.update((list) =>
+          list.filter((ep) => ep.visibility !== "private"),
+        );
+        purgeUnlistedPrivateSessionState({ forceClearAllPrivate: true });
+      } else {
+        purgeUnlistedPrivateSessionState({
+          forceClearActiveGeneration: true,
+        });
+      }
+      settingsFeedback.set("招待コードをクリアしました。");
+    } finally {
+      settingsBusy.set(false);
+    }
+  };
+
+  const handleRefreshMe = async () => {
+    if (settingsBusy()) return;
+    settingsBusy.set(true);
+    settingsError.set(null);
+    try {
+      const me = await api.getMe({ devToken: devToken() });
+      authMe.set(me);
+      serverBadge.set("online");
+    } catch (err) {
+      settingsError.set(
+        describeApiError(err, "利用枠情報の取得に失敗しました。"),
+      );
+    } finally {
+      settingsBusy.set(false);
     }
   };
 
@@ -581,7 +895,7 @@ function App(): JSX.Element {
         paddingBottom: Math.max(12, safeArea().bottom + 8),
       }}
     >
-      {/* Top Serene Brand Bar & 3-View Navigation */}
+      {/* Top Serene Brand Bar & 4-View Navigation */}
       <View class="w-full max-w-[760px] self-center px-4 pb-3 gap-3">
         <View class="flex-row items-center justify-between gap-3">
           <View class="gap-0.5">
@@ -615,7 +929,7 @@ function App(): JSX.Element {
           </View>
         </View>
 
-        {/* Primary 3-View Tab Bar */}
+        {/* Primary 4-View Tab Bar */}
         <View
           role="tablist"
           class="flex-row rounded-xl border border-border bg-card p-1 gap-1"
@@ -624,13 +938,19 @@ function App(): JSX.Element {
             role="tab"
             testID="nav-tab-library"
             accessibilityState={{ selected: activeTab() === "library" }}
-            onPress={() => activeTab.set("library")}
-            class={`flex-1 flex-row items-center justify-center gap-1.5 rounded-lg py-2 px-2 ${
+            onPress={() => {
+              activeTab.set("library");
+              if (libraryNeedsAuthRefresh) {
+                void refreshEpisodes();
+                void refreshAuthMeQuietly();
+              }
+            }}
+            class={`flex-1 flex-row items-center justify-center gap-1 rounded-lg py-2 px-1.5 ${
               activeTab() === "library" ? "bg-primary" : "bg-transparent"
             }`}
           >
             <Text
-              class={`text-sm font-medium ${
+              class={`text-xs font-medium ${
                 activeTab() === "library"
                   ? "text-primary-foreground"
                   : "text-muted-foreground"
@@ -657,12 +977,12 @@ function App(): JSX.Element {
             testID="nav-tab-create"
             accessibilityState={{ selected: activeTab() === "create" }}
             onPress={() => activeTab.set("create")}
-            class={`flex-1 flex-row items-center justify-center gap-1.5 rounded-lg py-2 px-2 ${
+            class={`flex-1 flex-row items-center justify-center gap-1 rounded-lg py-2 px-1.5 ${
               activeTab() === "create" ? "bg-primary" : "bg-transparent"
             }`}
           >
             <Text
-              class={`text-sm font-medium ${
+              class={`text-xs font-medium ${
                 activeTab() === "create"
                   ? "text-primary-foreground"
                   : "text-muted-foreground"
@@ -686,12 +1006,12 @@ function App(): JSX.Element {
             testID="nav-tab-player"
             accessibilityState={{ selected: activeTab() === "player" }}
             onPress={() => activeTab.set("player")}
-            class={`flex-1 flex-row items-center justify-center gap-1.5 rounded-lg py-2 px-2 ${
+            class={`flex-1 flex-row items-center justify-center gap-1 rounded-lg py-2 px-1.5 ${
               activeTab() === "player" ? "bg-primary" : "bg-transparent"
             }`}
           >
             <Text
-              class={`text-sm font-medium ${
+              class={`text-xs font-medium ${
                 activeTab() === "player"
                   ? "text-primary-foreground"
                   : "text-muted-foreground"
@@ -708,6 +1028,29 @@ function App(): JSX.Element {
                 }`}
               />
             </If>
+          </View>
+
+          <View
+            role="tab"
+            testID="nav-tab-settings"
+            accessibilityState={{ selected: activeTab() === "settings" }}
+            onPress={() => {
+              activeTab.set("settings");
+              void refreshAuthMeQuietly();
+            }}
+            class={`flex-1 flex-row items-center justify-center gap-1 rounded-lg py-2 px-1.5 ${
+              activeTab() === "settings" ? "bg-primary" : "bg-transparent"
+            }`}
+          >
+            <Text
+              class={`text-xs font-medium ${
+                activeTab() === "settings"
+                  ? "text-primary-foreground"
+                  : "text-muted-foreground"
+              }`}
+            >
+              設定
+            </Text>
           </View>
         </View>
       </View>
@@ -727,7 +1070,7 @@ function App(): JSX.Element {
                   マイ・おやすみライブラリ
                 </Text>
                 <Text class="text-xs text-muted-foreground">
-                  生成済みのささやきと厳選エピソード
+                  厳選エピソード・マイ生成・お気に入り
                 </Text>
               </View>
 
@@ -746,9 +1089,109 @@ function App(): JSX.Element {
               </View>
             </View>
 
+            {/* Library Filter Switcher: All / Curated / Mine / Favorites */}
+            <View
+              role="tablist"
+              testID="library-filter-bar"
+              class="flex-row flex-wrap rounded-xl border border-border bg-card p-1 gap-1"
+            >
+              <View
+                role="tab"
+                testID="library-filter-all"
+                accessibilityState={{ selected: libraryFilter() === "all" }}
+                onPress={() => libraryFilter.set("all")}
+                class={`flex-1 min-w-[76px] items-center justify-center rounded-lg py-2 px-2 ${
+                  libraryFilter() === "all" ? "bg-primary" : "bg-transparent"
+                }`}
+              >
+                <Text
+                  class={`text-xs font-medium ${
+                    libraryFilter() === "all"
+                      ? "text-primary-foreground"
+                      : "text-muted-foreground"
+                  }`}
+                  style={{ fontVariant: ["tabular-nums"] }}
+                >
+                  {`すべて (${episodes().length})`}
+                </Text>
+              </View>
+
+              <View
+                role="tab"
+                testID="library-filter-curated"
+                accessibilityState={{ selected: libraryFilter() === "curated" }}
+                onPress={() => libraryFilter.set("curated")}
+                class={`flex-1 min-w-[76px] items-center justify-center rounded-lg py-2 px-2 ${
+                  libraryFilter() === "curated"
+                    ? "bg-primary"
+                    : "bg-transparent"
+                }`}
+              >
+                <Text
+                  class={`text-xs font-medium ${
+                    libraryFilter() === "curated"
+                      ? "text-primary-foreground"
+                      : "text-muted-foreground"
+                  }`}
+                  style={{ fontVariant: ["tabular-nums"] }}
+                >
+                  {`厳選 (${curatedEpisodesCount()})`}
+                </Text>
+              </View>
+
+              <View
+                role="tab"
+                testID="library-filter-mine"
+                accessibilityState={{ selected: libraryFilter() === "mine" }}
+                onPress={() => libraryFilter.set("mine")}
+                class={`flex-1 min-w-[76px] items-center justify-center rounded-lg py-2 px-2 ${
+                  libraryFilter() === "mine" ? "bg-primary" : "bg-transparent"
+                }`}
+              >
+                <Text
+                  class={`text-xs font-medium ${
+                    libraryFilter() === "mine"
+                      ? "text-primary-foreground"
+                      : "text-muted-foreground"
+                  }`}
+                  style={{ fontVariant: ["tabular-nums"] }}
+                >
+                  {`マイ生成 (${mineEpisodesCount()})`}
+                </Text>
+              </View>
+
+              <View
+                role="tab"
+                testID="library-filter-favorites"
+                accessibilityState={{
+                  selected: libraryFilter() === "favorites",
+                }}
+                onPress={() => libraryFilter.set("favorites")}
+                class={`flex-1 min-w-[84px] items-center justify-center rounded-lg py-2 px-2 ${
+                  libraryFilter() === "favorites"
+                    ? "bg-primary"
+                    : "bg-transparent"
+                }`}
+              >
+                <Text
+                  class={`text-xs font-medium ${
+                    libraryFilter() === "favorites"
+                      ? "text-primary-foreground"
+                      : "text-muted-foreground"
+                  }`}
+                  style={{ fontVariant: ["tabular-nums"] }}
+                >
+                  {`★ お気に入り (${favoriteEpisodesCount()})`}
+                </Text>
+              </View>
+            </View>
+
             <If when={libraryNotice()}>
               {(msg) => (
-                <View class="rounded-xl border border-border bg-accent px-3.5 py-2.5">
+                <View
+                  testID="library-notice-banner"
+                  class="rounded-xl border border-border bg-accent px-3.5 py-2.5"
+                >
                   <Text class="text-xs text-accent-foreground">{msg()}</Text>
                 </View>
               )}
@@ -793,7 +1236,7 @@ function App(): JSX.Element {
               )}
             </If>
 
-            {/* Empty State */}
+            {/* Global Empty State */}
             <If
               when={
                 !libraryError() &&
@@ -822,8 +1265,56 @@ function App(): JSX.Element {
               </SectionCard>
             </If>
 
+            {/* Filtered Empty State */}
+            <If
+              when={
+                !libraryError() &&
+                !libraryLoading() &&
+                episodes().length > 0 &&
+                filteredEpisodes().length === 0
+              }
+            >
+              <SectionCard
+                testID="library-filter-empty-card"
+                title={
+                  libraryFilter() === "favorites"
+                    ? "お気に入りに登録されたエピソードはありません"
+                    : libraryFilter() === "mine"
+                      ? "まだマイ生成エピソードがありません"
+                      : "厳選エピソードが見つかりません"
+                }
+                subtitle="カードの「☆ お気に入り」ボタンを押すと、いつでもここからすぐに聴けます。"
+              >
+                <View class="flex-row flex-wrap gap-2.5 pt-1">
+                  <View
+                    role="button"
+                    testID="library-reset-filter-btn"
+                    onPress={() => libraryFilter.set("all")}
+                    class="rounded-xl border border-border bg-secondary px-4 py-2.5"
+                    activeStyle={{ opacity: 0.8 }}
+                  >
+                    <Text class="text-xs font-medium text-secondary-foreground">
+                      すべて表示に戻す
+                    </Text>
+                  </View>
+                  <If when={libraryFilter() === "mine"}>
+                    <View
+                      role="button"
+                      onPress={() => activeTab.set("create")}
+                      class="rounded-xl bg-primary px-4 py-2.5"
+                      activeStyle={{ opacity: 0.85 }}
+                    >
+                      <Text class="text-xs font-semibold text-primary-foreground">
+                        工房で音声をつくる
+                      </Text>
+                    </View>
+                  </If>
+                </View>
+              </SectionCard>
+            </If>
+
             {/* Episode Cards */}
-            <Each of={episodes()} key={(ep) => ep.id}>
+            <Each of={filteredEpisodes()} key={(ep) => ep.id}>
               {(ep) => {
                 const presetMeta = () => PRESET_MAP[ep().presetId];
                 const voiceMeta = () => VOICE_MAP[ep().voice];
@@ -831,6 +1322,10 @@ function App(): JSX.Element {
                   ep().durationActualSec !== null
                     ? formatClockSec(ep().durationActualSec)
                     : `目標 ${ep().durationTargetMin}分`;
+                const favorited = () => isEpisodeFavorited(ep());
+                const canDelete = () =>
+                  ep().visibility === "private" &&
+                  isTerminalEpisodeStatus(ep().status);
 
                 return (
                   <View
@@ -860,7 +1355,7 @@ function App(): JSX.Element {
                       />
                     </View>
 
-                    <View class="flex-row items-center justify-between gap-3 pt-1">
+                    <View class="flex-row flex-wrap items-center justify-between gap-2.5 pt-1">
                       <Text
                         class="text-xs text-muted-foreground"
                         style={{ fontVariant: ["tabular-nums"] }}
@@ -868,17 +1363,53 @@ function App(): JSX.Element {
                         {`再生時間: ${durationLabel()}`}
                       </Text>
 
-                      <View class="flex-row items-center gap-2">
+                      <View class="flex-row flex-wrap items-center gap-2">
+                        <View
+                          role="button"
+                          testID={`episode-fav-${ep().id}`}
+                          accessibilityLabel={
+                            favorited()
+                              ? "お気に入りを解除"
+                              : "お気に入りに追加"
+                          }
+                          accessibilityState={{ selected: favorited() }}
+                          disabled={favoritingId() === ep().id}
+                          onPress={() => void handleToggleFavorite(ep())}
+                          class={`rounded-xl border px-3 py-2 ${
+                            favorited()
+                              ? "border-primary bg-primary/15"
+                              : "border-border bg-secondary"
+                          }`}
+                          activeStyle={{ opacity: 0.75 }}
+                          disabledStyle={{ opacity: 0.5 }}
+                        >
+                          <Text
+                            class={`text-xs font-medium ${
+                              favorited()
+                                ? "text-primary"
+                                : "text-secondary-foreground"
+                            }`}
+                          >
+                            {favorited() ? "★ お気に入り" : "☆ お気に入り"}
+                          </Text>
+                        </View>
+
                         <View
                           role="button"
                           testID={`episode-delete-${ep().id}`}
-                          disabled={deletingId() === ep().id}
+                          disabled={!canDelete() || deletingId() === ep().id}
                           onPress={() => void handleDeleteEpisode(ep())}
                           class="rounded-xl border border-border bg-secondary px-3 py-2"
                           activeStyle={{ opacity: 0.75 }}
-                          disabledStyle={{ opacity: 0.45 }}
+                          disabledStyle={{ opacity: 0.35 }}
                         >
-                          <Text class="text-xs text-destructive">
+                          <Text
+                            class={`text-xs ${
+                              canDelete()
+                                ? "text-destructive"
+                                : "text-muted-foreground"
+                            }`}
+                          >
                             {deletingId() === ep().id ? "削除中..." : "削除"}
                           </Text>
                         </View>
@@ -1157,7 +1688,8 @@ function App(): JSX.Element {
                 <View class="flex-row flex-wrap gap-2 pt-1">
                   <Each of={PLAYBACK_MODES} key={(m) => m}>
                     {(mode) => {
-                      const isSelected = () => selectedPlaybackMode() === mode();
+                      const isSelected = () =>
+                        selectedPlaybackMode() === mode();
                       const label = () =>
                         mode() === "headphones"
                           ? "ヘッドホン双耳（立体音響）"
@@ -1251,7 +1783,9 @@ function App(): JSX.Element {
                           >
                             <Text
                               class={`text-xs font-semibold ${
-                                isSelected() ? "text-primary" : "text-foreground"
+                                isSelected()
+                                  ? "text-primary"
+                                  : "text-foreground"
                               }`}
                               style={{ fontVariant: ["tabular-nums"] }}
                             >
@@ -1320,7 +1854,7 @@ function App(): JSX.Element {
                 </If>
               </View>
 
-              {/* Optional Dev Bearer Token Disclosure (for LAN `0.0.0.0` testing) */}
+              {/* Quick Invite / Bearer Token Disclosure (synced with Settings tab) */}
               <View class="pt-1 gap-2">
                 <View
                   role="button"
@@ -1330,8 +1864,8 @@ function App(): JSX.Element {
                 >
                   <Text class="text-xs text-muted-foreground">
                     {showDevTokenInput()
-                      ? "▾ LAN 開発トークン設定を隠す"
-                      : "▸ LAN 開発トークン（任意・Bearer 認証時のみ）"}
+                      ? "▾ 招待コード／Bearer 認証を隠す"
+                      : "▸ 招待コード／Bearer 認証（設定タブと連動）"}
                   </Text>
                 </View>
 
@@ -1341,10 +1875,21 @@ function App(): JSX.Element {
                     masked
                     maxLength={MAX_DEV_TOKEN_CHARS}
                     value={devToken()}
-                    placeholder="YOSHI_DEV_TOKEN（ローカル 127.0.0.1 では空欄のままで構いません）"
+                    placeholder="招待コード（ローカル開発 127.0.0.1 では空欄可）"
                     onChange={(e) => {
+                      const prevTrimmed = devToken().trim();
+                      const nextTrimmed = e.value.trim();
                       devToken.set(e.value);
                       void persistPreferencePatch({ devToken: e.value });
+                      if (nextTrimmed !== prevTrimmed) {
+                        libraryNeedsAuthRefresh = true;
+                        episodes.update((list) =>
+                          list.filter((ep) => ep.visibility !== "private"),
+                        );
+                        purgeUnlistedPrivateSessionState({
+                          forceClearAllPrivate: true,
+                        });
+                      }
                     }}
                     class="rounded-xl border border-border bg-input px-3.5 py-2 text-xs text-foreground placeholder:text-muted-foreground"
                   />
@@ -1445,7 +1990,8 @@ function App(): JSX.Element {
                             ? adapter.engineMode() === "dual"
                               ? "再生中 · 双耳2トラック独立ミキサー"
                               : "再生中 · 単一トラック混音 (/mix)"
-                            : adapter.status() === "loading" || adapter.buffering()
+                            : adapter.status() === "loading" ||
+                                adapter.buffering()
                               ? "音声ストリームを準備中..."
                               : adapter.status() === "paused"
                                 ? "一時停止中"
@@ -1470,7 +2016,9 @@ function App(): JSX.Element {
                           const width = progressTrackWidth();
                           const dur = adapter.durationSec();
                           if (width > 0 && Number.isFinite(dur) && dur > 0) {
-                            adapter.seekTo(clampUnit(e.position.x / width) * dur);
+                            adapter.seekTo(
+                              clampUnit(e.position.x / width) * dur,
+                            );
                           }
                         }}
                         class="h-7 justify-center"
@@ -1886,9 +2434,201 @@ function App(): JSX.Element {
             </If>
           </View>
         </If>
+
+        {/* ==================== VIEW 4: SETTINGS (INVITE & QUOTA) ==================== */}
+        <If when={activeTab() === "settings"}>
+          <View testID="view-settings" class="gap-4">
+            <View class="gap-0.5">
+              <Text class="text-lg font-semibold text-foreground">
+                招待コード・利用枠設定
+              </Text>
+              <Text class="text-xs text-muted-foreground">
+                フレンズ招待コードの設定と本日の生成可能分数を確認できます
+              </Text>
+            </View>
+
+            {/* Invite Code Configuration Card (Bearer Token only, Storage < 4 KiB, no BYOK) */}
+            <SectionCard
+              testID="settings-invite-card"
+              title="招待コード（Bearer トークン）"
+              subtitle="端末内の軽量設定 (< 4 KiB) にのみ保存されます"
+            >
+              <Input
+                testID="settings-invite-input"
+                masked
+                maxLength={MAX_DEV_TOKEN_CHARS}
+                value={devToken()}
+                placeholder="yoshi_...（招待コードを入力）"
+                onChange={(e) => {
+                  devToken.set(e.value);
+                  settingsError.set(null);
+                  settingsFeedback.set(null);
+                }}
+                class="rounded-xl border border-border bg-input px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-foreground"
+              />
+
+              <View class="flex-row flex-wrap gap-2.5 pt-1">
+                <View
+                  role="button"
+                  testID="settings-validate-btn"
+                  disabled={settingsBusy()}
+                  onPress={() => void handleValidateInviteToken()}
+                  class="rounded-xl bg-primary px-4 py-2.5"
+                  activeStyle={{ opacity: 0.85 }}
+                  disabledStyle={{ opacity: 0.5 }}
+                >
+                  <Text class="text-xs font-semibold text-primary-foreground">
+                    {settingsBusy()
+                      ? "確認中..."
+                      : "招待コードを検証・保存"}
+                  </Text>
+                </View>
+
+                <View
+                  role="button"
+                  testID="settings-clear-token-btn"
+                  disabled={settingsBusy() || devToken().length === 0}
+                  onPress={() => void handleClearInviteToken()}
+                  class="rounded-xl border border-border bg-secondary px-4 py-2.5"
+                  activeStyle={{ opacity: 0.8 }}
+                  disabledStyle={{ opacity: 0.45 }}
+                >
+                  <Text class="text-xs font-medium text-secondary-foreground">
+                    招待コードをクリア
+                  </Text>
+                </View>
+              </View>
+
+              <If when={settingsFeedback()}>
+                {(msg) => (
+                  <View
+                    testID="settings-auth-feedback"
+                    class="rounded-xl border border-primary/40 bg-primary/10 px-3.5 py-2.5"
+                  >
+                    <Text class="text-xs text-primary">{msg()}</Text>
+                  </View>
+                )}
+              </If>
+
+              <If when={settingsError()}>
+                {(errMsg) => (
+                  <View
+                    testID="settings-auth-error"
+                    class="rounded-xl border border-destructive/40 bg-destructive/15 px-3.5 py-2.5"
+                  >
+                    <Text class="text-xs text-destructive">{errMsg()}</Text>
+                  </View>
+                )}
+              </If>
+            </SectionCard>
+
+            {/* Daily Quota & Authentication Status Card (/api/me) */}
+            <SectionCard
+              testID="settings-quota-card"
+              title="本日の生成枠・ステータス"
+              subtitle="毎日 00:00 (Asia/Tokyo 基準) にリセットされます"
+              rightSlot={
+                <View
+                  role="button"
+                  testID="settings-refresh-me-btn"
+                  disabled={settingsBusy()}
+                  onPress={() => void handleRefreshMe()}
+                  class="rounded-lg border border-border bg-secondary px-2.5 py-1.5"
+                  activeStyle={{ opacity: 0.8 }}
+                  disabledStyle={{ opacity: 0.5 }}
+                >
+                  <Text class="text-xs text-secondary-foreground">更新</Text>
+                </View>
+              }
+            >
+              <If
+                when={authMe()}
+                else={
+                  <Text class="text-xs text-muted-foreground">
+                    サーバーから利用枠情報を取得していません。「更新」または「招待コードを検証・保存」を押してください。
+                  </Text>
+                }
+              >
+                {(me) => (
+                  <View class="gap-3">
+                    <View class="flex-row items-center justify-between">
+                      <Text class="text-xs text-muted-foreground">
+                        認証ロール
+                      </Text>
+                      <Text
+                        testID="settings-role-value"
+                        class="text-xs font-medium text-foreground"
+                      >
+                        {me().label
+                          ? `${formatRoleLabelJa(me().role)} · ${me().label}`
+                          : formatRoleLabelJa(me().role)}
+                      </Text>
+                    </View>
+
+                    <If
+                      when={me().quota}
+                      else={
+                        <Text class="text-xs text-muted-foreground">
+                          招待コードを設定すると、あなた専用の日本語ささやき生成枠が有効になります。
+                        </Text>
+                      }
+                    >
+                      {(quota) => {
+                        const usedPct = () =>
+                          quota().dailyLimitMinutes > 0
+                            ? Math.round(
+                                clampUnit(
+                                  quota().usedMinutes /
+                                    quota().dailyLimitMinutes,
+                                ) * 100,
+                              )
+                            : 0;
+                        return (
+                          <View class="gap-2">
+                            <View class="flex-row items-baseline justify-between">
+                              <Text
+                                testID="settings-quota-remaining"
+                                class="text-base font-semibold text-primary"
+                                style={{ fontVariant: ["tabular-nums"] }}
+                              >
+                                {`残り ${quota().remainingMinutes} 分`}
+                              </Text>
+                              <Text
+                                testID="settings-quota-summary"
+                                class="text-xs text-foreground"
+                                style={{ fontVariant: ["tabular-nums"] }}
+                              >
+                                {`本日使用: ${quota().usedMinutes} 分 / 上限 ${quota().dailyLimitMinutes} 分`}
+                              </Text>
+                            </View>
+
+                            <View class="h-2.5 w-full overflow-hidden rounded-full bg-secondary">
+                              <View
+                                class="h-full rounded-full bg-primary"
+                                style={{ width: `${usedPct()}%` }}
+                              />
+                            </View>
+
+                            <Text
+                              testID="settings-quota-day"
+                              class="text-xs text-muted-foreground"
+                              style={{ fontVariant: ["tabular-nums"] }}
+                            >
+                              {`集計日: ${quota().dayBucket} (${quota().timezone})`}
+                            </Text>
+                          </View>
+                        );
+                      }}
+                    </If>
+                  </View>
+                )}
+              </If>
+            </SectionCard>
+          </View>
+        </If>
       </Scroll>
 
-      {/* Persistent Mini-Player Dock when browsing Library or Create while an episode is loaded */}
+      {/* Persistent Mini-Player Dock when browsing Library, Create, or Settings while an episode is loaded */}
       <If when={activeTab() !== "player" ? adapter.episode() : null}>
         {(ep) => (
           <View
