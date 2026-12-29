@@ -1,0 +1,866 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir, rename, rm, stat, utimes } from "node:fs/promises";
+import path from "node:path";
+import {
+  gainStepToLinear,
+  isAmbientId,
+  isGainStep,
+  parseGainStepParam,
+  type AmbientId,
+  type AmbientTrackId,
+  type GainStep,
+} from "@yoshiyoshi/shared";
+import {
+  DEFAULT_FFMPEG_TIMEOUT_MS,
+  FfmpegMasterError,
+  runSubprocess,
+} from "./ffmpeg-master.ts";
+
+export const DEFAULT_MIX_CACHE_MAX_BYTES = 500 * 1024 * 1024; // 500 MiB
+export const DEFAULT_MIX_MAX_CONCURRENCY = 2;
+export const DEFAULT_MIX_TAIL_FADE_SEC = 1.5;
+
+const SAFE_EPISODE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+export type AudioMixerErrorCode =
+  | "INVALID_EPISODE_ID"
+  | "INVALID_AMBIENT"
+  | "INVALID_GAIN_STEP"
+  | "VOICE_NOT_FOUND"
+  | "AMBIENT_NOT_FOUND"
+  | "FORBIDDEN_AMBIENT_FORMAT"
+  | "INVALID_CONFIG"
+  | "MIX_RENDER_FAILED";
+
+export class AudioMixerError extends Error {
+  readonly code: AudioMixerErrorCode;
+
+  constructor(
+    code: AudioMixerErrorCode,
+    message: string,
+    options?: { readonly cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = "AudioMixerError";
+    this.code = code;
+  }
+}
+
+export interface MixRenderJobParams {
+  readonly episodeId: string;
+  readonly voiceMp3Path: string;
+  readonly ambient: AmbientTrackId;
+  readonly ambientTrackPath: string;
+  readonly gainStep: Exclude<GainStep, 0>;
+  readonly linearGain: number;
+  readonly outputTempMp3Path: string;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+}
+
+export type MixRenderExecutor = (params: MixRenderJobParams) => Promise<void>;
+
+export interface AudioMixerOptions {
+  readonly cacheDir: string;
+  /** Directory containing `<ambient>.mp3` or `<ambient>.m4a` loops (never `.ogg`). */
+  readonly ambientDir?: string;
+  /** Optional custom resolver overriding `ambientDir` lookup. */
+  readonly resolveAmbientTrackPath?: (
+    ambient: AmbientTrackId,
+  ) => Promise<string> | string;
+  /** Maximum disk bytes retained in `cacheDir` before LRU eviction. Defaults to `500 MiB`. */
+  readonly maxCacheBytes?: number;
+  /** Global concurrent `ffmpeg` mix semaphore limit. Defaults to `2`. */
+  readonly maxConcurrency?: number;
+  readonly ffmpegBinary?: string;
+  readonly ffprobeBinary?: string;
+  readonly timeoutMs?: number;
+  readonly tailFadeSec?: number;
+  /** Optional injectable renderer for deterministic concurrency tests; defaults to real `ffmpeg`. */
+  readonly renderMix?: MixRenderExecutor;
+}
+
+export interface MixEpisodeAudioRequest {
+  readonly episodeId: string;
+  readonly voiceMp3Path: string;
+  readonly ambient: unknown;
+  readonly gainStep: unknown;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface ValidatedMixSelection {
+  readonly episodeId: string;
+  readonly ambient: AmbientId;
+  readonly gainStep: GainStep;
+}
+
+export interface MixEpisodeAudioResult {
+  readonly filePath: string;
+  readonly passthrough: boolean;
+  readonly cacheHit: boolean;
+  readonly cacheKey: string | null;
+  readonly sizeBytes: number;
+}
+
+export interface MixCacheStats {
+  readonly entryCount: number;
+  readonly totalBytes: number;
+  readonly maxBytes: number;
+  readonly inFlightCount: number;
+  readonly activeMixCount: number;
+}
+
+interface CachedMixEntry {
+  readonly key: string;
+  readonly episodeId: string;
+  readonly filePath: string;
+  readonly sizeBytes: number;
+}
+
+interface InFlightMixState {
+  readonly promise: Promise<MixEpisodeAudioResult>;
+  readonly controller: AbortController;
+  waiters: number;
+}
+
+/**
+ * FIFO semaphore bounding concurrent heavy `ffmpeg` mix jobs.
+ */
+export class AsyncSemaphore {
+  readonly capacity: number;
+  private active = 0;
+  private readonly queue: Array<() => void> = [];
+
+  constructor(capacity: number) {
+    if (!Number.isInteger(capacity) || capacity < 1) {
+      throw new AudioMixerError(
+        "INVALID_CONFIG",
+        `Invalid semaphore capacity: ${String(capacity)}`,
+      );
+    }
+    this.capacity = capacity;
+  }
+
+  get activeCount(): number {
+    return this.active;
+  }
+
+  get pendingCount(): number {
+    return this.queue.length;
+  }
+
+  acquire(): Promise<() => void> {
+    return new Promise((resolve) => {
+      const grant = (): void => {
+        let released = false;
+        resolve(() => {
+          if (released) return;
+          released = true;
+          const next = this.queue.shift();
+          if (next !== undefined) {
+            next();
+          } else {
+            this.active -= 1;
+          }
+        });
+      };
+
+      if (this.active < this.capacity) {
+        this.active += 1;
+        grant();
+      } else {
+        this.queue.push(grant);
+      }
+    });
+  }
+}
+
+export function validateMixSelection(input: {
+  readonly episodeId: unknown;
+  readonly ambient: unknown;
+  readonly gainStep: unknown;
+}): ValidatedMixSelection {
+  if (
+    typeof input.episodeId !== "string" ||
+    !SAFE_EPISODE_ID_PATTERN.test(input.episodeId)
+  ) {
+    throw new AudioMixerError(
+      "INVALID_EPISODE_ID",
+      `Invalid episodeId: ${JSON.stringify(input.episodeId)}`,
+    );
+  }
+
+  if (!isAmbientId(input.ambient)) {
+    throw new AudioMixerError(
+      "INVALID_AMBIENT",
+      `Invalid ambient: ${JSON.stringify(input.ambient)} (allowed: none | rain | fireplace | night_breeze)`,
+    );
+  }
+
+  const parsedGainStep =
+    typeof input.gainStep === "number"
+      ? isGainStep(input.gainStep)
+        ? input.gainStep
+        : null
+      : typeof input.gainStep === "string"
+        ? parseGainStepParam(input.gainStep)
+        : null;
+
+  if (parsedGainStep === null) {
+    throw new AudioMixerError(
+      "INVALID_GAIN_STEP",
+      `Invalid discrete gainStep: ${JSON.stringify(input.gainStep)} (allowed: 0 | 20 | 40 | 60 | 80)`,
+    );
+  }
+
+  return {
+    episodeId: input.episodeId,
+    ambient: input.ambient,
+    gainStep: parsedGainStep,
+  };
+}
+
+function buildCacheKey(
+  episodeId: string,
+  ambient: AmbientTrackId,
+  gainStep: Exclude<GainStep, 0>,
+): string {
+  return `${episodeId}--${ambient}--g${gainStep}`;
+}
+
+function parseCacheKeyFromFileName(
+  fileName: string,
+): { readonly key: string; readonly episodeId: string } | null {
+  if (!fileName.endsWith(".mp3") || fileName.endsWith(".tmp.mp3")) {
+    return null;
+  }
+  const stem = fileName.slice(0, -4);
+  const match = /^([A-Za-z0-9_-]{1,128})--(rain|fireplace|night_breeze)--g(20|40|60|80)$/.exec(
+    stem,
+  );
+  if (!match) {
+    return null;
+  }
+  return {
+    key: stem,
+    episodeId: match[1]!,
+  };
+}
+
+async function probeAudioDurationSec(
+  ffprobeBinary: string,
+  audioPath: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<number> {
+  const out = await runSubprocess(
+    ffprobeBinary,
+    [
+      "-v",
+      "error",
+      "-show_entries",
+      "format=duration",
+      "-of",
+      "default=noprint_wrappers=1:nokey=1",
+      audioPath,
+    ],
+    { timeoutMs, signal },
+  );
+  const parsed = Number(out.stdout.trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new AudioMixerError(
+      "MIX_RENDER_FAILED",
+      `ffprobe returned invalid audio duration (${JSON.stringify(out.stdout.trim())}) for ${audioPath}`,
+    );
+  }
+  return parsed;
+}
+
+/**
+ * Discrete `gainStep` pre-mix audio cache & renderer:
+ * - Strict whitelist enforcement for `ambient` (`none | rain | fireplace | night_breeze`)
+ *   and `gainStep` (`0 | 20 | 40 | 60 | 80`);
+ * - Zero-re-encode direct passthrough when `ambient === "none"` or `gainStep === 0`;
+ * - Single-flight request coalescing per `(episodeId, ambient, gainStep)` key;
+ * - Global concurrency semaphore (default `2` concurrent `ffmpeg` mixes);
+ * - Disk-backed LRU cache eviction (default `500 MiB` ceiling).
+ */
+export class AudioMixer {
+  private readonly cacheDir: string;
+  private readonly ambientDir: string | null;
+  private readonly resolveAmbientTrackPathFn:
+    | ((ambient: AmbientTrackId) => Promise<string> | string)
+    | null;
+  private readonly maxCacheBytes: number;
+  private readonly semaphore: AsyncSemaphore;
+  private readonly ffmpegBinary: string;
+  private readonly ffprobeBinary: string;
+  private readonly timeoutMs: number;
+  private readonly tailFadeSec: number;
+  private readonly renderMixExecutor: MixRenderExecutor;
+
+  private readonly lruEntries = new Map<string, CachedMixEntry>();
+  private readonly inFlight = new Map<string, InFlightMixState>();
+  private readonly pinnedKeys = new Map<string, number>();
+  private totalCachedBytes = 0;
+  private initPromise: Promise<void> | null = null;
+
+  constructor(options: AudioMixerOptions) {
+    this.cacheDir = path.resolve(options.cacheDir);
+    this.ambientDir = options.ambientDir
+      ? path.resolve(options.ambientDir)
+      : null;
+    this.resolveAmbientTrackPathFn = options.resolveAmbientTrackPath ?? null;
+    this.maxCacheBytes = options.maxCacheBytes ?? DEFAULT_MIX_CACHE_MAX_BYTES;
+    if (!Number.isInteger(this.maxCacheBytes) || this.maxCacheBytes <= 0) {
+      throw new AudioMixerError(
+        "INVALID_CONFIG",
+        `Invalid maxCacheBytes: ${String(this.maxCacheBytes)}`,
+      );
+    }
+    this.semaphore = new AsyncSemaphore(
+      options.maxConcurrency ?? DEFAULT_MIX_MAX_CONCURRENCY,
+    );
+    this.ffmpegBinary = options.ffmpegBinary ?? "ffmpeg";
+    this.ffprobeBinary = options.ffprobeBinary ?? "ffprobe";
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_FFMPEG_TIMEOUT_MS;
+    this.tailFadeSec = options.tailFadeSec ?? DEFAULT_MIX_TAIL_FADE_SEC;
+    if (!Number.isFinite(this.tailFadeSec) || this.tailFadeSec < 0) {
+      throw new AudioMixerError(
+        "INVALID_CONFIG",
+        `Invalid tailFadeSec: ${String(this.tailFadeSec)}`,
+      );
+    }
+
+    this.renderMixExecutor =
+      options.renderMix ?? ((job) => this.renderWithFfmpeg(job));
+  }
+
+  getCacheStats(): MixCacheStats {
+    return {
+      entryCount: this.lruEntries.size,
+      totalBytes: this.totalCachedBytes,
+      maxBytes: this.maxCacheBytes,
+      inFlightCount: this.inFlight.size,
+      activeMixCount: this.semaphore.activeCount,
+    };
+  }
+
+  private async ensureInitialized(): Promise<void> {
+    if (this.initPromise === null) {
+      this.initPromise = this.initializeCacheFromDisk().catch((err) => {
+        this.initPromise = null;
+        throw err;
+      });
+    }
+    await this.initPromise;
+  }
+
+  private async initializeCacheFromDisk(): Promise<void> {
+    await mkdir(this.cacheDir, { recursive: true });
+    const names = await readdir(this.cacheDir);
+    const hydrated: Array<{
+      readonly entry: CachedMixEntry;
+      readonly mtimeMs: number;
+    }> = [];
+
+    for (const name of names) {
+      const fullPath = path.join(this.cacheDir, name);
+      if (name.endsWith(".tmp.mp3") && name.startsWith(".")) {
+        await rm(fullPath, { force: true }).catch(() => undefined);
+        continue;
+      }
+
+      const parsed = parseCacheKeyFromFileName(name);
+      if (parsed === null) {
+        continue;
+      }
+
+      const st = await stat(fullPath).catch(() => null);
+      if (st === null || !st.isFile() || st.size <= 0) {
+        continue;
+      }
+      hydrated.push({
+        entry: {
+          key: parsed.key,
+          episodeId: parsed.episodeId,
+          filePath: fullPath,
+          sizeBytes: st.size,
+        },
+        mtimeMs: st.mtimeMs,
+      });
+    }
+
+    hydrated.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const item of hydrated) {
+      this.lruEntries.set(item.entry.key, item.entry);
+      this.totalCachedBytes += item.entry.sizeBytes;
+    }
+
+    await this.evictIfNeeded();
+  }
+
+  private pinKey(key: string): void {
+    this.pinnedKeys.set(key, (this.pinnedKeys.get(key) ?? 0) + 1);
+  }
+
+  private unpinKey(key: string): void {
+    const next = (this.pinnedKeys.get(key) ?? 0) - 1;
+    if (next <= 0) {
+      this.pinnedKeys.delete(key);
+    } else {
+      this.pinnedKeys.set(key, next);
+    }
+  }
+
+  private touchEntry(entry: CachedMixEntry): void {
+    this.lruEntries.delete(entry.key);
+    this.lruEntries.set(entry.key, entry);
+  }
+
+  private removeEntryFromIndex(key: string): CachedMixEntry | null {
+    const existing = this.lruEntries.get(key);
+    if (!existing) {
+      return null;
+    }
+    this.lruEntries.delete(key);
+    this.totalCachedBytes = Math.max(
+      0,
+      this.totalCachedBytes - existing.sizeBytes,
+    );
+    return existing;
+  }
+
+  private async evictIfNeeded(): Promise<void> {
+    if (this.totalCachedBytes <= this.maxCacheBytes) {
+      return;
+    }
+    const candidates: CachedMixEntry[] = [];
+    for (const [key, entry] of this.lruEntries) {
+      if (this.totalCachedBytes <= this.maxCacheBytes) {
+        break;
+      }
+      if ((this.pinnedKeys.get(key) ?? 0) > 0) {
+        continue;
+      }
+      this.removeEntryFromIndex(key);
+      candidates.push(entry);
+    }
+
+    await Promise.all(
+      candidates.map((entry) =>
+        rm(entry.filePath, { force: true }).catch(() => undefined),
+      ),
+    );
+  }
+
+  private async tryReadCacheHit(
+    cacheKey: string,
+  ): Promise<MixEpisodeAudioResult | null> {
+    const existing = this.lruEntries.get(cacheKey);
+    if (!existing) {
+      return null;
+    }
+    const st = await stat(existing.filePath).catch(() => null);
+    if (st === null || !st.isFile() || st.size <= 0) {
+      if (this.lruEntries.get(cacheKey) === existing) {
+        this.removeEntryFromIndex(cacheKey);
+      }
+      return null;
+    }
+
+    const current = this.lruEntries.get(cacheKey);
+    if (current) {
+      this.touchEntry(current);
+      const now = new Date();
+      await utimes(existing.filePath, now, now).catch(() => undefined);
+    }
+    return {
+      filePath: existing.filePath,
+      passthrough: false,
+      cacheHit: true,
+      cacheKey,
+      sizeBytes: st.size,
+    };
+  }
+
+  private async resolveAmbientPath(ambient: AmbientTrackId): Promise<string> {
+    let candidates: string[];
+    if (this.resolveAmbientTrackPathFn !== null) {
+      const resolved = await this.resolveAmbientTrackPathFn(ambient);
+      candidates = [path.resolve(resolved)];
+    } else if (this.ambientDir !== null) {
+      candidates = [
+        path.join(this.ambientDir, `${ambient}.mp3`),
+        path.join(this.ambientDir, `${ambient}.m4a`),
+      ];
+    } else {
+      throw new AudioMixerError(
+        "AMBIENT_NOT_FOUND",
+        `No ambientDir or resolveAmbientTrackPath configured for ambient=${ambient}`,
+      );
+    }
+
+    for (const candidate of candidates) {
+      if (candidate.toLowerCase().endsWith(".ogg")) {
+        throw new AudioMixerError(
+          "FORBIDDEN_AMBIENT_FORMAT",
+          `Ambient asset format .ogg is strictly prohibited: ${candidate}`,
+        );
+      }
+      const st = await stat(candidate).catch(() => null);
+      if (st !== null && st.isFile() && st.size > 0) {
+        return candidate;
+      }
+    }
+
+    throw new AudioMixerError(
+      "AMBIENT_NOT_FOUND",
+      `Ambient audio loop not found for ${ambient} (checked: ${candidates.join(", ")})`,
+    );
+  }
+
+  private async renderWithFfmpeg(job: MixRenderJobParams): Promise<void> {
+    try {
+      const voiceDurationSec = await probeAudioDurationSec(
+        this.ffprobeBinary,
+        job.voiceMp3Path,
+        job.timeoutMs,
+        job.signal,
+      );
+
+      const fadeDurationSec =
+        this.tailFadeSec > 0
+          ? Math.min(
+              this.tailFadeSec,
+              Math.max(0.05, voiceDurationSec * 0.5),
+            )
+          : 0;
+      const fadeStartSec = Math.max(0, voiceDurationSec - fadeDurationSec);
+
+      const fadeChain =
+        fadeDurationSec > 0
+          ? `,afade=t=out:st=${fadeStartSec.toFixed(4)}:d=${fadeDurationSec.toFixed(4)}`
+          : "";
+
+      const filterComplex =
+        `[0:a]aformat=sample_rates=44100:channel_layouts=stereo[vox];` +
+        `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,` +
+        `volume=${job.linearGain.toFixed(2)},` +
+        `atrim=0:${voiceDurationSec.toFixed(4)},asetpts=PTS-STARTPTS[amb];` +
+        `[vox][amb]amix=inputs=2:duration=first:dropout_transition=0:normalize=false` +
+        `${fadeChain},alimiter=limit=-1.5dB:level=false[out]`;
+
+      await runSubprocess(
+        this.ffmpegBinary,
+        [
+          "-nostdin",
+          "-hide_banner",
+          "-y",
+          "-i",
+          job.voiceMp3Path,
+          "-stream_loop",
+          "-1",
+          "-i",
+          job.ambientTrackPath,
+          "-filter_complex",
+          filterComplex,
+          "-map",
+          "[out]",
+          "-vn",
+          "-sn",
+          "-dn",
+          "-ac",
+          "2",
+          "-ar",
+          "44100",
+          "-c:a",
+          "libmp3lame",
+          "-b:a",
+          "96k",
+          "-write_xing",
+          "1",
+          job.outputTempMp3Path,
+        ],
+        {
+          timeoutMs: job.timeoutMs,
+          signal: job.signal,
+        },
+      );
+    } catch (error) {
+      if (error instanceof AudioMixerError) {
+        throw error;
+      }
+      const message =
+        error instanceof FfmpegMasterError || error instanceof Error
+          ? error.message
+          : String(error);
+      throw new AudioMixerError(
+        "MIX_RENDER_FAILED",
+        `Failed to mix episode=${job.episodeId} ambient=${job.ambient} gainStep=${job.gainStep}: ${message}`,
+        { cause: error },
+      );
+    }
+  }
+
+  async mix(request: MixEpisodeAudioRequest): Promise<MixEpisodeAudioResult> {
+    const selection = validateMixSelection({
+      episodeId: request.episodeId,
+      ambient: request.ambient,
+      gainStep: request.gainStep,
+    });
+
+    const voiceStat = await stat(request.voiceMp3Path).catch(
+      (cause: unknown) => {
+        throw new AudioMixerError(
+          "VOICE_NOT_FOUND",
+          `Voice MP3 file does not exist: ${request.voiceMp3Path}`,
+          { cause },
+        );
+      },
+    );
+    if (!voiceStat.isFile() || voiceStat.size <= 0) {
+      throw new AudioMixerError(
+        "VOICE_NOT_FOUND",
+        `Voice MP3 file is empty or not a regular file: ${request.voiceMp3Path}`,
+      );
+    }
+
+    // Fast path: zero re-encoding when ambient is disabled or gainStep is 0
+    if (selection.ambient === "none" || selection.gainStep === 0) {
+      return {
+        filePath: request.voiceMp3Path,
+        passthrough: true,
+        cacheHit: false,
+        cacheKey: null,
+        sizeBytes: voiceStat.size,
+      };
+    }
+
+    await this.ensureInitialized();
+
+    const ambientTrack: AmbientTrackId = selection.ambient;
+    const nonZeroGain: Exclude<GainStep, 0> = selection.gainStep;
+    const cacheKey = buildCacheKey(
+      selection.episodeId,
+      ambientTrack,
+      nonZeroGain,
+    );
+
+    if (request.signal?.aborted) {
+      throw new AudioMixerError(
+        "MIX_RENDER_FAILED",
+        `Mix request aborted before start for episode=${selection.episodeId}`,
+      );
+    }
+
+    const hit = await this.tryReadCacheHit(cacheKey);
+    if (hit !== null) {
+      return hit;
+    }
+
+    // Single-flight coalescing: concurrent identical requests await the exact same job,
+    // while isolating individual caller aborts so one cancelled caller never kills siblings.
+    let flight = this.inFlight.get(cacheKey);
+    if (flight === undefined) {
+      const controller = new AbortController();
+      const jobPromise = this.runCoalescedMixJob({
+        cacheKey,
+        episodeId: selection.episodeId,
+        voiceMp3Path: request.voiceMp3Path,
+        ambient: ambientTrack,
+        gainStep: nonZeroGain,
+        timeoutMs: request.timeoutMs ?? this.timeoutMs,
+        signal: controller.signal,
+      });
+      const createdFlight: InFlightMixState = {
+        promise: jobPromise,
+        controller,
+        waiters: 0,
+      };
+      this.inFlight.set(cacheKey, createdFlight);
+      void jobPromise
+        .finally(() => {
+          if (this.inFlight.get(cacheKey) === createdFlight) {
+            this.inFlight.delete(cacheKey);
+          }
+        })
+        .catch(() => undefined);
+      flight = createdFlight;
+    }
+
+    return this.awaitInFlightWithCallerSignal(
+      flight,
+      selection.episodeId,
+      request.signal,
+    );
+  }
+
+  private async awaitInFlightWithCallerSignal(
+    flight: InFlightMixState,
+    episodeId: string,
+    callerSignal?: AbortSignal,
+  ): Promise<MixEpisodeAudioResult> {
+    flight.waiters += 1;
+    if (!callerSignal) {
+      try {
+        return await flight.promise;
+      } finally {
+        flight.waiters -= 1;
+      }
+    }
+
+    let settled = false;
+    return new Promise<MixEpisodeAudioResult>((resolve, reject) => {
+      const onCallerAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        flight.waiters -= 1;
+        if (flight.waiters <= 0) {
+          flight.controller.abort();
+        }
+        reject(
+          new AudioMixerError(
+            "MIX_RENDER_FAILED",
+            `Mix request aborted for episode=${episodeId}`,
+          ),
+        );
+      };
+
+      if (callerSignal.aborted) {
+        onCallerAbort();
+        return;
+      }
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+
+      flight.promise.then(
+        (result) => {
+          if (settled) return;
+          settled = true;
+          callerSignal.removeEventListener("abort", onCallerAbort);
+          flight.waiters -= 1;
+          resolve(result);
+        },
+        (error: unknown) => {
+          if (settled) return;
+          settled = true;
+          callerSignal.removeEventListener("abort", onCallerAbort);
+          flight.waiters -= 1;
+          reject(error);
+        },
+      );
+    });
+  }
+
+  private async runCoalescedMixJob(params: {
+    readonly cacheKey: string;
+    readonly episodeId: string;
+    readonly voiceMp3Path: string;
+    readonly ambient: AmbientTrackId;
+    readonly gainStep: Exclude<GainStep, 0>;
+    readonly timeoutMs: number;
+    readonly signal?: AbortSignal;
+  }): Promise<MixEpisodeAudioResult> {
+    const ambientTrackPath = await this.resolveAmbientPath(params.ambient);
+    const targetMp3Path = path.join(this.cacheDir, `${params.cacheKey}.mp3`);
+    if (path.dirname(targetMp3Path) !== this.cacheDir) {
+      throw new AudioMixerError(
+        "INVALID_EPISODE_ID",
+        `Unsafe cache target path for episodeId=${params.episodeId}`,
+      );
+    }
+
+    const releaseSemaphore = await this.semaphore.acquire();
+    this.pinKey(params.cacheKey);
+    const tempMp3Path = path.join(
+      this.cacheDir,
+      `.${params.cacheKey}.${randomUUID()}.tmp.mp3`,
+    );
+
+    try {
+      const doubleCheckedHit = await this.tryReadCacheHit(params.cacheKey);
+      if (doubleCheckedHit !== null) {
+        return doubleCheckedHit;
+      }
+
+      await this.renderMixExecutor({
+        episodeId: params.episodeId,
+        voiceMp3Path: params.voiceMp3Path,
+        ambient: params.ambient,
+        ambientTrackPath,
+        gainStep: params.gainStep,
+        linearGain: gainStepToLinear(params.gainStep),
+        outputTempMp3Path: tempMp3Path,
+        timeoutMs: params.timeoutMs,
+        signal: params.signal,
+      });
+
+      const outStat = await stat(tempMp3Path).catch((cause: unknown) => {
+        throw new AudioMixerError(
+          "MIX_RENDER_FAILED",
+          `Mixed temporary MP3 missing after render: ${tempMp3Path}`,
+          { cause },
+        );
+      });
+      if (!outStat.isFile() || outStat.size <= 0) {
+        throw new AudioMixerError(
+          "MIX_RENDER_FAILED",
+          "Mixed MP3 output is empty",
+        );
+      }
+
+      await rename(tempMp3Path, targetMp3Path);
+
+      this.removeEntryFromIndex(params.cacheKey);
+      const entry: CachedMixEntry = {
+        key: params.cacheKey,
+        episodeId: params.episodeId,
+        filePath: targetMp3Path,
+        sizeBytes: outStat.size,
+      };
+      this.lruEntries.set(params.cacheKey, entry);
+      this.totalCachedBytes += entry.sizeBytes;
+
+      await this.evictIfNeeded();
+
+      return {
+        filePath: targetMp3Path,
+        passthrough: false,
+        cacheHit: false,
+        cacheKey: params.cacheKey,
+        sizeBytes: outStat.size,
+      };
+    } finally {
+      await rm(tempMp3Path, { force: true }).catch(() => undefined);
+      this.unpinKey(params.cacheKey);
+      releaseSemaphore();
+    }
+  }
+
+  /**
+   * Removes all cached mixes belonging to an episode (for TTL cleanup).
+   */
+  async invalidateEpisode(episodeId: string): Promise<number> {
+    if (!SAFE_EPISODE_ID_PATTERN.test(episodeId)) {
+      throw new AudioMixerError(
+        "INVALID_EPISODE_ID",
+        `Invalid episodeId: ${JSON.stringify(episodeId)}`,
+      );
+    }
+    await this.ensureInitialized();
+    const toDelete: CachedMixEntry[] = [];
+    for (const [key, entry] of this.lruEntries) {
+      if (entry.episodeId === episodeId && (this.pinnedKeys.get(key) ?? 0) === 0) {
+        this.removeEntryFromIndex(key);
+        toDelete.push(entry);
+      }
+    }
+    await Promise.all(
+      toDelete.map((entry) =>
+        rm(entry.filePath, { force: true }).catch(() => undefined),
+      ),
+    );
+    return toDelete.length;
+  }
+}
