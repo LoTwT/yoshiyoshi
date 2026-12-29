@@ -278,6 +278,7 @@ function App(): JSX.Element {
 
   let pollTimer: number | undefined = undefined;
   let pollGenerationSeq = 0;
+  let libraryNeedsAuthRefresh = false;
 
   const stopPolling = () => {
     pollGenerationSeq += 1;
@@ -286,6 +287,40 @@ function App(): JSX.Element {
       pollTimer = undefined;
     }
     pollingActive.set(false);
+  };
+
+  /**
+   * Evicts any loaded `PlaybackAdapter` episode or polling `activeGeneration`
+   * whose visibility is `"private"` and which is no longer present in the
+   * current caller's visible `episodes()` list (or immediately upon token clear).
+   */
+  const purgeUnlistedPrivateSessionState = (options?: {
+    readonly forceClearActiveGeneration?: boolean;
+    readonly forceClearAllPrivate?: boolean;
+  }) => {
+    const forceAll = Boolean(options?.forceClearAllPrivate);
+    const forceGen = forceAll || Boolean(options?.forceClearActiveGeneration);
+    const visibleIds = new Set(episodes().map((item) => item.id));
+
+    const loadedEp = adapter.episode();
+    if (
+      loadedEp !== null &&
+      loadedEp.visibility === "private" &&
+      (forceAll || !visibleIds.has(loadedEp.id))
+    ) {
+      adapter.clearEpisode();
+      exportFeedback.set(null);
+    }
+
+    const currentGen = activeGeneration();
+    if (
+      currentGen !== null &&
+      currentGen.visibility === "private" &&
+      (forceGen || !visibleIds.has(currentGen.id))
+    ) {
+      stopPolling();
+      activeGeneration.set(null);
+    }
   };
 
   cleanup(() => {
@@ -345,6 +380,7 @@ function App(): JSX.Element {
   };
 
   const refreshEpisodes = async () => {
+    libraryNeedsAuthRefresh = false;
     libraryLoading.set(true);
     libraryError.set(null);
     libraryNotice.set(null);
@@ -358,6 +394,7 @@ function App(): JSX.Element {
           serverBadge.set("online");
         }
       });
+      purgeUnlistedPrivateSessionState();
     } catch (err) {
       const isOffline = err instanceof YoshiApiError && err.kind === "offline";
       batch(() => {
@@ -711,6 +748,14 @@ function App(): JSX.Element {
       authMe.set(me);
       serverBadge.set("online");
       await refreshEpisodes();
+      if (libraryError() !== null || !me.authenticated) {
+        episodes.update((list) =>
+          list.filter((ep) => ep.visibility !== "private"),
+        );
+        purgeUnlistedPrivateSessionState({ forceClearAllPrivate: true });
+      } else {
+        purgeUnlistedPrivateSessionState();
+      }
 
       if (me.authenticated) {
         const labelPart = me.label ? ` (${me.label})` : "";
@@ -726,6 +771,16 @@ function App(): JSX.Element {
         );
       }
     } catch (err) {
+      if (
+        err instanceof YoshiApiError &&
+        (err.status === 401 || err.status === 403)
+      ) {
+        authMe.set(null);
+        episodes.update((list) =>
+          list.filter((ep) => ep.visibility !== "private"),
+        );
+        purgeUnlistedPrivateSessionState({ forceClearAllPrivate: true });
+      }
       settingsError.set(
         describeApiError(
           err,
@@ -746,13 +801,25 @@ function App(): JSX.Element {
     try {
       devToken.set("");
       await persistPreferencePatch({ devToken: "" });
+      let nextAuthenticated = false;
       try {
         const me = await api.getMe({ devToken: "" });
         authMe.set(me);
+        nextAuthenticated = me.authenticated;
       } catch {
         authMe.set(null);
       }
       await refreshEpisodes();
+      if (libraryError() !== null || !nextAuthenticated) {
+        episodes.update((list) =>
+          list.filter((ep) => ep.visibility !== "private"),
+        );
+        purgeUnlistedPrivateSessionState({ forceClearAllPrivate: true });
+      } else {
+        purgeUnlistedPrivateSessionState({
+          forceClearActiveGeneration: true,
+        });
+      }
       settingsFeedback.set("招待コードをクリアしました。");
     } finally {
       settingsBusy.set(false);
@@ -871,7 +938,13 @@ function App(): JSX.Element {
             role="tab"
             testID="nav-tab-library"
             accessibilityState={{ selected: activeTab() === "library" }}
-            onPress={() => activeTab.set("library")}
+            onPress={() => {
+              activeTab.set("library");
+              if (libraryNeedsAuthRefresh) {
+                void refreshEpisodes();
+                void refreshAuthMeQuietly();
+              }
+            }}
             class={`flex-1 flex-row items-center justify-center gap-1 rounded-lg py-2 px-1.5 ${
               activeTab() === "library" ? "bg-primary" : "bg-transparent"
             }`}
@@ -1804,8 +1877,19 @@ function App(): JSX.Element {
                     value={devToken()}
                     placeholder="招待コード（ローカル開発 127.0.0.1 では空欄可）"
                     onChange={(e) => {
+                      const prevTrimmed = devToken().trim();
+                      const nextTrimmed = e.value.trim();
                       devToken.set(e.value);
                       void persistPreferencePatch({ devToken: e.value });
+                      if (nextTrimmed !== prevTrimmed) {
+                        libraryNeedsAuthRefresh = true;
+                        episodes.update((list) =>
+                          list.filter((ep) => ep.visibility !== "private"),
+                        );
+                        purgeUnlistedPrivateSessionState({
+                          forceClearAllPrivate: true,
+                        });
+                      }
                     }}
                     class="rounded-xl border border-border bg-input px-3.5 py-2 text-xs text-foreground placeholder:text-muted-foreground"
                   />

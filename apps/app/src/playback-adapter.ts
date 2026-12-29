@@ -243,6 +243,7 @@ export class PlaybackAdapter {
   private pausedRemainingMs: number | null = null;
   private timerHandle: number | undefined = undefined;
   private generationCounter = 0;
+  private episodeLoadSeq = 0;
   private disposed = false;
 
   constructor(options: PlaybackAdapterOptions = {}) {
@@ -452,6 +453,7 @@ export class PlaybackAdapter {
       readonly gainStep?: GainStep;
     },
   ): void {
+    this.episodeLoadSeq += 1;
     this.generationCounter += 1;
     this.stopTimerTick();
     this.disposeAllPlayers();
@@ -501,6 +503,7 @@ export class PlaybackAdapter {
   }
 
   clearEpisode(): void {
+    this.episodeLoadSeq += 1;
     this.generationCounter += 1;
     this.stopTimerTick();
     this.disposeAllPlayers();
@@ -1269,6 +1272,7 @@ export class PlaybackAdapter {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.episodeLoadSeq += 1;
     this.generationCounter += 1;
     this.stopTimerTick();
     this.disposeAllPlayers();
@@ -1458,11 +1462,18 @@ export class PlaybackAdapter {
     const episode = this.episodeSig();
     if (!episode) return;
 
+    const myLoadSeq = this.episodeLoadSeq;
     this.urlRenewalAttempts += 1;
     this.urlRenewalInFlight = true;
     const resumeSec = this.currentTimeSecSig();
     this.urlRenewalBaselineSec = resumeSec;
     const gen = ++this.generationCounter;
+
+    const rollbackAttemptIfSameEpisode = (): void => {
+      if (!this.disposed && myLoadSeq === this.episodeLoadSeq) {
+        this.urlRenewalAttempts = Math.max(0, this.urlRenewalAttempts - 1);
+      }
+    };
 
     batch(() => {
       this.bufferingSig.set(true);
@@ -1477,8 +1488,12 @@ export class PlaybackAdapter {
       this.disposeVoicePlayer();
       try {
         const refreshed = await this.renewVoiceEpisode!(episode.id);
-        if (this.disposed || gen !== this.generationCounter) {
-          this.urlRenewalAttempts = Math.max(0, this.urlRenewalAttempts - 1);
+        if (
+          this.disposed ||
+          myLoadSeq !== this.episodeLoadSeq ||
+          gen !== this.generationCounter
+        ) {
+          rollbackAttemptIfSameEpisode();
           return;
         }
         this.episodeSig.set(refreshed);
@@ -1495,7 +1510,11 @@ export class PlaybackAdapter {
           } catch {}
         }
         await this.voicePlayer.play();
-        if (this.disposed || gen !== this.generationCounter) {
+        if (
+          this.disposed ||
+          myLoadSeq !== this.episodeLoadSeq ||
+          gen !== this.generationCounter
+        ) {
           return;
         }
         batch(() => {
@@ -1507,11 +1526,17 @@ export class PlaybackAdapter {
         });
         this.syncMediaSession("playing");
       } catch {
-        if (!this.disposed && gen === this.generationCounter) {
+        if (
+          !this.disposed &&
+          myLoadSeq === this.episodeLoadSeq &&
+          gen === this.generationCounter
+        ) {
           this.handlePlayerError(triggerError);
         }
       } finally {
-        this.urlRenewalInFlight = false;
+        if (myLoadSeq === this.episodeLoadSeq) {
+          this.urlRenewalInFlight = false;
+        }
       }
       return;
     }
@@ -1534,7 +1559,12 @@ export class PlaybackAdapter {
         });
       } else {
         const refreshed = await this.renewVoiceEpisode!(episode.id);
-        if (this.disposed || gen !== this.generationCounter) {
+        if (
+          this.disposed ||
+          myLoadSeq !== this.episodeLoadSeq ||
+          gen !== this.generationCounter
+        ) {
+          rollbackAttemptIfSameEpisode();
           return;
         }
         targetEpisode = refreshed;
@@ -1543,8 +1573,12 @@ export class PlaybackAdapter {
         freshSrc = buildMixEpisodeUrl(refreshed.id, mixQuery, this.baseUrl);
       }
 
-      if (this.disposed || gen !== this.generationCounter) {
-        this.urlRenewalAttempts = Math.max(0, this.urlRenewalAttempts - 1);
+      if (
+        this.disposed ||
+        myLoadSeq !== this.episodeLoadSeq ||
+        gen !== this.generationCounter
+      ) {
+        rollbackAttemptIfSameEpisode();
         return;
       }
 
@@ -1557,8 +1591,11 @@ export class PlaybackAdapter {
         } catch {}
       }
       await this.mixPlayer.play();
-      if (this.disposed || gen !== this.generationCounter) {
-        this.urlRenewalAttempts = Math.max(0, this.urlRenewalAttempts - 1);
+      if (
+        this.disposed ||
+        myLoadSeq !== this.episodeLoadSeq ||
+        gen !== this.generationCounter
+      ) {
         return;
       }
       batch(() => {
@@ -1570,11 +1607,17 @@ export class PlaybackAdapter {
       });
       this.syncMediaSession("playing");
     } catch {
-      if (!this.disposed && gen === this.generationCounter) {
+      if (
+        !this.disposed &&
+        myLoadSeq === this.episodeLoadSeq &&
+        gen === this.generationCounter
+      ) {
         this.handlePlayerError(triggerError);
       }
     } finally {
-      this.urlRenewalInFlight = false;
+      if (myLoadSeq === this.episodeLoadSeq) {
+        this.urlRenewalInFlight = false;
+      }
     }
   }
 
@@ -1891,17 +1934,26 @@ export class PlaybackAdapter {
   }
 
   private handlePlayerError(err: AudioErrorInfo): void {
+    this.generationCounter += 1;
     this.stopTimerTick();
-    this.bufferingSig.set(false);
+    this.disposeAllPlayers();
+    this.timerDeadlineMs = null;
+    this.pausedRemainingMs = null;
+    this.pendingVoiceSeekSec = null;
+    this.pendingMixSeekSec = null;
     const label =
       err.code === "not-allowed"
         ? "再生開始には画面上の再生ボタンを押してください (not-allowed)"
         : err.code === "network"
           ? "音声ストリームの取得に失敗しました。サーバー接続をご確認ください"
           : `音声再生エラー (${err.code}): ${err.message}`;
-    this.statusNoticeSig.set(null);
-    this.errorMessageSig.set(label);
-    this.statusSig.set("error");
+    batch(() => {
+      this.bufferingSig.set(false);
+      this.fadeMultiplierSig.set(1);
+      this.statusNoticeSig.set(null);
+      this.errorMessageSig.set(label);
+      this.statusSig.set("error");
+    });
     this.syncMediaSession("paused");
   }
 

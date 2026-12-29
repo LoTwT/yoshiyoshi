@@ -19,6 +19,11 @@ import { inspectSegmentAudio } from "./audio/binaural-dsp.ts";
 import { encodeFloat32WavBuffer } from "./audio/wav.ts";
 import { computeMediaSignatureTtlSec } from "./auth/media-signer.ts";
 import { computeQuotaDayBucket } from "./auth/quota-date.ts";
+import {
+  DEFAULT_AUTH_RATE_LIMIT_MAX_IPS,
+  MAX_AUTH_RATE_LIMIT_KEY_CHARS,
+  SlidingWindowAuthRateLimiter,
+} from "./auth/rate-limiter.ts";
 import { runInviteCli } from "./cli/invite.ts";
 import {
   CURATED_EPISODE_SPECS,
@@ -219,9 +224,11 @@ test("Invite CLI create/list/revoke stores SHA-256 hash only (>=128-bit code) an
     assert.equal(combinedListOutput.includes(created1.inviteCode), false);
     assert.equal(combinedListOutput.includes(storedRow.code_hash), false);
 
-    // Verify invite auth mode + GET /api/me + sliding-window brute-force limiter
+    // Verify invite auth mode + GET /api/me + sliding-window brute-force limiter:
+    // Case A: `YOSHI_TRUST_PROXY=0` (default) strictly ignores spoofed X-Forwarded-For / X-Real-IP
+    // and enforces rate limits solely by normalized `socket.remoteAddress`.
     let clockMs = Date.parse("2026-12-29T12:00:00.000Z");
-    const runtime = createServerRuntime({
+    const untrustedProxyRuntime = createServerRuntime({
       env: {
         YOSHI_AUTH_MODE: "invite",
         YOSHI_SIGNING_SECRET: TEST_SIGNING_SECRET,
@@ -236,8 +243,15 @@ test("Invite CLI create/list/revoke stores SHA-256 hash only (>=128-bit code) an
     });
 
     try {
+      const attackerSocketEnv = {
+        incoming: { socket: { remoteAddress: "::ffff:198.51.100.77" } },
+      };
+      const innocentSocketEnv = {
+        incoming: { socket: { remoteAddress: "198.51.100.88" } },
+      };
+
       // Unauthenticated visitor GET /api/me -> 200 visitor
-      const visitorMe = await runtime.app.request("/api/me");
+      const visitorMe = await untrustedProxyRuntime.app.request("/api/me");
       assert.equal(visitorMe.status, 200);
       const visitorBody = (await visitorMe.json()) as AuthMeResponse;
       assert.equal(isAuthMeResponse(visitorBody), true);
@@ -246,9 +260,13 @@ test("Invite CLI create/list/revoke stores SHA-256 hash only (>=128-bit code) an
       assert.equal(visitorBody.quota, null);
 
       // Valid invite code -> 200 authenticated with 15 min/day quota
-      const authMeRes = await runtime.app.request("/api/me", {
-        headers: { Authorization: `Bearer ${created1.inviteCode}` },
-      });
+      const authMeRes = await untrustedProxyRuntime.app.request(
+        "/api/me",
+        {
+          headers: { Authorization: `Bearer ${created1.inviteCode}` },
+        },
+        innocentSocketEnv,
+      );
       assert.equal(authMeRes.status, 200);
       const authMeBody = (await authMeRes.json()) as AuthMeResponse;
       assert.equal(authMeBody.authenticated, true);
@@ -258,47 +276,179 @@ test("Invite CLI create/list/revoke stores SHA-256 hash only (>=128-bit code) an
       assert.equal(authMeBody.quota?.dailyLimitMinutes, 15);
       assert.equal(authMeBody.quota?.remainingMinutes, 15);
 
-      // 3 invalid Bearer attempts from 203.0.113.9 -> 401, 4th attempt -> 429 with Retry-After
+      // Attacker rotates spoofed X-Forwarded-For & X-Real-IP on every request,
+      // but YOSHI_TRUST_PROXY=0 pins all failures to normalized socket IP 198.51.100.77!
       for (let i = 0; i < 3; i += 1) {
-        const badRes = await runtime.app.request("/api/me", {
-          headers: {
-            Authorization: `Bearer bad-guess-${i}`,
-            "x-forwarded-for": "203.0.113.9",
+        const badRes = await untrustedProxyRuntime.app.request(
+          "/api/me",
+          {
+            headers: {
+              Authorization: `Bearer bad-guess-${i}`,
+              "x-forwarded-for": `1.1.1.${i + 10}`,
+              "x-real-ip": `2.2.2.${i + 10}`,
+            },
           },
-        });
+          attackerSocketEnv,
+        );
         assert.equal(badRes.status, 401);
       }
 
-      const throttledRes = await runtime.app.request("/api/me", {
-        headers: {
-          Authorization: "Bearer bad-guess-4",
-          "x-forwarded-for": "203.0.113.9",
+      const blockedDespiteSpoofedHeader =
+        await untrustedProxyRuntime.app.request(
+          "/api/me",
+          {
+            headers: {
+              Authorization: "Bearer bad-guess-4",
+              "x-forwarded-for": "9.9.9.9",
+              "x-real-ip": "8.8.8.8",
+            },
+          },
+          attackerSocketEnv,
+        );
+      assert.equal(blockedDespiteSpoofedHeader.status, 429);
+      assert.ok(
+        Number(blockedDespiteSpoofedHeader.headers.get("retry-after")) >= 1,
+      );
+
+      // Innocent socket IP is NOT blocked even if it carries X-Forwarded-For matching attacker's IP
+      const innocentRes = await untrustedProxyRuntime.app.request(
+        "/api/me",
+        {
+          headers: {
+            Authorization: `Bearer ${created1.inviteCode}`,
+            "x-forwarded-for": "198.51.100.77",
+          },
         },
-      });
+        innocentSocketEnv,
+      );
+      assert.equal(innocentRes.status, 200);
+    } finally {
+      await untrustedProxyRuntime.close();
+    }
+
+    // Case B: `YOSHI_TRUST_PROXY=1` extracts the rightmost proxy-appended IP from X-Forwarded-For
+    // (or valid X-Real-IP), validates via `isIP`, and falls back to socketAddress on malformed values.
+    const trustedProxyRuntime = createServerRuntime({
+      env: {
+        YOSHI_AUTH_MODE: "invite",
+        YOSHI_SIGNING_SECRET: TEST_SIGNING_SECRET,
+        YOSHI_TRUST_PROXY: "1",
+      },
+      dataDir: tempDir,
+      dbPath,
+      now: () => clockMs,
+      authRateLimiterOptions: {
+        maxFailures: 3,
+        windowMs: 60_000,
+      },
+    });
+
+    try {
+      const proxySocketEnv = {
+        incoming: { socket: { remoteAddress: "127.0.0.1" } },
+      };
+
+      // Attacker injects random spoofed leftmost IPs (`10.20.30.${i}`), while trusted proxy appends `::ffff:203.0.113.9` at rightmost slot
+      for (let i = 0; i < 3; i += 1) {
+        const badRes = await trustedProxyRuntime.app.request(
+          "/api/me",
+          {
+            headers: {
+              Authorization: `Bearer proxy-bad-${i}`,
+              "x-forwarded-for": `10.20.30.${i + 1}, ::ffff:203.0.113.9`,
+            },
+          },
+          proxySocketEnv,
+        );
+        assert.equal(badRes.status, 401);
+      }
+
+      const throttledRes = await trustedProxyRuntime.app.request(
+        "/api/me",
+        {
+          headers: {
+            Authorization: "Bearer proxy-bad-4",
+            "x-forwarded-for": "172.16.99.99, [::ffff:203.0.113.9]",
+          },
+        },
+        proxySocketEnv,
+      );
       assert.equal(throttledRes.status, 429);
       assert.ok(Number(throttledRes.headers.get("retry-after")) >= 1);
 
-      // Different IP is unaffected
-      const otherIpRes = await runtime.app.request("/api/me", {
-        headers: {
-          Authorization: `Bearer ${created1.inviteCode}`,
-          "x-forwarded-for": "198.51.100.2",
+      // Different rightmost client IP behind the same reverse proxy is unaffected
+      const otherIpRes = await trustedProxyRuntime.app.request(
+        "/api/me",
+        {
+          headers: {
+            Authorization: `Bearer ${created1.inviteCode}`,
+            "x-forwarded-for": "203.0.113.9, [2001:db8::42]:8443",
+          },
         },
-      });
+        proxySocketEnv,
+      );
       assert.equal(otherIpRes.status, 200);
+
+      // Malformed rightmost X-Forwarded-For value falls back safely to socketAddress (`127.0.0.1`), not leftmost attacker string
+      const fallbackSocketRes = await trustedProxyRuntime.app.request(
+        "/api/me",
+        {
+          headers: {
+            Authorization: `Bearer ${created1.inviteCode}`,
+            "x-forwarded-for": "203.0.113.9, invalid-host-token",
+          },
+        },
+        proxySocketEnv,
+      );
+      assert.equal(fallbackSocketRes.status, 200);
 
       // Advance clock beyond 60s sliding window -> 203.0.113.9 recovers
       clockMs += 61_000;
-      const recoveredRes = await runtime.app.request("/api/me", {
-        headers: {
-          Authorization: `Bearer ${created1.inviteCode}`,
-          "x-forwarded-for": "203.0.113.9",
+      const recoveredRes = await trustedProxyRuntime.app.request(
+        "/api/me",
+        {
+          headers: {
+            Authorization: `Bearer ${created1.inviteCode}`,
+            "x-forwarded-for": "1.2.3.4, 203.0.113.9",
+          },
         },
-      });
+        proxySocketEnv,
+      );
       assert.equal(recoveredRes.status, 200);
     } finally {
-      await runtime.close();
+      await trustedProxyRuntime.close();
     }
+
+    // Case C: > 4096 distinct IP flood + repeated failures per IP strictly enforce bucket count & array size ceilings
+    const floodLimiter = new SlidingWindowAuthRateLimiter({
+      maxFailures: 3,
+      windowMs: 60_000,
+      now: () => clockMs,
+    });
+    for (let i = 0; i < 5000; i += 1) {
+      const ip = `10.${(i >> 16) & 255}.${(i >> 8) & 255}.${i & 255}`;
+      floodLimiter.recordFailure(ip);
+    }
+    assert.equal(floodLimiter.trackedIpCount, DEFAULT_AUTH_RATE_LIMIT_MAX_IPS);
+    // Oldest 904 IPs (0..903) were evicted; newest IP (4999) is retained
+    assert.equal(floodLimiter.getBucketSize("10.0.0.0"), 0);
+    assert.equal(floodLimiter.getBucketSize("10.0.19.135"), 1);
+
+    // Repeated failures on a single IP (and oversized key) never grow timestamp array past `maxFailures` (3)
+    const oversizedIp = `203.0.113.250-${"x".repeat(400)}`;
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const status = floodLimiter.recordFailure(oversizedIp);
+      assert.equal(status.blocked, attempt >= 3);
+      assert.ok(status.failuresInWindow <= 3);
+    }
+    assert.equal(floodLimiter.getBucketSize(oversizedIp), 3);
+    assert.equal(
+      floodLimiter.getBucketSize(
+        oversizedIp.slice(0, MAX_AUTH_RATE_LIMIT_KEY_CHARS),
+      ),
+      3,
+    );
+    assert.equal(floodLimiter.trackedIpCount, DEFAULT_AUTH_RATE_LIMIT_MAX_IPS);
 
     // Revoke token via CLI and verify immediate rejection
     assert.equal(

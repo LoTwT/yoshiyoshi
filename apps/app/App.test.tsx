@@ -300,6 +300,7 @@ test("Library filters Curated / Mine / Favorites and toggles star favorites via 
 
 test("Settings configures invite Bearer token (<4 KiB Storage), displays /api/me daily quota, handles 401 validation failure, and clears token", async () => {
   const VALID_INVITE = "yoshi_valid_friend_invite_code_12345";
+  const SECOND_INVITE = "yoshi_second_friend_invite_code_67890";
 
   const app = await open("./App.tsx", {
     width: 430,
@@ -339,6 +340,25 @@ test("Settings configures invite Bearer token (<4 KiB Storage), displays /api/me
             } satisfies AuthMeResponse,
           };
         }
+        if (auth === `Bearer ${SECOND_INVITE}`) {
+          return {
+            status: 200,
+            body: {
+              authenticated: true,
+              authMode: "invite",
+              role: "invite",
+              ownerId: "inv_friend_02",
+              label: "友人B",
+              quota: {
+                dayBucket: "2026-12-29",
+                timezone: "Asia/Tokyo",
+                dailyLimitMinutes: 10,
+                usedMinutes: 0,
+                remainingMinutes: 10,
+              },
+            } satisfies AuthMeResponse,
+          };
+        }
         return {
           status: 401,
           body: {
@@ -364,6 +384,14 @@ test("Settings configures invite Bearer token (<4 KiB Storage), displays /api/me
               id: "friend_priv_01",
               visibility: "private",
               title: "友人のプライベート音声",
+            }),
+          );
+        } else if (auth === `Bearer ${SECOND_INVITE}`) {
+          list.unshift(
+            makeEpisode({
+              id: "friend_priv_02",
+              visibility: "private",
+              title: "友人Bの専用ささやき",
             }),
           );
         }
@@ -402,18 +430,47 @@ test("Settings configures invite Bearer token (<4 KiB Storage), displays /api/me
     VALID_INVITE,
   );
 
-  // Switch back to Library -> friend's private episode is now loaded
+  // Switch back to Library -> friend's private episode is now loaded; open it in Player so mini-player-dock mounts
   await app.press("id:nav-tab-library");
   expect(app.shows("id:episode-card-friend_priv_01")).toBe(true);
+  await app.press("id:episode-open-friend_priv_01");
+  expect(app.shows("id:view-player")).toBe(true);
+  expect(app.texts()).toContain("友人のプライベート音声");
 
-  // One-click Clear in Settings removes token and returns to visitor state
+  // Navigate to Settings -> persistent mini-player-dock displays the loaded private episode
   await app.press("id:nav-tab-settings");
+  expect(app.shows("id:mini-player-dock")).toBe(true);
+
+  // Switch to SECOND_INVITE -> previous user's private episode (`friend_priv_01`) is immediately unloaded from Player & mini-player-dock!
+  await app.clear("id:settings-invite-input");
+  await app.type("id:settings-invite-input", SECOND_INVITE);
+  await app.press("id:settings-validate-btn");
+  await app.waitFor("id:settings-auth-feedback");
+  expect(app.shows("id:mini-player-dock")).toBe(false);
+  expect(app.texts()).not.toContain("友人のプライベート音声");
+
+  // Load friend B's own private episode (`friend_priv_02`), return to Settings, and test one-click Clear
+  await app.press("id:nav-tab-library");
+  await app.press("id:episode-open-friend_priv_02");
+  expect(app.texts()).toContain("友人Bの専用ささやき");
+  await app.press("id:nav-tab-settings");
+  expect(app.shows("id:mini-player-dock")).toBe(true);
+
+  // One-click Clear in Settings removes token, returns to visitor state, and unloads `friend_priv_02` from Player & mini-player-dock!
   await app.press("id:settings-clear-token-btn");
   await app.waitUntil(() => {
     const raw = app.storage()[PREFERENCES_STORAGE_KEY];
-    return Boolean(raw && (JSON.parse(raw) as { devToken: string }).devToken === "");
+    return Boolean(
+      raw && (JSON.parse(raw) as { devToken: string }).devToken === "",
+    );
   });
   expect(app.texts()).toContain("招待コードをクリアしました。");
+  expect(app.shows("id:mini-player-dock")).toBe(false);
+  expect(app.texts()).not.toContain("友人Bの専用ささやき");
+
+  await app.press("id:nav-tab-player");
+  expect(app.shows("id:player-empty-card")).toBe(true);
+  expect(app.texts()).not.toContain("友人Bの専用ささやき");
 });
 
 test("Create submits request with options & Bearer token, polls stages until ready, and opens Player", async () => {

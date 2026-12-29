@@ -139,6 +139,54 @@ export function isLoopbackHost(host: string): boolean {
   return false;
 }
 
+/**
+ * Normalizes a socket or proxy header IP candidate:
+ * - Strips surrounding IPv6 brackets (`[::1]` or `[::1]:12345`);
+ * - Strips `::ffff:` IPv4-mapped IPv6 prefix when followed by a valid IPv4 literal;
+ * - Validates strictly via `node:net` `isIP(...) !== 0`, returning `null` on invalid input.
+ */
+export function normalizeClientIpCandidate(
+  rawIp: string | null | undefined,
+): string | null {
+  if (typeof rawIp !== "string") {
+    return null;
+  }
+  let candidate = rawIp.trim();
+  if (candidate.length === 0 || candidate.length > 128) {
+    return null;
+  }
+
+  if (candidate.startsWith("[")) {
+    if (candidate.endsWith("]")) {
+      candidate = candidate.slice(1, -1).trim();
+    } else {
+      const bracketPortIdx = candidate.indexOf("]:");
+      if (bracketPortIdx > 1) {
+        const portPart = candidate.slice(bracketPortIdx + 2);
+        if (/^\d{1,5}$/.test(portPart)) {
+          candidate = candidate.slice(1, bracketPortIdx).trim();
+        }
+      }
+    }
+  }
+
+  if (/^::ffff:/i.test(candidate)) {
+    const mappedIpv4 = candidate.slice(7);
+    if (isIP(mappedIpv4) === 4) {
+      return mappedIpv4;
+    }
+  }
+
+  const version = isIP(candidate);
+  if (version === 4) {
+    return candidate;
+  }
+  if (version === 6) {
+    return candidate.toLowerCase();
+  }
+  return null;
+}
+
 export interface ResolvedServerConfig {
   readonly host: string;
   readonly port: number;
@@ -659,25 +707,37 @@ export function createServerRuntime(
       return options.resolveClientIp(c);
     }
     const envWithIncoming = c.env as
-      | { readonly incoming?: { readonly socket?: { readonly remoteAddress?: string } } }
-      | undefined;
-    const socketAddress = envWithIncoming?.incoming?.socket?.remoteAddress?.trim();
-
-    if (config.trustProxy || !socketAddress) {
-      const xff = c.req.header("x-forwarded-for");
-      if (xff) {
-        const first = xff.split(",", 1)[0]?.trim();
-        if (first) {
-          return first;
+      | {
+          readonly incoming?: {
+            readonly socket?: { readonly remoteAddress?: string };
+          };
         }
-      }
-      const realIp = c.req.header("x-real-ip")?.trim();
-      if (realIp) {
-        return realIp;
+      | undefined;
+    const normalizedSocket =
+      normalizeClientIpCandidate(
+        envWithIncoming?.incoming?.socket?.remoteAddress,
+      ) ?? "unknown";
+
+    if (!config.trustProxy) {
+      return normalizedSocket;
+    }
+
+    const realIp = normalizeClientIpCandidate(c.req.header("x-real-ip"));
+    if (realIp !== null) {
+      return realIp;
+    }
+
+    const xff = c.req.header("x-forwarded-for");
+    if (xff && xff.length <= 2048) {
+      const segments = xff.split(",");
+      const rightmost = segments[segments.length - 1];
+      const trustedProxyAppendedIp = normalizeClientIpCandidate(rightmost);
+      if (trustedProxyAppendedIp !== null) {
+        return trustedProxyAppendedIp;
       }
     }
 
-    return socketAddress || "127.0.0.1";
+    return normalizedSocket;
   };
 
   const resolveCallerAuth = (

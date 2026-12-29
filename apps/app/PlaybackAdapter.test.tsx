@@ -1136,7 +1136,8 @@ test("PlaybackAdapter uses signed /mix-url for private episodes and auto-renews 
   expect(dualAdapter.currentTimeSec()).toBe(84);
   expect(dualAdapter.status()).toBe("playing");
 
-  // Anti-infinite-retry: if renewedVoice immediately fails BEFORE playing forward >= 1s, must NOT call renewVoiceEpisode again!
+  // Anti-infinite-retry: if renewedVoice immediately fails BEFORE playing forward >= 1s, must NOT call renewVoiceEpisode again,
+  // and MUST dispose both renewedVoice AND looping ambientPlayer!
   renewedVoice.emitError({ code: "403", message: "Still 403 Forbidden" });
   await Promise.resolve();
   await Promise.resolve();
@@ -1144,6 +1145,8 @@ test("PlaybackAdapter uses signed /mix-url for private episodes and auto-renews 
   expect(renewCalls).toBe(1);
   expect(dualAdapter.status()).toBe("error");
   expect(dualAdapter.errorMessage()).toContain("403");
+  expect(renewedVoice.disposed).toBe(true);
+  expect(dualPlayers[1]!.disposed).toBe(true); // Secondary looping ambient track is disposed!
   dualAdapter.dispose();
 
   // 2) Single-track /mix mode + exportMixMp3: private episodes request signed URLs via resolveSignedMixUrl and renew once on 403
@@ -1202,4 +1205,115 @@ test("PlaybackAdapter uses signed /mix-url for private episodes and auto-renews 
     "http://127.0.0.1:8787/api/episodes/ep_unit_01/mix?ambient=fireplace&gainStep=60&download=1&exp=1999999999&sig=mix_sig_3",
   ]);
   singleMixAdapter.dispose();
+});
+
+test("PlaybackAdapter disposes ambientPlayer on fatal error and isolates urlRenewalInFlight/urlRenewalAttempts across loadEpisode switches", async () => {
+  // 1) Fatal dual-track error without renewal hook immediately disposes looping ambientPlayer
+  const fatalPlayers: FakeAudioPlayer[] = [];
+  const fatalAdapter = new PlaybackAdapter({
+    initialAmbient: "rain",
+    initialGainStep: 40,
+    createAudioPlayer: (src, opts) => {
+      const p = new FakeAudioPlayer(src, opts);
+      fatalPlayers.push(p);
+      return p;
+    },
+  });
+  fatalAdapter.loadEpisode(SAMPLE_EPISODE);
+  await fatalAdapter.play();
+  expect(fatalPlayers).toHaveLength(2);
+  const fatalVoice = fatalPlayers[0]!;
+  const fatalAmbient = fatalPlayers[1]!;
+
+  fatalVoice.emitError({ code: "network", message: "Connection dropped" });
+  expect(fatalAdapter.status()).toBe("error");
+  expect(fatalVoice.disposed).toBe(true);
+  expect(fatalAmbient.disposed).toBe(true);
+  fatalAdapter.dispose();
+
+  // 2) Switching episodes while ep_A URL renewal is still in-flight must NOT corrupt ep_B's renewal lock or attempt counter
+  const racePlayers: FakeAudioPlayer[] = [];
+  const pendingRenewResolvers = new Map<
+    string,
+    (ep: typeof SAMPLE_EPISODE) => void
+  >();
+  const renewCountByEpisode = new Map<string, number>();
+
+  const raceAdapter = new PlaybackAdapter({
+    initialAmbient: "none",
+    renewVoiceEpisode: (episodeId) => {
+      renewCountByEpisode.set(
+        episodeId,
+        (renewCountByEpisode.get(episodeId) ?? 0) + 1,
+      );
+      return new Promise((resolve) => {
+        pendingRenewResolvers.set(episodeId, resolve);
+      });
+    },
+    createAudioPlayer: (src, opts) => {
+      const p = new FakeAudioPlayer(src, opts);
+      racePlayers.push(p);
+      return p;
+    },
+  });
+
+  const epA = {
+    ...SAMPLE_EPISODE,
+    id: "ep_race_A",
+    audioUrl: "/api/audio/ep_race_A?exp=100&sig=old_a",
+  };
+  const epB = {
+    ...SAMPLE_EPISODE,
+    id: "ep_race_B",
+    title: "エピソードB",
+    audioUrl: "/api/audio/ep_race_B?exp=100&sig=old_b",
+  };
+
+  // Start ep_A and trigger in-flight URL renewal
+  raceAdapter.loadEpisode(epA, { ambient: "none" });
+  await raceAdapter.play();
+  racePlayers[0]!.emitError({ code: "403", message: "ep_A expired" });
+  expect(renewCountByEpisode.get("ep_race_A")).toBe(1);
+  expect(pendingRenewResolvers.has("ep_race_A")).toBe(true);
+
+  // While ep_A renewal is still awaiting network, switch to ep_B, play, and trigger ep_B's own renewal
+  raceAdapter.loadEpisode(epB, { ambient: "none" });
+  await raceAdapter.play();
+  const epBInitialVoice = racePlayers[racePlayers.length - 1]!;
+  epBInitialVoice.emitError({ code: "403", message: "ep_B expired" });
+  expect(renewCountByEpisode.get("ep_race_B")).toBe(1);
+
+  // Now resolve stale ep_A renewal: must NOT overwrite ep_B's episodeSig, urlRenewalInFlight, or urlRenewalAttempts!
+  pendingRenewResolvers.get("ep_race_A")!({
+    ...epA,
+    audioUrl: "/api/audio/ep_race_A?exp=999999&sig=new_a",
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(raceAdapter.episode()?.id).toBe("ep_race_B");
+  // While ep_B renewal is still in flight, a duplicate error event must not spawn a 2nd renewal for ep_B
+  epBInitialVoice.emitError({ code: "403", message: "duplicate while in flight" });
+  expect(renewCountByEpisode.get("ep_race_B")).toBe(1);
+
+  // Resolve ep_B renewal -> ep_B plays with renewed URL, and its 1-attempt cap remains intact (not reset to 0 by ep_A!)
+  pendingRenewResolvers.get("ep_race_B")!({
+    ...epB,
+    audioUrl: "/api/audio/ep_race_B?exp=999999&sig=new_b",
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  const epBRenewedVoice = racePlayers[racePlayers.length - 1]!;
+  expect(epBRenewedVoice.src).toContain("sig=new_b");
+  expect(raceAdapter.status()).toBe("playing");
+
+  // Because ep_A did NOT roll back ep_B's urlRenewalAttempts, an immediate 2nd 403 on ep_B stops cleanly without infinite retry!
+  epBRenewedVoice.emitError({ code: "403", message: "ep_B still 403" });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(renewCountByEpisode.get("ep_race_B")).toBe(1);
+  expect(raceAdapter.status()).toBe("error");
+  raceAdapter.dispose();
 });
