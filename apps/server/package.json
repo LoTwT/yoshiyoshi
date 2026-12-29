@@ -8,7 +8,7 @@
     "check": "tsc --noEmit -p tsconfig.json",
     "dev": "node --watch src/index.ts",
     "start": "node src/index.ts",
-    "test": "node --test src/app.test.ts"
+    "test": "node --test 'src/**/*.test.ts'"
   },
   "dependencies": {
     "@hono/node-server": "^1.19.0",

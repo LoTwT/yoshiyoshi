@@ -1,0 +1,52 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "role": "model",
+        "parts": [
+          {
+            "text": "",
+            "thought": true
+          },
+          {
+            "inlineData": {
+              "mimeType": "audio/wav",
+              "data": "UklGRjwAAABXQVZFZm10IBAAAAABAAEAwF0AAIC7AAACABAAZGF0YQgAAADoAxj80Acw+EMyUEEIAAAA/38AgP9/AIA="
+            }
+          },
+          {
+            "inlineData": {
+              "mimeType": "audio/wav",
+              "data": "UklGRjwAAABXQVZFZm10IBAAAAABAAEAwF0AAIC7AAACABAAZGF0YQgAAAD0AQz+3AUk+kMyUEEIAAAA/38AgP9/AIA="
+            }
+          },
+          {
+            "text": ""
+          }
+        ]
+      },
+      "finishReason": "STOP",
+      "index": 0
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 51,
+    "candidatesTokenCount": 451,
+    "totalTokenCount": 502,
+    "promptTokensDetails": [
+      {
+        "modality": "TEXT",
+        "tokenCount": 51
+      }
+    ],
+    "candidatesTokensDetails": [
+      {
+        "modality": "AUDIO",
+        "tokenCount": 451
+      }
+    ],
+    "serviceTier": "standard"
+  },
+  "modelVersion": "gemini-3.8-flash-tts",
+  "responseId": "resp_sanitized_multipart_02"
+}
