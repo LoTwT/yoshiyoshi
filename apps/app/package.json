@@ -1,0 +1,15 @@
+{
+  "name": "@yoshiyoshi/app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "nsh build --release .",
+    "check": "nsh check .",
+    "package:web": "nsh package --target web .",
+    "test": "nsh test ."
+  },
+  "dependencies": {
+    "@yoshiyoshi/shared": "workspace:*"
+  }
+}

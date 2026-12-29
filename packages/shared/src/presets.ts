@@ -1,0 +1,243 @@
+export const DEFAULT_LOCALE = "ja-JP" as const;
+
+export const PRESET_IDS = [
+  "yoshiyoshi_comfort",
+  "sleep_breathing",
+  "rainy_night_talk",
+  "goodnight_counting",
+] as const;
+export type PresetId = (typeof PRESET_IDS)[number];
+
+export const VOICE_IDS = [
+  "Achernar",
+  "Despina",
+  "Aoede",
+  "Enceladus",
+] as const;
+export type VoiceId = (typeof VOICE_IDS)[number];
+
+export const AMBIENT_TRACK_IDS = [
+  "rain",
+  "fireplace",
+  "night_breeze",
+] as const;
+export type AmbientTrackId = (typeof AMBIENT_TRACK_IDS)[number];
+
+export const AMBIENT_IDS = ["none", ...AMBIENT_TRACK_IDS] as const;
+export type AmbientId = (typeof AMBIENT_IDS)[number];
+
+export const GAIN_STEPS = [0, 20, 40, 60, 80] as const;
+export type GainStep = (typeof GAIN_STEPS)[number];
+export const DEFAULT_GAIN_STEP: GainStep = 40;
+
+export const DURATION_TIERS = [1, 3, 5, 10] as const;
+export type DurationTier = (typeof DURATION_TIERS)[number];
+export const DEFAULT_DURATION_TIER: DurationTier = 3;
+
+export const PLAYBACK_MODES = ["headphones", "speaker"] as const;
+export type PlaybackMode = (typeof PLAYBACK_MODES)[number];
+export const DEFAULT_PLAYBACK_MODE: PlaybackMode = "headphones";
+
+export const SLEEP_TIMER_OPTIONS = [0, 15, 30, 60] as const;
+export type SleepTimerMinutes = (typeof SLEEP_TIMER_OPTIONS)[number];
+export const DEFAULT_SLEEP_TIMER_MINUTES: SleepTimerMinutes = 30;
+
+export const EPISODE_VISIBILITIES = ["public_curated", "private"] as const;
+export type EpisodeVisibility = (typeof EPISODE_VISIBILITIES)[number];
+
+export const EPISODE_STATUSES = [
+  "queued",
+  "planning",
+  "synthesizing",
+  "mastering",
+  "ready",
+  "failed",
+] as const;
+export type EpisodeStatus = (typeof EPISODE_STATUSES)[number];
+
+export const BINAURAL_PAN_BOUNDS: readonly [number, number] = [-0.85, 0.85];
+export const CROSS_EAR_PAN_DELTA_THRESHOLD = 0.6;
+export const CROSS_EAR_MIN_PAUSE_MS = 1500;
+
+export interface PresetMeta {
+  readonly id: PresetId;
+  readonly titleJa: string;
+  readonly labelZh: string;
+  readonly descriptionJa: string;
+  readonly defaultVoice: VoiceId;
+  readonly defaultAmbient: AmbientId;
+  /** Server-locked TTS style directive; never delegated to free-form LLM output. */
+  readonly lockedStyle: string;
+  readonly pauseMinMs: number;
+  readonly pauseMaxMs: number;
+  readonly panBounds: readonly [number, number];
+  readonly crossEarPanDeltaThreshold: number;
+  readonly crossEarMinPauseMs: number;
+}
+
+export interface VoiceMeta {
+  readonly id: VoiceId;
+  readonly name: string;
+  readonly labelJa: string;
+  readonly labelZh: string;
+  readonly toneSummary: string;
+}
+
+export interface AmbientMeta {
+  readonly id: AmbientId;
+  readonly labelJa: string;
+  readonly labelZh: string;
+  readonly hasAudio: boolean;
+  readonly targetLufsRange: readonly [number, number] | null;
+  readonly loopDurationRangeSec: readonly [number, number] | null;
+}
+
+export const PRESETS: readonly PresetMeta[] = [
+  {
+    id: "yoshiyoshi_comfort",
+    titleJa: "よしよし・頭なでなで",
+    labelZh: "摸摸头温柔安抚",
+    descriptionJa: "一日の疲れをそっと包み込む、耳元のやさしい肯定と安らぎのささやき。",
+    defaultVoice: "Achernar",
+    defaultAmbient: "night_breeze",
+    lockedStyle:
+      "Close-mic gentle Japanese whisper ASMR, warm affectionate soothing tone, slow unhurried pace, soft breathy endings, comforting bedtime reassurance",
+    pauseMinMs: 400,
+    pauseMaxMs: 2500,
+    panBounds: BINAURAL_PAN_BOUNDS,
+    crossEarPanDeltaThreshold: CROSS_EAR_PAN_DELTA_THRESHOLD,
+    crossEarMinPauseMs: CROSS_EAR_MIN_PAUSE_MS,
+  },
+  {
+    id: "sleep_breathing",
+    titleJa: "ゆったり呼吸・入眠ガイド",
+    labelZh: "慢速呼吸引导",
+    descriptionJa: "静かなカウントに合わせて呼吸を深め、少しずつ眠りへ沈んでいく誘導。",
+    defaultVoice: "Aoede",
+    defaultAmbient: "none",
+    lockedStyle:
+      "Close-mic calm Japanese whisper ASMR, ultra-slow steady meditative pace, tranquil breath-guided cadence, hushed bedtime relaxation",
+    pauseMinMs: 400,
+    pauseMaxMs: 6000,
+    panBounds: BINAURAL_PAN_BOUNDS,
+    crossEarPanDeltaThreshold: CROSS_EAR_PAN_DELTA_THRESHOLD,
+    crossEarMinPauseMs: CROSS_EAR_MIN_PAUSE_MS,
+  },
+  {
+    id: "rainy_night_talk",
+    titleJa: "雨の夜のささやき",
+    labelZh: "雨夜耳畔低语",
+    descriptionJa: "窓の外の雨音を聴きながら、静かな部屋で交わす穏やかなおやすみ前の会話。",
+    defaultVoice: "Despina",
+    defaultAmbient: "rain",
+    lockedStyle:
+      "Close-mic intimate Japanese whisper ASMR, quiet cozy rainy-night bedside murmur, gentle reassuring warmth, soft falling intonation",
+    pauseMinMs: 400,
+    pauseMaxMs: 2500,
+    panBounds: BINAURAL_PAN_BOUNDS,
+    crossEarPanDeltaThreshold: CROSS_EAR_PAN_DELTA_THRESHOLD,
+    crossEarMinPauseMs: CROSS_EAR_MIN_PAUSE_MS,
+  },
+  {
+    id: "goodnight_counting",
+    titleJa: "おやすみカウント",
+    labelZh: "轻柔数数哄睡",
+    descriptionJa: "だんだんと声が小さく遠くなり、まどろみの中へ溶けていく優しいカウント。",
+    defaultVoice: "Enceladus",
+    defaultAmbient: "fireplace",
+    lockedStyle:
+      "Close-mic drowsy Japanese whisper ASMR, rhythmic slow bedtime counting, progressively softer and sleepier delivery",
+    pauseMinMs: 400,
+    pauseMaxMs: 2500,
+    panBounds: BINAURAL_PAN_BOUNDS,
+    crossEarPanDeltaThreshold: CROSS_EAR_PAN_DELTA_THRESHOLD,
+    crossEarMinPauseMs: CROSS_EAR_MIN_PAUSE_MS,
+  },
+];
+
+export const VOICES: readonly VoiceMeta[] = [
+  {
+    id: "Achernar",
+    name: "Achernar",
+    labelJa: "アケルナル（柔らかい癒やし声）",
+    labelZh: "柔和疗愈音色",
+    toneSummary: "Soft, airy, close-mic affectionate whisper",
+  },
+  {
+    id: "Despina",
+    name: "Despina",
+    labelJa: "デスピナ（澄んだ優しい声）",
+    labelZh: "清澈温柔音色",
+    toneSummary: "Clear, delicate, intimate bedside murmur",
+  },
+  {
+    id: "Aoede",
+    name: "Aoede",
+    labelJa: "アオイデ（落ち着いた包容力）",
+    labelZh: "沉静包容音色",
+    toneSummary: "Calm, composed, slow-breathing reassurance",
+  },
+  {
+    id: "Enceladus",
+    name: "Enceladus",
+    labelJa: "エンケラドス（穏やかな低音）",
+    labelZh: "温润低沉音色",
+    toneSummary: "Mellow, steady, low-register soothing whisper",
+  },
+];
+
+export const AMBIENTS: readonly AmbientMeta[] = [
+  {
+    id: "none",
+    labelJa: "なし（声のみ）",
+    labelZh: "无底噪",
+    hasAudio: false,
+    targetLufsRange: null,
+    loopDurationRangeSec: null,
+  },
+  {
+    id: "rain",
+    labelJa: "夜の雨音",
+    labelZh: "细雨微声",
+    hasAudio: true,
+    targetLufsRange: [-30, -28],
+    loopDurationRangeSec: [90, 120],
+  },
+  {
+    id: "fireplace",
+    labelJa: "静かな焚き火",
+    labelZh: "壁炉柴火",
+    hasAudio: true,
+    targetLufsRange: [-30, -28],
+    loopDurationRangeSec: [90, 120],
+  },
+  {
+    id: "night_breeze",
+    labelJa: "穏やかな夜風",
+    labelZh: "静夜微风",
+    hasAudio: true,
+    targetLufsRange: [-30, -28],
+    loopDurationRangeSec: [90, 120],
+  },
+];
+
+export const PRESET_MAP: Readonly<Record<PresetId, PresetMeta>> = {
+  yoshiyoshi_comfort: PRESETS[0]!,
+  sleep_breathing: PRESETS[1]!,
+  rainy_night_talk: PRESETS[2]!,
+  goodnight_counting: PRESETS[3]!,
+};
+
+export const VOICE_MAP: Readonly<Record<VoiceId, VoiceMeta>> = {
+  Achernar: VOICES[0]!,
+  Despina: VOICES[1]!,
+  Aoede: VOICES[2]!,
+  Enceladus: VOICES[3]!,
+};
+
+export const AMBIENT_MAP: Readonly<Record<AmbientId, AmbientMeta>> = {
+  none: AMBIENTS[0]!,
+  rain: AMBIENTS[1]!,
+  fireplace: AMBIENTS[2]!,
+  night_breeze: AMBIENTS[3]!,
+};

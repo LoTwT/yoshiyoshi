@@ -1,0 +1,22 @@
+{
+  "name": "yoshiyoshi",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "prepare": "pnpm --filter @yoshiyoshi/shared build",
+    "build": "pnpm --filter @yoshiyoshi/shared build && pnpm --filter @yoshiyoshi/server build && pnpm --filter @yoshiyoshi/app build",
+    "check": "pnpm --filter @yoshiyoshi/shared build && pnpm --filter @yoshiyoshi/shared check && pnpm --filter @yoshiyoshi/server check && pnpm --filter @yoshiyoshi/app check",
+    "test": "pnpm --filter @yoshiyoshi/shared build && pnpm --filter @yoshiyoshi/shared test && pnpm --filter @yoshiyoshi/server test && pnpm --filter @yoshiyoshi/app test",
+    "dev:server": "bash scripts/dev-server.sh",
+    "ambient:dev": "bash scripts/generate-dev-ambient.sh"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}
