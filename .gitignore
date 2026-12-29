@@ -1,0 +1,28 @@
+# Artideck
+.artideck/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies & Build
+node_modules/
+dist/
+build/
+.turbo/
+
+# NSH
+.nsh/
+
+# Local runtime data & generated audio
+data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
