@@ -54,13 +54,22 @@ import {
 import { probeFfmpeg } from "./ffmpeg.ts";
 import { GeminiTtsClient, ScriptPlanner } from "./gemini/index.ts";
 import { serveAudioFileWithRange } from "./http/range-stream.ts";
+import { createStaticWebMiddleware } from "./http/static-web.ts";
 import {
   EpisodeRunner,
   type AudioMasterLike,
   type ScriptPlannerLike,
   type TtsClientLike,
 } from "./pipeline/episode-runner.ts";
-import { LocalAudioStore, type AudioStore } from "./storage/audio-store.ts";
+import {
+  createAudioStore,
+  resolveAudioStoreKind,
+  resolveR2ConfigFromEnv,
+  type AudioStore,
+  type AudioStoreKind,
+  type DownloadedTempAudioFile,
+  type ResolvedR2Config,
+} from "./storage/audio-store.ts";
 import {
   DEFAULT_GLOBAL_CONCURRENCY_LIMIT,
   DEFAULT_USER_CONCURRENCY_LIMIT,
@@ -187,6 +196,69 @@ export function normalizeClientIpCandidate(
   return null;
 }
 
+/**
+ * Extracts the rightmost proxy-appended client IP from `X-Forwarded-For` in O(1)
+ * without arbitrary header-length cutoffs or full-array string splitting.
+ */
+export function extractRightmostForwardedIp(
+  xffHeader: string | null | undefined,
+): string | null {
+  if (typeof xffHeader !== "string" || xffHeader.length === 0) {
+    return null;
+  }
+  const lastCommaIdx = xffHeader.lastIndexOf(",");
+  const rightmostSegment =
+    lastCommaIdx === -1 ? xffHeader : xffHeader.slice(lastCommaIdx + 1);
+  return normalizeClientIpCandidate(rightmostSegment);
+}
+
+function attachStreamCleanup(
+  response: Response,
+  cleanup: () => Promise<void>,
+): Response {
+  if (response.body === null) {
+    void cleanup();
+    return response;
+  }
+  const reader = response.body.getReader();
+  let settled = false;
+  const runCleanupOnce = async (): Promise<void> => {
+    if (settled) return;
+    settled = true;
+    await cleanup().catch(() => undefined);
+  };
+
+  const wrappedBody = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const chunk = await reader.read();
+        if (chunk.done) {
+          await runCleanupOnce();
+          controller.close();
+          return;
+        }
+        controller.enqueue(chunk.value);
+      } catch (err) {
+        await runCleanupOnce();
+        controller.error(err);
+      }
+    },
+    async cancel(reason) {
+      try {
+        await reader.cancel(reason);
+      } finally {
+        await runCleanupOnce();
+      }
+    },
+  });
+
+  return new Response(wrappedBody, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
 export interface ResolvedServerConfig {
   readonly host: string;
   readonly port: number;
@@ -202,6 +274,9 @@ export interface ResolvedServerConfig {
   readonly dataDir: string;
   readonly dbPath: string;
   readonly ambientDir: string;
+  readonly webDir: string | null;
+  readonly audioStoreKind: AudioStoreKind;
+  readonly r2: ResolvedR2Config | null;
   readonly geminiApiKeyConfigured: boolean;
 }
 
@@ -296,6 +371,12 @@ export function resolveServerConfig(
     env.YOSHI_AMBIENT_DIR?.trim() || path.join(dataDir, "ambient"),
   );
 
+  const rawWebDir = env.YOSHI_WEB_DIR?.trim() ?? "";
+  const webDir = rawWebDir.length > 0 ? path.resolve(rawWebDir) : null;
+
+  const audioStoreKind = resolveAudioStoreKind(env.YOSHI_AUDIO_STORE);
+  const r2 = audioStoreKind === "r2" ? resolveR2ConfigFromEnv(env) : null;
+
   return {
     host,
     port: parsedPort,
@@ -311,6 +392,9 @@ export function resolveServerConfig(
     dataDir,
     dbPath,
     ambientDir,
+    webDir,
+    audioStoreKind,
+    r2,
     // Strictly read standard GEMINI_API_KEY only; never hardcode FURIFURI_* fallback.
     geminiApiKeyConfigured: Boolean(env.GEMINI_API_KEY?.trim()),
   };
@@ -349,6 +433,7 @@ export interface ServerAppOptions {
   readonly dataDir?: string;
   readonly dbPath?: string;
   readonly ambientDir?: string;
+  readonly webDir?: string | null;
   readonly repository?: EpisodeRepository;
   readonly audioStore?: AudioStore;
   readonly mixer?: AudioMixer;
@@ -554,7 +639,18 @@ export function createServerRuntime(
   const repository = options.repository ?? new EpisodeRepository(effectiveDbPath);
   const audioStore =
     options.audioStore ??
-    new LocalAudioStore(path.join(effectiveDataDir, "episodes"));
+    createAudioStore({
+      kind: config.audioStoreKind,
+      localDir: path.join(effectiveDataDir, "episodes"),
+      r2: config.r2,
+      now: nowFn,
+    });
+  const effectiveWebDir =
+    options.webDir !== undefined
+      ? options.webDir && options.webDir.trim().length > 0
+        ? path.resolve(options.webDir.trim())
+        : null
+      : config.webDir;
   const mixer =
     options.mixer ??
     new AudioMixer({
@@ -722,19 +818,15 @@ export function createServerRuntime(
       return normalizedSocket;
     }
 
+    const rawXff = c.req.header("x-forwarded-for");
+    if (typeof rawXff === "string" && rawXff.trim().length > 0) {
+      const trustedProxyAppendedIp = extractRightmostForwardedIp(rawXff);
+      return trustedProxyAppendedIp ?? normalizedSocket;
+    }
+
     const realIp = normalizeClientIpCandidate(c.req.header("x-real-ip"));
     if (realIp !== null) {
       return realIp;
-    }
-
-    const xff = c.req.header("x-forwarded-for");
-    if (xff && xff.length <= 2048) {
-      const segments = xff.split(",");
-      const rightmost = segments[segments.length - 1];
-      const trustedProxyAppendedIp = normalizeClientIpCandidate(rightmost);
-      if (trustedProxyAppendedIp !== null) {
-        return trustedProxyAppendedIp;
-      }
     }
 
     return normalizedSocket;
@@ -1417,6 +1509,23 @@ export function createServerRuntime(
       );
     }
 
+    if (typeof audioStore.resolveRedirectUrl === "function") {
+      const method = c.req.method.toUpperCase() === "HEAD" ? "HEAD" : "GET";
+      const redirectUrl = audioStore.resolveRedirectUrl(record.audioKey, {
+        method,
+        visibility: record.visibility,
+      });
+      if (redirectUrl !== null) {
+        const headers = new Headers();
+        headers.set("Location", redirectUrl);
+        headers.set("Cache-Control", "private, no-store");
+        return new Response(null, {
+          status: 302,
+          headers,
+        });
+      }
+    }
+
     const audioInfo = await audioStore.stat(record.audioKey);
     if (!audioInfo) {
       return jsonError(
@@ -1539,20 +1648,42 @@ export function createServerRuntime(
       );
     }
 
-    const voiceInfo = await audioStore.stat(record.audioKey);
-    if (!voiceInfo) {
-      return jsonError(
-        c,
-        404,
-        "AUDIO_NOT_FOUND",
-        `Primary voice MP3 missing for episode: ${id}`,
-      );
-    }
+    let downloadedVoice: DownloadedTempAudioFile | null = null;
+    let deferTempVoiceCleanupToStream = false;
 
     try {
+      let voiceMp3Path: string;
+      if (typeof audioStore.downloadToTempFile === "function") {
+        downloadedVoice = await audioStore.downloadToTempFile(
+          record.audioKey,
+          path.join(effectiveDataDir, "tmp"),
+          c.req.raw.signal,
+        );
+        if (!downloadedVoice) {
+          return jsonError(
+            c,
+            404,
+            "AUDIO_NOT_FOUND",
+            `Primary voice MP3 missing for episode: ${id}`,
+          );
+        }
+        voiceMp3Path = downloadedVoice.filePath;
+      } else {
+        const voiceInfo = await audioStore.stat(record.audioKey);
+        if (!voiceInfo) {
+          return jsonError(
+            c,
+            404,
+            "AUDIO_NOT_FOUND",
+            `Primary voice MP3 missing for episode: ${id}`,
+          );
+        }
+        voiceMp3Path = voiceInfo.filePath;
+      }
+
       const mixed = await mixer.mix({
         episodeId: record.id,
-        voiceMp3Path: voiceInfo.filePath,
+        voiceMp3Path,
         ambient: parsedMix.ambient,
         gainStep: parsedMix.gainStep,
         signal: c.req.raw.signal,
@@ -1588,6 +1719,15 @@ export function createServerRuntime(
           "Mixed MP3 file could not be read",
         );
       }
+
+      if (
+        downloadedVoice !== null &&
+        mixed.passthrough &&
+        response.body !== null
+      ) {
+        deferTempVoiceCleanupToStream = true;
+        return attachStreamCleanup(response, downloadedVoice.cleanup);
+      }
       return response;
     } catch (error) {
       if (error instanceof AudioMixerError) {
@@ -1605,8 +1745,22 @@ export function createServerRuntime(
         "MIX_INTERNAL_ERROR",
         error instanceof Error ? error.message : "Failed to mix episode audio",
       );
+    } finally {
+      if (downloadedVoice !== null && !deferTempVoiceCleanupToStream) {
+        await downloadedVoice.cleanup().catch(() => undefined);
+      }
     }
   });
+
+  if (effectiveWebDir !== null) {
+    app.use(
+      "*",
+      createStaticWebMiddleware({
+        webDir: effectiveWebDir,
+        extraMediaAndConnectOrigins: audioStore.allowedMediaOrigins,
+      }),
+    );
+  }
 
   app.notFound((c) => {
     const body: ApiErrorResponse = {

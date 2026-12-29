@@ -7,7 +7,16 @@ import type {
   AudioProgress,
 } from "nsh";
 import { expect, test } from "nsh/test";
-import { buildVoiceAudioUrl, resolveServerMediaUrl } from "./src/api";
+import {
+  buildAmbientAudioUrl,
+  buildMixEpisodeUrl,
+  buildVoiceAudioUrl,
+  createApiClient,
+  resolveDefaultApiBaseUrl,
+  resolveExternalOpenUrl,
+  resolveRuntimeApiBaseUrl,
+  resolveServerMediaUrl,
+} from "./src/api";
 import {
   PlaybackAdapter,
   type AudioPlayerLike,
@@ -1313,7 +1322,198 @@ test("PlaybackAdapter disposes ambientPlayer on fatal error and isolates urlRene
   epBRenewedVoice.emitError({ code: "403", message: "ep_B still 403" });
   await Promise.resolve();
   await Promise.resolve();
-  expect(renewCountByEpisode.get("ep_race_B")).toBe(1);
+  expect(raceCountByEpisodeGet(renewCountByEpisode, "ep_race_B")).toBe(1);
   expect(raceAdapter.status()).toBe("error");
   raceAdapter.dispose();
+});
+
+function raceCountByEpisodeGet(
+  map: Map<string, number>,
+  key: string,
+): number {
+  return map.get(key) ?? 0;
+}
+
+test("Same-origin relative API mode (baseUrl === '') drives createApiClient, PlaybackAdapter, exportMixMp3 openUrl upgrade, and web/audio-host crossOrigin", async () => {
+  expect(resolveDefaultApiBaseUrl("")).toBe("");
+  expect(resolveDefaultApiBaseUrl("https://yoshi.example.com/")).toBe(
+    "https://yoshi.example.com",
+  );
+
+  // Verify URL builders with same-origin `baseUrl === ""`
+  expect(buildVoiceAudioUrl("ep_same_01", "")).toBe("/api/audio/ep_same_01");
+  expect(
+    buildVoiceAudioUrl(
+      {
+        id: "ep_same_01",
+        audioUrl: "/api/audio/ep_same_01?exp=1900000000&sig=same_sig",
+      },
+      "",
+    ),
+  ).toBe("/api/audio/ep_same_01?exp=1900000000&sig=same_sig");
+  expect(buildAmbientAudioUrl("rain", "")).toBe("/api/ambient/rain");
+  expect(
+    buildMixEpisodeUrl(
+      "ep_same_01",
+      { ambient: "rain", gainStep: 40, download: 1 },
+      "",
+    ),
+  ).toBe("/api/episodes/ep_same_01/mix?ambient=rain&gainStep=40&download=1");
+  expect(resolveServerMediaUrl("//evil.example.com/a.mp3", "")).toBeNull();
+  expect(resolveServerMediaUrl("https://evil.example.com/a.mp3", "")).toBeNull();
+
+  // Verify `createApiClient({ baseUrl: "" })` dispatches clean same-origin `/api/...` paths
+  const seenFetchUrls: string[] = [];
+  const sameOriginClient = createApiClient({
+    baseUrl: "",
+    getDevToken: () => "invite_same_origin",
+    fetchImpl: (async (input: Parameters<typeof fetch>[0]) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      seenFetchUrls.push(url);
+      if (url === "/api/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            service: "yoshiyoshi-server",
+            version: "0.1.0",
+            timestamp: "2026-12-30T00:00:00.000Z",
+            capabilities: {
+              ffmpeg: { available: true, version: "9.1" },
+              geminiApiKeyConfigured: true,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("/api/episodes/ep_same_01/mix-url?")) {
+        return new Response(
+          JSON.stringify({
+            url: "/api/episodes/ep_same_01/mix?ambient=rain&gainStep=40&download=1&exp=1999999999&sig=mix_same",
+            expiresAt: "2033-05-18T03:33:19.000Z",
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ episodes: [] }), { status: 200 });
+    }) as typeof fetch,
+  });
+
+  expect(sameOriginClient.baseUrl).toBe("");
+  const health = await sameOriginClient.getHealth();
+  expect(health.ok).toBe(true);
+  await sameOriginClient.listEpisodes();
+  const mixSigned = await sameOriginClient.getMixUrl("ep_same_01", {
+    ambient: "rain",
+    gainStep: 40,
+    download: 1,
+  });
+  expect(seenFetchUrls).toEqual([
+    "/api/health",
+    "/api/episodes",
+    "/api/episodes/ep_same_01/mix-url?ambient=rain&gainStep=40&download=1",
+  ]);
+
+  // Verify `PlaybackAdapter({ baseUrl: "" })` opens relative `/api/audio/...` & `/api/ambient/...`,
+  // and promotes relative export URL to `https://yoshi.example.com/api/...` when `location.origin` is present
+  const g = globalThis as Record<string, unknown>;
+  const prevLocation = g.location;
+  const prevRuntimeOverride = g.__YOSHI_API_BASE_URL__;
+  g.location = {
+    origin: "https://yoshi.example.com",
+    protocol: "https:",
+  };
+  g.__YOSHI_API_BASE_URL__ = "";
+
+  try {
+    expect(resolveRuntimeApiBaseUrl()).toBe("");
+    expect(resolveExternalOpenUrl(mixSigned.url)).toBe(
+      "https://yoshi.example.com/api/episodes/ep_same_01/mix?ambient=rain&gainStep=40&download=1&exp=1999999999&sig=mix_same",
+    );
+    expect(
+      resolveServerMediaUrl(
+        "https://yoshi.example.com/api/audio/ep_same_01",
+        "",
+      ),
+    ).toBe("https://yoshi.example.com/api/audio/ep_same_01");
+
+    const sameOriginPlayers: FakeAudioPlayer[] = [];
+    const openedExternalUrls: string[] = [];
+    const sameOriginAdapter = new PlaybackAdapter({
+      baseUrl: "",
+      initialAmbient: "rain",
+      initialGainStep: 40,
+      resolveSignedMixUrl: async () => mixSigned.url,
+      openExternalUrl: async (url) => {
+        openedExternalUrls.push(url);
+        return { opened: true };
+      },
+      createAudioPlayer: (src, opts) => {
+        const p = new FakeAudioPlayer(src, opts);
+        sameOriginPlayers.push(p);
+        return p;
+      },
+    });
+
+    sameOriginAdapter.loadEpisode({
+      ...SAMPLE_EPISODE,
+      id: "ep_same_01",
+      audioUrl: "/api/audio/ep_same_01?exp=1999999999&sig=voice_same",
+    });
+    await sameOriginAdapter.play();
+    expect(sameOriginPlayers).toHaveLength(2);
+    expect(sameOriginPlayers[0]!.src).toBe(
+      "/api/audio/ep_same_01?exp=1999999999&sig=voice_same",
+    );
+    expect(sameOriginPlayers[1]!.src).toBe("/api/ambient/rain");
+
+    const exported = await sameOriginAdapter.exportMixMp3();
+    expect(exported?.opened).toBe(true);
+    expect(openedExternalUrls).toEqual([
+      "https://yoshi.example.com/api/episodes/ep_same_01/mix?ambient=rain&gainStep=40&download=1&exp=1999999999&sig=mix_same",
+    ]);
+    sameOriginAdapter.dispose();
+  } finally {
+    if (prevLocation === undefined) delete g.location;
+    else g.location = prevLocation;
+    if (prevRuntimeOverride === undefined) delete g.__YOSHI_API_BASE_URL__;
+    else g.__YOSHI_API_BASE_URL__ = prevRuntimeOverride;
+  }
+
+  // Verify `web/audio-host.js` ALSO sets `crossOrigin = "anonymous"` before `src` on relative `/api/audio/...` paths
+  // (preventing Web Audio GainNode CORS tainting when `/api/audio/:id` responds with 302 redirect to R2!)
+  await withMockBrowserDom(
+    { readOnlyVolume: false, initialContextState: "running" },
+    async ({ createdAudios, ctx }) => {
+      const entries = new Map<number, any>();
+      const mockNshPlayer = {
+        audioState: () => ({ players: entries }),
+        audioContext: () => ctx,
+        hostEvent: () => {},
+        playerElement(entry: any) {
+          if (entry.el) return entry.el;
+          const AudioCtor = (globalThis as any).Audio;
+          const el = (entry.el = new AudioCtor());
+          el.src = entry.src;
+          return el;
+        },
+        playerApply() {},
+      };
+      await createHost(mockNshPlayer);
+      const relEntry = {
+        id: 7,
+        src: "/api/audio/ep_same_01?exp=1999999999&sig=voice_same",
+        settings: { volume: 0.8, rate: 1, loop: false },
+        el: null,
+      };
+      entries.set(7, relEntry);
+      mockNshPlayer.playerElement(relEntry);
+      const created = createdAudios[createdAudios.length - 1]!;
+      expect(created.crossOriginAtSrcAssign).toBe("anonymous");
+    },
+  );
 });

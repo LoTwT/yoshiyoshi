@@ -34,6 +34,7 @@ import {
   buildAmbientAudioUrl,
   buildMixEpisodeUrl,
   buildVoiceAudioUrl,
+  resolveExternalOpenUrl,
   resolveServerMediaUrl,
 } from "./api";
 import {
@@ -1234,11 +1235,12 @@ export class PlaybackAdapter {
   async exportMixMp3(): Promise<ExportMp3Result | null> {
     const episode = this.episodeSig();
     if (!episode) return null;
-    const url = await this.obtainMixUrl(episode, {
+    const rawUrl = await this.obtainMixUrl(episode, {
       ambient: this.ambientSig(),
       gainStep: this.ambientGainStepSig(),
       download: 1,
     });
+    const url = resolveExternalOpenUrl(rawUrl);
     const result = await this.openExternalUrl(url);
     return {
       url,

@@ -51,9 +51,12 @@ import { Input } from "nsh/base";
 import {
   DEFAULT_API_BASE_URL,
   DURATION_WAIT_HINTS,
+  IS_PRODUCTION_BUILD,
   YoshiApiError,
   createApiClient,
   formatEpisodeStageLabel,
+  resolveExternalOpenUrl,
+  resolveRuntimeApiBaseUrl,
 } from "./src/api";
 import { SectionCard, StatusBadge, TactileSlider } from "./src/components";
 import {
@@ -96,7 +99,7 @@ const PIPELINE_STEPS: readonly {
 ];
 
 export async function openEpisodeExportUrl(url: string): Promise<boolean> {
-  const result = await openUrl(url);
+  const result = await openUrl(resolveExternalOpenUrl(url));
   return result.opened;
 }
 
@@ -162,10 +165,19 @@ function formatRoleLabelJa(role: AuthRole): string {
   }
 }
 
-function describeApiError(err: unknown, fallbackJa: string): string {
+function describeApiError(
+  err: unknown,
+  fallbackJa: string,
+  apiBaseUrl: string,
+): string {
   if (err instanceof YoshiApiError) {
     if (err.kind === "offline") {
-      return `ローカルサーバー (${DEFAULT_API_BASE_URL}) に接続できません。サーバー起動後に再試行してください。`;
+      if (!IS_PRODUCTION_BUILD && apiBaseUrl === DEFAULT_API_BASE_URL) {
+        return `ローカルサーバー (${apiBaseUrl}) に接続できません。サーバー起動後に再試行してください。`;
+      }
+      return apiBaseUrl.length > 0
+        ? `サーバー (${apiBaseUrl}) に接続できません。通信環境を確認して再試行してください。`
+        : "サーバーに接続できません。通信環境を確認して再試行してください。";
     }
     if (err.code) {
       return `${err.message} (${err.code})`;
@@ -242,8 +254,12 @@ function App(): JSX.Element {
   const progressTrackWidth = signal(280);
   const exportFeedback = signal<string | null>(null);
 
+  const apiBaseUrl = resolveRuntimeApiBaseUrl();
+  const formatApiError = (err: unknown, fallbackJa: string): string =>
+    describeApiError(err, fallbackJa, apiBaseUrl);
+
   const api = createApiClient({
-    baseUrl: DEFAULT_API_BASE_URL,
+    baseUrl: apiBaseUrl,
     getDevToken: () => devToken(),
   });
 
@@ -260,7 +276,7 @@ function App(): JSX.Element {
   };
 
   const adapter = new PlaybackAdapter({
-    baseUrl: DEFAULT_API_BASE_URL,
+    baseUrl: apiBaseUrl,
     initialAmbient: DEFAULT_USER_PREFERENCES.defaultAmbient,
     initialGainStep: DEFAULT_USER_PREFERENCES.defaultGainStep,
     initialSleepTimerMinutes: DEFAULT_USER_PREFERENCES.sleepTimerMinutes,
@@ -400,7 +416,7 @@ function App(): JSX.Element {
       batch(() => {
         libraryOffline.set(isOffline);
         libraryError.set(
-          describeApiError(err, "エピソード一覧の取得に失敗しました。"),
+          formatApiError(err, "エピソード一覧の取得に失敗しました。"),
         );
         if (isOffline) {
           serverBadge.set("offline");
@@ -439,7 +455,7 @@ function App(): JSX.Element {
       } catch (err) {
         if (mySeq !== pollGenerationSeq) return;
         createError.set(
-          describeApiError(err, "進捗確認中に通信エラーが発生しました。"),
+          formatApiError(err, "進捗確認中に通信エラーが発生しました。"),
         );
         pollingActive.set(false);
         return;
@@ -606,7 +622,7 @@ function App(): JSX.Element {
       }
     } catch (err) {
       createError.set(
-        describeApiError(err, "エピソード作成リクエストに失敗しました。"),
+        formatApiError(err, "エピソード作成リクエストに失敗しました。"),
       );
     } finally {
       submittingCreate.set(false);
@@ -691,7 +707,7 @@ function App(): JSX.Element {
         return;
       }
       libraryNotice.set(
-        describeApiError(err, "お気に入り状態の更新に失敗しました。"),
+        formatApiError(err, "お気に入り状態の更新に失敗しました。"),
       );
     } finally {
       favoritingId.set(null);
@@ -721,7 +737,7 @@ function App(): JSX.Element {
       libraryNotice.set(`「${episode.title}」を削除しました。`);
     } catch (err) {
       libraryNotice.set(
-        describeApiError(err, `「${episode.title}」の削除に失敗しました。`),
+        formatApiError(err, `「${episode.title}」の削除に失敗しました。`),
       );
     } finally {
       deletingId.set(null);
@@ -782,7 +798,7 @@ function App(): JSX.Element {
         purgeUnlistedPrivateSessionState({ forceClearAllPrivate: true });
       }
       settingsError.set(
-        describeApiError(
+        formatApiError(
           err,
           "招待コードの検証に失敗しました。コードをご確認ください。",
         ),
@@ -836,7 +852,7 @@ function App(): JSX.Element {
       serverBadge.set("online");
     } catch (err) {
       settingsError.set(
-        describeApiError(err, "利用枠情報の取得に失敗しました。"),
+        formatApiError(err, "利用枠情報の取得に失敗しました。"),
       );
     } finally {
       settingsBusy.set(false);
@@ -855,7 +871,7 @@ function App(): JSX.Element {
       );
     } catch (err) {
       exportFeedback.set(
-        describeApiError(err, "MP3 書き出しリンクの起動に失敗しました。"),
+        formatApiError(err, "MP3 書き出しリンクの起動に失敗しました。"),
       );
     }
   };

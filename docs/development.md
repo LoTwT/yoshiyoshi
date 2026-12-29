@@ -36,7 +36,7 @@ pnpm install
 | `apps/app` | `@yoshiyoshi/app` | `nsh 0.10.1` 纯 TSX 客户端（macOS / Web / Android），含库（精选/我的/收藏）、哄睡工坊、沉浸播放器与设置页，统一从顶层 `"nsh"` 导入 API |
 | `apps/server` | `@yoshiyoshi/server` | 基于 Hono + Node 26 + `node:sqlite` 的服务端（含 `src/cli/invite.ts` 邀请码管理 CLI），默认仅绑定 `127.0.0.1:8787` |
 | `assets/ambient` | 资产规范 | 环境音底噪母带技术规范与 CC0 1.0 实录素材许可登记（见 `assets/ambient/LICENSES.md`） |
-| `scripts/` | 开发与运维脚本 | 兼容 macOS `/bin/bash` 3.2 的本地服务端启动脚本、确定性测试底噪生成脚本及幂等日语精选库 Seed（`scripts/seed-curated.ts`） |
+| `scripts/` | 开发与运维脚本 | 兼容 macOS `/bin/bash` 3.2 的本地服务端启动脚本、确定性测试底噪生成脚本、幂等日语精选库 Seed（`scripts/seed-curated.ts`）及跨端生产打包脚本（`scripts/package-app.sh`） |
 | `data/` | 本地运行数据 | 已加入 `.gitignore`；存放本地底噪 `data/ambient/`、SQLite 数据库（`episodes` / `invite_tokens` / `usage_ledger` / `favorites`）、主音频与混音 LRU 缓存，严禁提交进 Git |
 
 ---
@@ -57,9 +57,11 @@ pnpm install
 | `YOSHI_DEV_TOKEN` | 无 | 仅回环 `dev` 模式下可选的本地 Bearer 开发令牌；回环下若携带有效 `invite_tokens` 邀请码则始终按该邀请码真实身份与配额运行 |
 | `YOSHI_QUOTA_TIMEZONE` | `Asia/Tokyo` | 原子日配额账本（`usage_ledger.day_bucket` `YYYY-MM-DD`）日切时区 |
 | `YOSHI_DAILY_GLOBAL_MINUTES` | `60` | 服务端全局单日生成分钟数熔断上限（单用户并发上限 `1`、全局并发上限 `2`，邀请码默认单日 `10` 分钟） |
-| `YOSHI_TRUST_PROXY` | `0` | 仅在受信任反向代理后设为 `1`/`true`，供鉴权失败 IP 滑动窗口限流（超限返回 `429`）读取 `X-Forwarded-For` / `X-Real-IP` |
+| `YOSHI_TRUST_PROXY` | `0` | 仅在受信任反向代理后设为 `1`/`true`，供鉴权失败 IP 滑动窗口限流（超限返回 `429`）优先 O(1) 提取 `X-Forwarded-For` 最右端合法 IP（无 `X-Forwarded-For` 时回退 `X-Real-IP` -> Socket IP） |
 | `YOSHI_CORS_ORIGINS` | 本地回环开发源 | 逗号分隔的允许跨域源（或 `*`） |
 | `YOSHI_DATA_DIR` / `YOSHI_DB_PATH` / `YOSHI_AMBIENT_DIR` | `<repo>/data` 下对应路径 | 运行期 SQLite、音频存储与环境音目录覆盖 |
+| `YOSHI_WEB_DIR` | 无（不启用） | 配置为 `nsh package --target web` 产物目录时启用 Hono 同源静态 Web 托管（精确 `application/wasm` MIME 与 WASM CSP） |
+| `YOSHI_AUDIO_STORE` | `local` | 主音频存储后端：`local`（本地磁盘）或 `r2`（Cloudflare R2 AWS SigV4 预签名 `302` 重定向，需配套 `R2_BUCKET`、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY` 及 `R2_ENDPOINT`/`R2_ACCOUNT_ID`，详见 [./release.md](./release.md)） |
 
 - **配额账本与不吞配额保证**：`POST /api/episodes` 在单次 SQLite `BEGIN IMMEDIATE` 事务内原子校验并发与日配额并写入 `usage_ledger (status='reserved')`；任务完成（`ready`）转为 `committed`（删除已生成剧集不会退还当日已消耗配额）；任务失败、安全拦截、优雅停机 `shutdown()` 或启动僵尸自愈（统一标记 `SERVER_RESTARTED`）均原子更新为 `refunded`。
 - **7 天私有集 TTL 与收藏豁免**：私有剧集默认 `expires_at = created_at + 7d`。后台定期清理任务 `cleanupExpiredPrivateEpisodes()` 仅清理过期且**未被所属 `owner_id` 在 `favorites` 表中收藏**的终态私有集（同步删除 SQLite 记录与 `script_json`、音频文件及混音缓存），被主人收藏的私有集与 `public_curated` 精选集永久保留。
@@ -150,7 +152,7 @@ GEMINI_API_KEY="..." pnpm seed:curated -- --live --force
        ]
      }
      ```
-   - **生产发布变体收敛（PR5 打包注入）**：生产构建严禁保留回环地址与 `http` 明文规则，应将 `capabilities.network` 收敛为正式 HTTPS API/音频域名，并将 `capabilities.openUrl.schemes` 收敛为 `["https"]`：
+   - **生产发布变体收敛（`scripts/package-app.sh` 隔离构建注入）**：生产构建通过 `pnpm package:web` / `pnpm package:macos` / `pnpm package:android` 在临时工作目录移除所有回环地址与 `http` 明文规则，将 `capabilities.network.hosts` 收敛为正式 HTTPS API/R2 域名，并将 `capabilities.openUrl.schemes` 收敛为 `["https"]`（详见 [./release.md](./release.md)）：
      ```json
      "openUrl": {
        "schemes": ["https"]

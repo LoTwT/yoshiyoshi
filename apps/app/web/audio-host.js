@@ -158,10 +158,15 @@ function installPlayerGainBridge(player, options = {}) {
 
   player.playerElement = function yoshiPlayerElement(entry) {
     const needsCreate = Boolean(entry && !entry.el);
-    const isHttp = Boolean(entry && /^https?:/i.test(String(entry.src ?? "")));
+    const rawSrc = String(entry?.src ?? "").trim();
+    const isHttpOrRelative = Boolean(
+      entry &&
+        (/^https?:/i.test(rawSrc) ||
+          (rawSrc.startsWith("/") && !rawSrc.startsWith("//"))),
+    );
     const OrigAudio = globalThis.Audio;
 
-    if (needsCreate && isHttp && typeof OrigAudio === "function") {
+    if (needsCreate && isHttpOrRelative && typeof OrigAudio === "function") {
       function CorsEnabledAudio(...args) {
         const audio = new OrigAudio(...args);
         // Must set crossOrigin before NSH assigns `el.src` so Web Audio API
