@@ -119,18 +119,29 @@ interface CachedMixEntry {
 }
 
 interface InFlightMixState {
+  readonly episodeId: string;
   readonly promise: Promise<MixEpisodeAudioResult>;
   readonly controller: AbortController;
   waiters: number;
 }
 
+interface SemaphoreWaiter {
+  readonly grant: () => void;
+}
+
+function toSemaphoreAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException("Aborted", "AbortError");
+}
+
 /**
- * FIFO semaphore bounding concurrent heavy `ffmpeg` mix jobs.
+ * FIFO semaphore bounding concurrent heavy jobs with `AbortSignal` queue cancellation.
  */
 export class AsyncSemaphore {
   readonly capacity: number;
   private active = 0;
-  private readonly queue: Array<() => void> = [];
+  private readonly queue: SemaphoreWaiter[] = [];
 
   constructor(capacity: number) {
     if (!Number.isInteger(capacity) || capacity < 1) {
@@ -150,28 +161,62 @@ export class AsyncSemaphore {
     return this.queue.length;
   }
 
-  acquire(): Promise<() => void> {
-    return new Promise((resolve) => {
-      const grant = (): void => {
-        let released = false;
-        resolve(() => {
-          if (released) return;
-          released = true;
-          const next = this.queue.shift();
-          if (next !== undefined) {
-            next();
-          } else {
-            this.active -= 1;
-          }
-        });
+  private createReleaseCallback(): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = this.queue.shift();
+      if (next !== undefined) {
+        next.grant();
+      } else {
+        this.active -= 1;
+      }
+    };
+  }
+
+  acquire(signal?: AbortSignal): Promise<() => void> {
+    if (signal?.aborted) {
+      return Promise.reject(toSemaphoreAbortError(signal));
+    }
+
+    if (this.active < this.capacity) {
+      this.active += 1;
+      return Promise.resolve(this.createReleaseCallback());
+    }
+
+    return new Promise<() => void>((resolve, reject) => {
+      let settled = false;
+
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        const idx = this.queue.indexOf(waiter);
+        if (idx !== -1) {
+          this.queue.splice(idx, 1);
+        }
+        reject(toSemaphoreAbortError(signal!));
       };
 
-      if (this.active < this.capacity) {
-        this.active += 1;
-        grant();
-      } else {
-        this.queue.push(grant);
-      }
+      const waiter: SemaphoreWaiter = {
+        grant: (): void => {
+          if (settled) {
+            const next = this.queue.shift();
+            if (next !== undefined) {
+              next.grant();
+            } else {
+              this.active -= 1;
+            }
+            return;
+          }
+          settled = true;
+          signal?.removeEventListener("abort", onAbort);
+          resolve(this.createReleaseCallback());
+        },
+      };
+
+      this.queue.push(waiter);
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 }
@@ -303,6 +348,7 @@ export class AudioMixer {
   private readonly lruEntries = new Map<string, CachedMixEntry>();
   private readonly inFlight = new Map<string, InFlightMixState>();
   private readonly pinnedKeys = new Map<string, number>();
+  private readonly unpinWaiters = new Map<string, Array<() => void>>();
   private readonly pendingDeletions = new Map<string, Promise<void>>();
   private totalCachedBytes = 0;
   private initPromise: Promise<void> | null = null;
@@ -410,9 +456,30 @@ export class AudioMixer {
     const next = (this.pinnedKeys.get(key) ?? 0) - 1;
     if (next <= 0) {
       this.pinnedKeys.delete(key);
+      const waiters = this.unpinWaiters.get(key);
+      if (waiters !== undefined) {
+        this.unpinWaiters.delete(key);
+        for (const notify of waiters) {
+          notify();
+        }
+      }
     } else {
       this.pinnedKeys.set(key, next);
     }
+  }
+
+  private waitForUnpinned(key: string): Promise<void> {
+    if ((this.pinnedKeys.get(key) ?? 0) <= 0) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const list = this.unpinWaiters.get(key);
+      if (list !== undefined) {
+        list.push(resolve);
+      } else {
+        this.unpinWaiters.set(key, [resolve]);
+      }
+    });
   }
 
   private touchEntry(entry: CachedMixEntry): void {
@@ -698,6 +765,7 @@ export class AudioMixer {
         signal: controller.signal,
       });
       const createdFlight: InFlightMixState = {
+        episodeId: selection.episodeId,
         promise: jobPromise,
         controller,
         waiters: 0,
@@ -799,7 +867,7 @@ export class AudioMixer {
       );
     }
 
-    const releaseSemaphore = await this.semaphore.acquire();
+    const releaseSemaphore = await this.semaphore.acquire(params.signal);
     this.pinKey(params.cacheKey);
     const tempMp3Path = path.join(
       this.cacheDir,
@@ -810,6 +878,13 @@ export class AudioMixer {
       const pendingDelete = this.pendingDeletions.get(params.cacheKey);
       if (pendingDelete !== undefined) {
         await pendingDelete;
+      }
+
+      if (params.signal?.aborted) {
+        throw new AudioMixerError(
+          "MIX_RENDER_FAILED",
+          `Mix job aborted before render for episode=${params.episodeId}`,
+        );
       }
 
       const doubleCheckedHit = await this.tryReadCacheHit(params.cacheKey);
@@ -850,7 +925,22 @@ export class AudioMixer {
         );
       }
 
+      if (params.signal?.aborted) {
+        throw new AudioMixerError(
+          "MIX_RENDER_FAILED",
+          `Mix job aborted before rename for episode=${params.episodeId}`,
+        );
+      }
+
       await rename(tempMp3Path, targetMp3Path);
+
+      if (params.signal?.aborted) {
+        await rm(targetMp3Path, { force: true }).catch(() => undefined);
+        throw new AudioMixerError(
+          "MIX_RENDER_FAILED",
+          `Mix job aborted after rename for episode=${params.episodeId}`,
+        );
+      }
 
       this.removeEntryFromIndex(params.cacheKey);
       const entry: CachedMixEntry = {
@@ -879,7 +969,8 @@ export class AudioMixer {
   }
 
   /**
-   * Removes all cached mixes belonging to an episode (for TTL cleanup).
+   * Aborts and drains any in-flight mix renders for `episodeId`, then removes all
+   * cached mixes belonging to that episode from index and disk.
    */
   async invalidateEpisode(episodeId: string): Promise<number> {
     if (!SAFE_EPISODE_ID_PATTERN.test(episodeId)) {
@@ -889,15 +980,31 @@ export class AudioMixer {
       );
     }
     await this.ensureInitialized();
+
+    const inFlightToAwait: Array<Promise<MixEpisodeAudioResult>> = [];
+    for (const [key, flight] of this.inFlight) {
+      if (flight.episodeId === episodeId) {
+        flight.controller.abort();
+        this.inFlight.delete(key);
+        inFlightToAwait.push(flight.promise);
+      }
+    }
+    if (inFlightToAwait.length > 0) {
+      await Promise.allSettled(inFlightToAwait);
+    }
+
     const toDelete: CachedMixEntry[] = [];
     for (const [key, entry] of this.lruEntries) {
-      if (entry.episodeId === episodeId && (this.pinnedKeys.get(key) ?? 0) === 0) {
+      if (entry.episodeId === episodeId) {
         this.removeEntryFromIndex(key);
         toDelete.push(entry);
       }
     }
     await Promise.all(
-      toDelete.map((entry) => this.scheduleEntryFileDeletion(entry)),
+      toDelete.map(async (entry) => {
+        await this.waitForUnpinned(entry.key);
+        await this.scheduleEntryFileDeletion(entry);
+      }),
     );
     return toDelete.length;
   }

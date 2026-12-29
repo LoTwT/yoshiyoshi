@@ -8,8 +8,11 @@ import {
   GEMINI_TTS_MODEL,
   GEMINI_V1BETA_BASE_URL,
   GeminiContractError,
+  PROTOBUF_INT32_MAX,
+  PROTOBUF_INT32_MIN,
   TTS_AUDIO_FORMAT,
   TTS_RATE_CONFIG,
+  buildCanonicalWavBuffer,
   buildGeminiAuthHeaders,
   buildScriptPlanRequestBody,
   buildTtsRequestBody,
@@ -106,6 +109,122 @@ test("buildTtsRequestBody enforces single-speaker prebuiltVoiceConfig without sp
         seed: 1.5,
       }),
     RangeError,
+  );
+
+  // Protobuf int32 bounds [-2_147_483_648, 2_147_483_647]
+  assert.equal(
+    buildTtsRequestBody({
+      text: "テスト",
+      voiceName: "Achernar",
+      seed: PROTOBUF_INT32_MIN,
+    }).generationConfig.seed,
+    PROTOBUF_INT32_MIN,
+  );
+  assert.equal(
+    buildTtsRequestBody({
+      text: "テスト",
+      voiceName: "Achernar",
+      seed: PROTOBUF_INT32_MAX,
+    }).generationConfig.seed,
+    PROTOBUF_INT32_MAX,
+  );
+  assert.throws(
+    () =>
+      buildTtsRequestBody({
+        text: "テスト",
+        voiceName: "Achernar",
+        seed: PROTOBUF_INT32_MAX + 1,
+      }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      buildTtsRequestBody({
+        text: "テスト",
+        voiceName: "Achernar",
+        seed: PROTOBUF_INT32_MIN - 1,
+      }),
+    RangeError,
+  );
+});
+
+test("extractTtsAudioParts rejects sampleRate < 1 and finishReason MAX_TOKENS", () => {
+  const zeroRateWav = buildCanonicalWavBuffer(Buffer.alloc(8), 24_000);
+  zeroRateWav.writeUInt32LE(0, 24); // Corrupt sampleRate to 0
+
+  assert.throws(
+    () =>
+      extractTtsAudioParts({
+        candidates: [
+          {
+            content: {
+              role: "model",
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: "audio/wav",
+                    data: zeroRateWav.toString("base64"),
+                  },
+                },
+              ],
+            },
+            finishReason: "STOP",
+          },
+        ],
+      }),
+    (err: unknown) =>
+      err instanceof GeminiContractError && err.code === "INVALID_RESPONSE",
+  );
+
+  assert.throws(
+    () =>
+      extractTtsAudioParts({
+        candidates: [
+          {
+            content: {
+              role: "model",
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: "audio/L16;codec=pcm;rate=0",
+                    data: Buffer.alloc(4).toString("base64"),
+                  },
+                },
+              ],
+            },
+            finishReason: "STOP",
+          },
+        ],
+      }),
+    (err: unknown) =>
+      err instanceof GeminiContractError && err.code === "INVALID_RESPONSE",
+  );
+
+  const validWav = buildCanonicalWavBuffer(Buffer.alloc(8), 24_000);
+  assert.throws(
+    () =>
+      extractTtsAudioParts({
+        candidates: [
+          {
+            content: {
+              role: "model",
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: "audio/wav",
+                    data: validWav.toString("base64"),
+                  },
+                },
+              ],
+            },
+            finishReason: "MAX_TOKENS",
+          },
+        ],
+      }),
+    (err: unknown) =>
+      err instanceof GeminiContractError &&
+      err.code === "INVALID_RESPONSE" &&
+      err.finishReason === "MAX_TOKENS",
   );
 });
 
