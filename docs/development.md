@@ -43,7 +43,8 @@ pnpm install
 
 ## 3. 本地开发启动与密钥边界
 
-- **业务代码单一变量原则**：`apps/server` 业务代码**只读取标准环境变量 `GEMINI_API_KEY`**（可选服务绑定变量 `YOSHI_HOST` 默认 `127.0.0.1`，`YOSHI_PORT` 默认 `8787`），绝不在代码中硬编码 `FURIFURI_*` 回退逻辑，也绝不在日志或响应中输出密钥明文。
+- **业务代码单一变量原则**：`apps/server` 业务代码**只读取标准环境变量 `GEMINI_API_KEY`**（可选服务配置：`YOSHI_HOST` 默认 `127.0.0.1`，`YOSHI_PORT` 默认 `8787`，`YOSHI_DEV_TOKEN` 开发写接口 Bearer 令牌，`YOSHI_CORS_ORIGINS` 逗号分隔允许源，`YOSHI_DATA_DIR` / `YOSHI_DB_PATH` / `YOSHI_AMBIENT_DIR` 运行数据目录覆盖），绝不在代码中硬编码 `FURIFURI_*` 回退逻辑，也绝不在日志或响应中输出密钥明文。
+- **非回环绑定安全基线（Fail-Closed）**：若 `YOSHI_HOST` 配置为非回环地址（非 `127.0.0.1` / `localhost` / `::1`），服务端启动时强制要求配置非空 `YOSHI_DEV_TOKEN`（未配置则直接拒绝启动）；一旦配置了 `YOSHI_DEV_TOKEN`（含回环地址），`POST /api/episodes` 与 `DELETE /api/episodes/:id` 均通过常量时间比对校验 `Authorization: Bearer <token>`。
 - **进程作用域加载 `~/.furifuri.env`**：本地开发通过 `scripts/dev-server.sh` 在子进程作用域静默加载 `~/.furifuri.env`（可通过 `FURIFURI_ENV_FILE` 覆盖路径），在未显式传入 `GEMINI_API_KEY` 时将 `FURIFURI_GEMINI_API_KEY` 映射为 `GEMINI_API_KEY` 并清除 `FURIFURI_GEMINI_API_KEY` 后启动服务：
 
 ```bash

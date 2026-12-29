@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { copyFile, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import {
   AMBIENTS,
@@ -7,12 +10,78 @@ import {
   GAIN_STEPS,
   PLAYBACK_MODES,
   PRESETS,
+  PRESET_MAP,
   SLEEP_TIMER_OPTIONS,
   VOICES,
   isHealthResponse,
   isPresetsResponse,
+  type EpisodeDetail,
+  type EpisodeSummary,
+  type ListEpisodesResponse,
 } from "@yoshiyoshi/shared";
-import { createApp, resolveServerConfig } from "./app.ts";
+import { inspectSegmentAudio } from "./audio/binaural-dsp.ts";
+import { AudioMixer } from "./audio/mixer.ts";
+import { encodeFloat32WavBuffer } from "./audio/wav.ts";
+import {
+  AUDIO_CORS_EXPOSE_HEADERS,
+  createApp,
+  createServerRuntime,
+  formatListenHostForUrl,
+  isLoopbackHost,
+  resolveServerConfig,
+} from "./app.ts";
+import type { SynthesizeSegmentResult } from "./gemini/index.ts";
+
+function buildMockSegmentSynthesis(
+  sampleRate = 24_000,
+  durationSec = 1.2,
+): SynthesizeSegmentResult {
+  const frameCount = Math.round(sampleRate * durationSec);
+  const samples = new Float32Array(frameCount);
+  for (let i = 0; i < frameCount; i += 1) {
+    // Smooth warm tone envelope suitable for fast real binaural DSP + 2-pass ffmpeg mastering
+    const env = Math.sin((Math.PI * Math.min(i, frameCount - 1)) / frameCount);
+    samples[i] =
+      (Math.sin((2 * Math.PI * 220 * i) / sampleRate) * 0.14 +
+        Math.sin((2 * Math.PI * 330 * i) / sampleRate) * 0.06) *
+      env;
+  }
+  const wavBuffer = encodeFloat32WavBuffer([samples], sampleRate);
+  const pcmBuffer = wavBuffer.subarray(44);
+  const parsedAudio = {
+    sampleRate,
+    channels: 1,
+    bitsPerSample: 16 as const,
+    frameCount,
+    durationSec,
+    pcmS16Le: pcmBuffer,
+  };
+  const inspection = inspectSegmentAudio(parsedAudio);
+
+  return {
+    extracted: {
+      pcmBuffer,
+      wavBuffer,
+      mimeType: "audio/wav",
+      container: "wav",
+      sampleRate,
+      numChannels: 1,
+      bitsPerSample: 16,
+      sampleCount: frameCount,
+      durationSec,
+      audioPartCount: 1,
+      ignoredTextPartCount: 0,
+      strippedTrailingMetadataBytes: 0,
+      finishReason: "STOP",
+      modelVersion: "gemini-3.8-flash-tts",
+      responseId: "resp_mock",
+    },
+    parsedAudio,
+    inspection,
+    seed: 42,
+    qaAttempts: 1,
+  };
+}
 
 test("GET /api/health detects local ffmpeg and reads only standard GEMINI_API_KEY", async () => {
   const appWithFurifuriOnly = createApp({
@@ -65,10 +134,12 @@ test("GET /api/presets returns complete shared catalog contract", async () => {
   });
 });
 
-test("resolveServerConfig defaults to 127.0.0.1:8787 and ignores generic HOST/PORT", () => {
+test("resolveServerConfig normalizes [::1], recognizes IPv4/IPv6 loopback variants, and fails closed on non-loopback hosts without YOSHI_DEV_TOKEN", () => {
   const defaultCfg = resolveServerConfig({});
   assert.equal(defaultCfg.host, "127.0.0.1");
   assert.equal(defaultCfg.port, 8787);
+  assert.equal(defaultCfg.isLoopback, true);
+  assert.equal(defaultCfg.devToken, null);
 
   const ignoredGenericCfg = resolveServerConfig({
     HOST: "0.0.0.0",
@@ -77,10 +148,762 @@ test("resolveServerConfig defaults to 127.0.0.1:8787 and ignores generic HOST/PO
   assert.equal(ignoredGenericCfg.host, "127.0.0.1");
   assert.equal(ignoredGenericCfg.port, 8787);
 
-  const explicitCfg = resolveServerConfig({
-    YOSHI_HOST: "127.0.0.1",
+  for (const loopbackCandidate of [
+    "localhost",
+    "127.0.0.1",
+    "127.0.0.2",
+    "127.255.255.254",
+    "::1",
+    "[::1]",
+    "0:0:0:0:0:0:0:1",
+    "[0:0:0:0:0:0:0:1]",
+    "::ffff:127.0.0.1",
+    "::ffff:7f00:1",
+    "[::ffff:7f00:1]",
+  ]) {
+    assert.equal(
+      isLoopbackHost(loopbackCandidate),
+      true,
+      `Expected loopback=true for ${loopbackCandidate}`,
+    );
+  }
+
+  // Bracketed IPv6 must normalize to unbracketed address for @hono/node-server serve()
+  const bracketedIpv6Cfg = resolveServerConfig({ YOSHI_HOST: "[::1]" });
+  assert.equal(bracketedIpv6Cfg.host, "::1");
+  assert.equal(bracketedIpv6Cfg.isLoopback, true);
+  assert.equal(formatListenHostForUrl("::1"), "[::1]");
+  assert.equal(formatListenHostForUrl("127.0.0.1"), "127.0.0.1");
+
+  for (const nonLoopback of [
+    "0.0.0.0",
+    "::",
+    "[::]",
+    "::ffff:0.0.0.0",
+    "[::ffff:0.0.0.0]",
+    "192.168.1.15",
+  ]) {
+    assert.equal(
+      isLoopbackHost(nonLoopback),
+      false,
+      `Expected loopback=false for ${nonLoopback}`,
+    );
+    assert.throws(
+      () => resolveServerConfig({ YOSHI_HOST: nonLoopback }),
+      /YOSHI_DEV_TOKEN/,
+    );
+  }
+
+  assert.throws(
+    () =>
+      createApp({
+        env: { YOSHI_HOST: "192.168.1.15", YOSHI_DEV_TOKEN: "   " },
+      }),
+    /YOSHI_DEV_TOKEN/,
+  );
+
+  const lanWithToken = resolveServerConfig({
+    YOSHI_HOST: "0.0.0.0",
     YOSHI_PORT: "18787",
+    YOSHI_DEV_TOKEN: "lan-dev-secret-token",
   });
-  assert.equal(explicitCfg.host, "127.0.0.1");
-  assert.equal(explicitCfg.port, 18787);
+  assert.equal(lanWithToken.host, "0.0.0.0");
+  assert.equal(lanWithToken.port, 18787);
+  assert.equal(lanWithToken.isLoopback, false);
+  assert.equal(lanWithToken.devToken, "lan-dev-secret-token");
+});
+
+test("CORS allows configured/dev origins, Range/If-Range/Authorization headers, and exposes audio headers", async () => {
+  const app = createApp({
+    env: {
+      YOSHI_CORS_ORIGINS: "http://localhost:5173,https://app.yoshi.test",
+    },
+  });
+
+  const preflight = await app.request("/api/audio/ep_test", {
+    method: "OPTIONS",
+    headers: {
+      Origin: "http://localhost:5173",
+      "Access-Control-Request-Method": "GET",
+      "Access-Control-Request-Headers": "Range, If-Range, Authorization",
+    },
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(
+    preflight.headers.get("access-control-allow-origin"),
+    "http://localhost:5173",
+  );
+  const allowHeaders =
+    preflight.headers.get("access-control-allow-headers")?.toLowerCase() ?? "";
+  assert.equal(allowHeaders.includes("range"), true);
+  assert.equal(allowHeaders.includes("if-range"), true);
+  assert.equal(allowHeaders.includes("authorization"), true);
+
+  const blockedOriginRes = await app.request("/api/presets", {
+    headers: { Origin: "https://untrusted.example.com" },
+  });
+  assert.equal(
+    blockedOriginRes.headers.get("access-control-allow-origin"),
+    null,
+  );
+
+  const allowedGet = await app.request("/api/presets", {
+    headers: { Origin: "https://app.yoshi.test" },
+  });
+  assert.equal(
+    allowedGet.headers.get("access-control-allow-origin"),
+    "https://app.yoshi.test",
+  );
+  const exposed =
+    allowedGet.headers.get("access-control-expose-headers") ?? "";
+  for (const h of AUDIO_CORS_EXPOSE_HEADERS) {
+    assert.equal(
+      exposed.toLowerCase().includes(h.toLowerCase()),
+      true,
+      `Missing exposed header ${h} in ${exposed}`,
+    );
+  }
+});
+
+test("POST/DELETE enforce timing-safe Bearer YOSHI_DEV_TOKEN auth (401 on missing/invalid token)", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "yoshi-auth-test-"));
+  const runtime = createServerRuntime({
+    env: {
+      YOSHI_HOST: "0.0.0.0",
+      YOSHI_DEV_TOKEN: "correct-horse-battery-staple",
+    },
+    dataDir: tempDir,
+    scriptPlanner: {
+      plan: async () => ({
+        title: "認証テスト",
+        presetId: "yoshiyoshi_comfort",
+        lockedStyle: PRESET_MAP.yoshiyoshi_comfort.lockedStyle,
+        segments: [
+          {
+            index: 0,
+            text: "おやすみなさい。",
+            pauseAfterMs: 600,
+            panStart: 0,
+            panEnd: 0,
+          },
+        ],
+        totalEffectiveJaChars: 8,
+        totalPauseMs: 600,
+        estimatedDurationSec: 2.7,
+        trimmedExcessSegments: 0,
+      }),
+    },
+    ttsClient: {
+      synthesizeSegment: async () => buildMockSegmentSynthesis(),
+    },
+    ffmpegMaster: {
+      masterWavToMp3: async (req) => {
+        await copyFile(req.inputWavPath, req.outputMp3Path);
+        const st = await stat(req.outputMp3Path);
+        return {
+          outputMp3Path: req.outputMp3Path,
+          sizeBytes: st.size,
+          pass1: {
+            measuredI: -18,
+            measuredTp: -3,
+            measuredLra: 5,
+            measuredThresh: -28,
+            offset: 0,
+            normalizationType: "linear",
+          },
+          pass2: null,
+        };
+      },
+    },
+  });
+
+  try {
+    const payload = JSON.stringify({
+      presetId: "yoshiyoshi_comfort",
+      voice: "Achernar",
+      durationTargetMin: 1,
+    });
+
+    const missingAuth = await runtime.app.request("/api/episodes", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: payload,
+    });
+    assert.equal(missingAuth.status, 401);
+
+    const wrongAuth = await runtime.app.request("/api/episodes", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        Authorization: "Bearer wrong-token",
+      },
+      body: payload,
+    });
+    assert.equal(wrongAuth.status, 401);
+
+    const validAuth = await runtime.app.request("/api/episodes", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        Authorization: "Bearer correct-horse-battery-staple",
+      },
+      body: payload,
+    });
+    assert.equal(validAuth.status, 202);
+    const created = (await validAuth.json()) as EpisodeSummary;
+    assert.equal("episode" in (created as unknown as Record<string, unknown>), false);
+    await runtime.runner.waitForEpisode(created.id);
+
+    const unauthDelete = await runtime.app.request(
+      `/api/episodes/${created.id}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: "Bearer wrong" },
+      },
+    );
+    assert.equal(unauthDelete.status, 401);
+
+    const authDelete = await runtime.app.request(
+      `/api/episodes/${created.id}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: "Bearer correct-horse-battery-staple" },
+      },
+    );
+    assert.equal(authDelete.status, 200);
+  } finally {
+    await runtime.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("Loopback tokenless write routes block cross-origin simple requests (403 FORBIDDEN_ORIGIN & 415 UNSUPPORTED_MEDIA_TYPE)", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "yoshi-csrf-guard-"));
+  const runtime = createServerRuntime({
+    env: {},
+    dataDir: tempDir,
+    scriptPlanner: {
+      plan: async () => ({
+        title: "CSRF防御テスト",
+        presetId: "yoshiyoshi_comfort",
+        lockedStyle: PRESET_MAP.yoshiyoshi_comfort.lockedStyle,
+        segments: [
+          {
+            index: 0,
+            text: "おやすみなさい。",
+            pauseAfterMs: 600,
+            panStart: 0,
+            panEnd: 0,
+          },
+        ],
+        totalEffectiveJaChars: 8,
+        totalPauseMs: 600,
+        estimatedDurationSec: 2.7,
+        trimmedExcessSegments: 0,
+      }),
+    },
+    ttsClient: {
+      synthesizeSegment: async () => buildMockSegmentSynthesis(),
+    },
+    ffmpegMaster: {
+      masterWavToMp3: async (req) => {
+        await copyFile(req.inputWavPath, req.outputMp3Path);
+        const st = await stat(req.outputMp3Path);
+        return {
+          outputMp3Path: req.outputMp3Path,
+          sizeBytes: st.size,
+          pass1: {
+            measuredI: -18,
+            measuredTp: -3,
+            measuredLra: 5,
+            measuredThresh: -28,
+            offset: 0,
+            normalizationType: "linear",
+          },
+          pass2: null,
+        };
+      },
+    },
+  });
+
+  try {
+    const payload = JSON.stringify({
+      presetId: "yoshiyoshi_comfort",
+      voice: "Achernar",
+      durationTargetMin: 1,
+    });
+
+    // Cross-origin POST (e.g. malicious page fetch/form to 127.0.0.1:8787) -> 403 FORBIDDEN_ORIGIN
+    for (const badOrigin of ["https://evil.example", "null"]) {
+      const res = await runtime.app.request("/api/episodes", {
+        method: "POST",
+        headers: {
+          Origin: badOrigin,
+          "content-type": "application/json",
+        },
+        body: payload,
+      });
+      assert.equal(res.status, 403);
+      const errBody = (await res.json()) as { error: { code: string } };
+      assert.equal(errBody.error.code, "FORBIDDEN_ORIGIN");
+    }
+    assert.equal(runtime.repository.listEpisodes().length, 0);
+
+    // Simple-request Content-Type (text/plain or missing) -> 415 UNSUPPORTED_MEDIA_TYPE
+    const textPlainPost = await runtime.app.request("/api/episodes", {
+      method: "POST",
+      headers: {
+        Origin: "http://localhost:5173",
+        "content-type": "text/plain;charset=UTF-8",
+      },
+      body: payload,
+    });
+    assert.equal(textPlainPost.status, 415);
+    const mediaErr = (await textPlainPost.json()) as { error: { code: string } };
+    assert.equal(mediaErr.error.code, "UNSUPPORTED_MEDIA_TYPE");
+
+    const missingTypePost = await runtime.app.request("/api/episodes", {
+      method: "POST",
+      body: payload,
+    });
+    assert.equal(missingTypePost.status, 415);
+
+    // Allowed dev origin + application/json; charset=utf-8 -> 202
+    const okPost = await runtime.app.request("/api/episodes", {
+      method: "POST",
+      headers: {
+        Origin: "http://localhost:5173",
+        "content-type": "application/json; charset=utf-8",
+      },
+      body: payload,
+    });
+    assert.equal(okPost.status, 202);
+    const created = (await okPost.json()) as EpisodeSummary;
+    await runtime.runner.waitForEpisode(created.id);
+
+    // Cross-origin DELETE -> 403 FORBIDDEN_ORIGIN (must leave episode intact)
+    const crossDelete = await runtime.app.request(
+      `/api/episodes/${created.id}`,
+      {
+        method: "DELETE",
+        headers: { Origin: "https://attacker.test" },
+      },
+    );
+    assert.equal(crossDelete.status, 403);
+    assert.notEqual(runtime.repository.getEpisodeRecord(created.id), null);
+
+    // Allowed origin DELETE -> 200
+    const validDelete = await runtime.app.request(
+      `/api/episodes/${created.id}`,
+      {
+        method: "DELETE",
+        headers: { Origin: "http://localhost:5173" },
+      },
+    );
+    assert.equal(validDelete.status, 200);
+  } finally {
+    await runtime.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("Full Phase 1 HTTP flow: POST -> poll ready -> HEAD/206/416 Range -> /ambient -> /mix (download=1) -> DELETE cascade", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "yoshi-api-e2e-"));
+
+  try {
+    const ambientDir = path.join(tempDir, "ambient");
+    await mkdir(ambientDir, { recursive: true });
+
+    let releaseSynthesisGate!: () => void;
+    const synthesisGate = new Promise<void>((resolve) => {
+      releaseSynthesisGate = resolve;
+    });
+
+    const runtime = createServerRuntime({
+      env: {},
+      dataDir: tempDir,
+      ambientDir,
+      scriptPlanner: {
+        plan: async () => ({
+          title: "雨の夜の頭なでなで",
+          presetId: "yoshiyoshi_comfort",
+          lockedStyle: PRESET_MAP.yoshiyoshi_comfort.lockedStyle,
+          segments: [
+            {
+              index: 0,
+              text: "きょうもいちにち、おつかれさまでした。<breath>",
+              pauseAfterMs: 500,
+              panStart: 0,
+              panEnd: -0.45,
+            },
+            {
+              index: 1,
+              text: "よしよし、ゆっくりめをとじてやすんでね。",
+              pauseAfterMs: 600,
+              panStart: 0.45,
+              panEnd: 0,
+            },
+          ],
+          totalEffectiveJaChars: 42,
+          totalPauseMs: 1100,
+          estimatedDurationSec: 12.0,
+          trimmedExcessSegments: 0,
+        }),
+      },
+      ttsClient: {
+        synthesizeSegment: async (input) => {
+          if (input.segmentIndex === 0) {
+            await synthesisGate;
+          }
+          return buildMockSegmentSynthesis(24_000, 1.1);
+        },
+      },
+    });
+
+    try {
+      // 1. POST /api/episodes -> 202 queued
+      const createRes = await runtime.app.request("/api/episodes", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Origin: "http://127.0.0.1:5173",
+        },
+        body: JSON.stringify({
+          presetId: "yoshiyoshi_comfort",
+          voice: "Achernar",
+          durationTargetMin: 1,
+          playbackMode: "headphones",
+          customHint: "テスト",
+        }),
+      });
+      assert.equal(createRes.status, 202);
+      assert.equal(
+        createRes.headers.get("access-control-allow-origin"),
+        "http://127.0.0.1:5173",
+      );
+      const createdBody = (await createRes.json()) as EpisodeSummary;
+      const episodeId = createdBody.id;
+      assert.ok(episodeId.startsWith("ep_"));
+
+      // 2. While job is in-progress, DELETE must reject with 409 Conflict
+      const inProgressDel = await runtime.app.request(
+        `/api/episodes/${episodeId}`,
+        { method: "DELETE" },
+      );
+      assert.equal(inProgressDel.status, 409);
+
+      // Release synthesis gate and poll GET /api/episodes/:id until ready
+      releaseSynthesisGate();
+
+      let detail: EpisodeDetail | null = null;
+      const deadline = Date.now() + 30_000;
+      while (Date.now() < deadline) {
+        const pollRes = await runtime.app.request(`/api/episodes/${episodeId}`);
+        assert.equal(pollRes.status, 200);
+        detail = (await pollRes.json()) as EpisodeDetail;
+        if (detail.status === "ready" || detail.status === "failed") {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+
+      assert.ok(detail !== null);
+      assert.equal(detail.status, "ready", `Unexpected errorCode=${String(detail.errorCode)}`);
+      assert.equal(detail.title, "雨の夜の頭なでなで");
+      assert.equal(detail.progressDone, 2);
+      assert.equal(detail.progressTotal, 2);
+      assert.equal(detail.audioUrl, `/api/audio/${episodeId}`);
+      assert.ok((detail.durationActualSec ?? 0) > 2.0);
+      assert.equal(detail.segments?.length, 2);
+      // Cross-ear jump |-0.45 -> +0.45| = 0.90 > 0.6 => binaural pipeline ran cleanly
+
+      // Verify temporary WAV directory was cleaned up in finally
+      const tmpItems = await readdir(path.join(tempDir, "tmp")).catch(
+        () => [] as string[],
+      );
+      assert.deepEqual(tmpItems, []);
+
+      // Verify GET /api/episodes lists our episode
+      const listRes = await runtime.app.request("/api/episodes");
+      assert.equal(listRes.status, 200);
+      const listBody = (await listRes.json()) as ListEpisodesResponse;
+      assert.equal(listBody.episodes.length, 1);
+      assert.equal(listBody.episodes[0]?.id, episodeId);
+
+      // 3. HEAD & GET /api/audio/:id (200, 206 Range bytes=0-1, 416 invalid Range)
+      const headRes = await runtime.app.request(`/api/audio/${episodeId}`, {
+        method: "HEAD",
+      });
+      assert.equal(headRes.status, 200);
+      assert.equal(headRes.headers.get("accept-ranges"), "bytes");
+      assert.equal(headRes.headers.get("content-type"), "audio/mpeg");
+      const totalBytes = Number(headRes.headers.get("content-length"));
+      assert.ok(Number.isInteger(totalBytes) && totalBytes > 1000);
+      assert.equal((await headRes.arrayBuffer()).byteLength, 0);
+
+      const headRangeRes = await runtime.app.request(
+        `/api/audio/${episodeId}`,
+        {
+          method: "HEAD",
+          headers: { Range: "bytes=0-1" },
+        },
+      );
+      assert.equal(headRangeRes.status, 206);
+      assert.equal(headRangeRes.headers.get("content-length"), "2");
+      assert.equal(
+        headRangeRes.headers.get("content-range"),
+        `bytes 0-1/${totalBytes}`,
+      );
+
+      const getRangeRes = await runtime.app.request(`/api/audio/${episodeId}`, {
+        method: "GET",
+        headers: { Range: "bytes=0-1" },
+      });
+      assert.equal(getRangeRes.status, 206);
+      assert.equal(getRangeRes.headers.get("accept-ranges"), "bytes");
+      assert.equal(getRangeRes.headers.get("content-type"), "audio/mpeg");
+      assert.equal(getRangeRes.headers.get("content-length"), "2");
+      assert.equal(
+        getRangeRes.headers.get("content-range"),
+        `bytes 0-1/${totalBytes}`,
+      );
+      const firstTwoBytes = new Uint8Array(await getRangeRes.arrayBuffer());
+      assert.equal(firstTwoBytes.byteLength, 2);
+
+      const fullAudioRes = await runtime.app.request(`/api/audio/${episodeId}`);
+      assert.equal(fullAudioRes.status, 200);
+      const fullAudioBytes = new Uint8Array(await fullAudioRes.arrayBuffer());
+      assert.equal(fullAudioBytes.byteLength, totalBytes);
+      assert.deepEqual(firstTwoBytes, fullAudioBytes.subarray(0, 2));
+
+      // Valid suffix range (bytes=-10) and open-ended range (bytes=10-)
+      const suffixRangeRes = await runtime.app.request(
+        `/api/audio/${episodeId}`,
+        { headers: { Range: "bytes=-10" } },
+      );
+      assert.equal(suffixRangeRes.status, 206);
+      assert.equal(suffixRangeRes.headers.get("content-length"), "10");
+      assert.equal(
+        suffixRangeRes.headers.get("content-range"),
+        `bytes ${totalBytes - 10}-${totalBytes - 1}/${totalBytes}`,
+      );
+      assert.deepEqual(
+        new Uint8Array(await suffixRangeRes.arrayBuffer()),
+        fullAudioBytes.subarray(totalBytes - 10),
+      );
+
+      const openRangeRes = await runtime.app.request(
+        `/api/audio/${episodeId}`,
+        { headers: { Range: "bytes=10-" } },
+      );
+      assert.equal(openRangeRes.status, 206);
+      assert.equal(
+        openRangeRes.headers.get("content-length"),
+        String(totalBytes - 10),
+      );
+      assert.equal(
+        openRangeRes.headers.get("content-range"),
+        `bytes 10-${totalBytes - 1}/${totalBytes}`,
+      );
+      assert.deepEqual(
+        new Uint8Array(await openRangeRes.arrayBuffer()),
+        fullAudioBytes.subarray(10),
+      );
+
+      for (const badRange of [
+        `bytes=${totalBytes}-${totalBytes + 10}`,
+        "bytes=50-10",
+        "bytes=-0",
+        "items=0-1",
+        "bytes=0-1,4-5",
+      ]) {
+        const invalidRangeRes = await runtime.app.request(
+          `/api/audio/${episodeId}`,
+          { headers: { Range: badRange } },
+        );
+        assert.equal(invalidRangeRes.status, 416, `Expected 416 for ${badRange}`);
+        assert.equal(
+          invalidRangeRes.headers.get("content-range"),
+          `bytes */${totalBytes}`,
+        );
+      }
+
+      // 4. Seed ambient fixture (copy valid mastered MP3 as rain.mp3) and test /api/ambient/:id
+      const voiceMp3Path = runtime.audioStore.resolveFilePath(
+        `${episodeId}.mp3`,
+      );
+      const rainMp3Path = path.join(ambientDir, "rain.mp3");
+      await copyFile(voiceMp3Path, rainMp3Path);
+
+      const badAmbientRes = await runtime.app.request("/api/ambient/none");
+      assert.equal(badAmbientRes.status, 400);
+
+      const ambientRangeRes = await runtime.app.request("/api/ambient/rain", {
+        headers: { Range: "bytes=0-3" },
+      });
+      assert.equal(ambientRangeRes.status, 206);
+      assert.equal(ambientRangeRes.headers.get("content-length"), "4");
+      assert.equal(
+        ambientRangeRes.headers
+          .get("cache-control")
+          ?.includes("immutable"),
+        true,
+      );
+      assert.equal((await ambientRangeRes.arrayBuffer()).byteLength, 4);
+
+      // 5. /api/episodes/:id/mix whitelist validation, LRU cache hit, Range, and download=1 Content-Disposition
+      const badMixGain = await runtime.app.request(
+        `/api/episodes/${episodeId}/mix?ambient=rain&gainStep=35`,
+      );
+      assert.equal(badMixGain.status, 400);
+
+      const mixDownloadRes = await runtime.app.request(
+        `/api/episodes/${episodeId}/mix?ambient=rain&gainStep=40&download=1`,
+      );
+      assert.equal(mixDownloadRes.status, 200);
+      assert.equal(mixDownloadRes.headers.get("content-type"), "audio/mpeg");
+      assert.equal(
+        mixDownloadRes.headers.get("content-disposition"),
+        `attachment; filename="yoshiyoshi-${episodeId}.mp3"`,
+      );
+      const mixedBytes = new Uint8Array(await mixDownloadRes.arrayBuffer());
+      assert.ok(mixedBytes.byteLength > 1000);
+      assert.equal(runtime.mixer.getCacheStats().entryCount, 1);
+
+      const mixRangeRes = await runtime.app.request(
+        `/api/episodes/${episodeId}/mix?ambient=rain&gainStep=40`,
+        { headers: { Range: "bytes=0-1" } },
+      );
+      assert.equal(mixRangeRes.status, 206);
+      assert.equal(mixRangeRes.headers.get("content-disposition"), null);
+      assert.equal(
+        mixRangeRes.headers.get("content-range"),
+        `bytes 0-1/${mixedBytes.byteLength}`,
+      );
+      assert.deepEqual(
+        new Uint8Array(await mixRangeRes.arrayBuffer()),
+        mixedBytes.subarray(0, 2),
+      );
+
+      // 6. DELETE /api/episodes/:id cascades DB row + primary voice MP3 + mixer LRU cache
+      const delRes = await runtime.app.request(`/api/episodes/${episodeId}`, {
+        method: "DELETE",
+      });
+      assert.equal(delRes.status, 200);
+
+      assert.equal(
+        (await runtime.app.request(`/api/episodes/${episodeId}`)).status,
+        404,
+      );
+      assert.equal(
+        (await runtime.app.request(`/api/audio/${episodeId}`)).status,
+        404,
+      );
+      assert.equal(await runtime.audioStore.stat(`${episodeId}.mp3`), null);
+      assert.equal(runtime.mixer.getCacheStats().entryCount, 0);
+    } finally {
+      await runtime.close();
+    }
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("Concurrent DELETE during in-flight /mix render aborts and leaves zero resurrected files in mix-cache", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "yoshi-mix-del-race-"));
+
+  try {
+    const ambientDir = path.join(tempDir, "ambient");
+    const mixCacheDir = path.join(tempDir, "mix-cache");
+    const episodesDir = path.join(tempDir, "episodes");
+    await mkdir(ambientDir, { recursive: true });
+    await mkdir(episodesDir, { recursive: true });
+    await writeFile(path.join(ambientDir, "rain.mp3"), Buffer.alloc(2048, 0x55));
+
+    let notifyRenderStarted!: () => void;
+    const renderStarted = new Promise<void>((resolve) => {
+      notifyRenderStarted = resolve;
+    });
+    let releaseRenderFinish!: () => void;
+    const allowRenderFinish = new Promise<void>((resolve) => {
+      releaseRenderFinish = resolve;
+    });
+
+    const controlledMixer = new AudioMixer({
+      cacheDir: mixCacheDir,
+      ambientDir,
+      renderMix: async (job) => {
+        notifyRenderStarted();
+        // Wait until DELETE triggers invalidateEpisode (or test releases gate), then write temp file
+        // to simulate ffmpeg finishing its last chunk right as abort fires.
+        await Promise.race([
+          allowRenderFinish,
+          new Promise<void>((resolve) => {
+            if (job.signal?.aborted) {
+              resolve();
+              return;
+            }
+            job.signal?.addEventListener("abort", () => resolve(), {
+              once: true,
+            });
+          }),
+        ]);
+        await writeFile(job.outputTempMp3Path, Buffer.alloc(4096, 0x7a));
+      },
+    });
+
+    const runtime = createServerRuntime({
+      env: {},
+      dataDir: tempDir,
+      ambientDir,
+      mixer: controlledMixer,
+    });
+
+    try {
+      const created = runtime.repository.createEpisode({
+        id: "ep_race_delete_01",
+        presetId: "yoshiyoshi_comfort",
+        voice: "Achernar",
+        durationTargetMin: 1,
+      });
+      const voiceFile = runtime.audioStore.resolveFilePath(
+        `${created.id}.mp3`,
+      );
+      await writeFile(voiceFile, Buffer.alloc(4096, 0x42));
+      runtime.repository.markReady({
+        id: created.id,
+        audioKey: `${created.id}.mp3`,
+        durationActualSec: 12.5,
+      });
+
+      // Start GET /mix and wait until renderMix is actively running in flight
+      const inFlightMixReq = runtime.app.request(
+        `/api/episodes/${created.id}/mix?ambient=rain&gainStep=40`,
+      );
+      await renderStarted;
+
+      // Issue concurrent DELETE /api/episodes/:id while /mix render is still in flight
+      const deleteReq = runtime.app.request(`/api/episodes/${created.id}`, {
+        method: "DELETE",
+      });
+      releaseRenderFinish();
+
+      const [mixRes, delRes] = await Promise.all([inFlightMixReq, deleteReq]);
+      assert.equal(delRes.status, 200);
+      assert.equal(mixRes.status !== 200, true);
+
+      // Verify zero resurrected or temporary files remain in mix-cache and index is empty
+      const remainingCacheFiles = await readdir(mixCacheDir).catch(
+        () => [] as string[],
+      );
+      assert.deepEqual(remainingCacheFiles, []);
+      assert.equal(controlledMixer.getCacheStats().entryCount, 0);
+      assert.equal(controlledMixer.getCacheStats().totalBytes, 0);
+      assert.equal(runtime.repository.getEpisodeRecord(created.id), null);
+    } finally {
+      await runtime.close();
+    }
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
 });
