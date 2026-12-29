@@ -114,6 +114,7 @@ test("ProactiveTokenBucket enforces max concurrency=2 and supports immediate Abo
     burstCapacity: 4,
     refillIntervalMs: 3_000,
     maxConcurrentRequests: 2,
+    nowFn: () => 1_000,
   });
 
   const rel1 = await semBucket.acquireSlot();
