@@ -348,6 +348,10 @@ try {
 }
 
 const manifest = JSON.parse(fs.readFileSync(sourceManifestPath, "utf8"));
+manifest.web = {
+  ...(manifest.web || {}),
+  base: "/",
+};
 manifest.capabilities = {
   ...manifest.capabilities,
   openUrl: {
@@ -430,6 +434,11 @@ if (hostJsFiles.length === 0) {
 }
 
 const html = fs.readFileSync(indexHtmlPath, "utf8");
+if (!/src="\/nsh-start\.[^"]+\.js"/i.test(html)) {
+  throw new Error(
+    "Packaged index.html does not use root-relative asset paths (expected web.base = '/')",
+  );
+}
 const appScriptMatch =
   /<script\s+type="application\/json"\s+id="nsh-app">([\s\S]*?)<\/script>/i.exec(
     html,

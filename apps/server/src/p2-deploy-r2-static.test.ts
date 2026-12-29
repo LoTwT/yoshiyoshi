@@ -829,7 +829,38 @@ test("AWS SigV4 deterministic canonical signing, presigned GET/HEAD URLs, fail-c
     );
     assert.ok((await mixRes.arrayBuffer()).byteLength > 0);
 
-    // Also test passthrough `/mix?ambient=none&gainStep=0` stream cleanup on R2 episode
+    // Cache hit & Range/HEAD on already-cached `/mix` MUST incur ZERO extra R2 GET downloads!
+    const getCountBeforeCachedHits = recordedR2Calls.filter(
+      (c) => c.method === "GET",
+    ).length;
+    const cachedRangeRes = await runtime.app.request(mixSigned.url, {
+      headers: { Range: "bytes=0-31" },
+    });
+    assert.equal(cachedRangeRes.status, 206);
+    assert.equal((await cachedRangeRes.arrayBuffer()).byteLength, 32);
+
+    const cachedHeadRes = await runtime.app.request(mixSigned.url, {
+      method: "HEAD",
+    });
+    assert.equal(cachedHeadRes.status, 200);
+    assert.equal(
+      recordedR2Calls.filter((c) => c.method === "GET").length,
+      getCountBeforeCachedHits,
+    );
+
+    // `HEAD` on passthrough `/mix?ambient=none&gainStep=0` uses R2 HEAD (`stat`), incurring ZERO R2 GET downloads!
+    const passthroughHeadRes = await runtime.app.request(
+      "/api/episodes/curated_rainy_night_talk/mix?ambient=none&gainStep=0&download=0",
+      { method: "HEAD", headers: { Range: "bytes=0-127" } },
+    );
+    assert.equal(passthroughHeadRes.status, 206);
+    assert.equal(passthroughHeadRes.headers.get("content-length"), "128");
+    assert.equal(
+      recordedR2Calls.filter((c) => c.method === "GET").length,
+      getCountBeforeCachedHits,
+    );
+
+    // Also test GET passthrough `/mix?ambient=none&gainStep=0` stream cleanup on R2 episode
     const passthroughRes = await runtime.app.request(
       "/api/episodes/curated_rainy_night_talk/mix?ambient=none&gainStep=0&download=0",
     );
@@ -858,6 +889,146 @@ test("AWS SigV4 deterministic canonical signing, presigned GET/HEAD URLs, fail-c
           c.method === "DELETE" &&
           c.authHeader?.startsWith("AWS4-HMAC-SHA256 Credential="),
       ),
+    );
+  } finally {
+    await runtime.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("R2 single-flight /mix coalesces concurrent requests into 1 R2 GET, survives first-caller abort without unlinking temp file under second caller, and skips R2 GET on cache hit", async () => {
+  const tempRoot = await mkdtemp(
+    path.join(os.tmpdir(), "yoshi-r2-singleflight-"),
+  );
+  const ambientDir = path.join(tempRoot, "ambient");
+  await mkdir(ambientDir, { recursive: true });
+  await writeFile(path.join(ambientDir, "rain.mp3"), Buffer.alloc(512, 0x33));
+
+  const sampleMp3Bytes = Buffer.alloc(2048, 0x61);
+  let r2GetCalls = 0;
+
+  const r2Cfg = resolveR2ConfigFromEnv({
+    R2_BUCKET: "yoshi-coalesce",
+    R2_ACCESS_KEY_ID: "ak_coalesce",
+    R2_SECRET_ACCESS_KEY: "sk_coalesce",
+    R2_ACCOUNT_ID: "cfcoalesce01",
+  });
+
+  const r2Store = new R2AudioStore({
+    config: r2Cfg,
+    fetchImpl: async (_input, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "GET") {
+        r2GetCalls += 1;
+        return new Response(sampleMp3Bytes, {
+          status: 200,
+          headers: {
+            "content-length": String(sampleMp3Bytes.byteLength),
+            "content-type": "audio/mpeg",
+          },
+        });
+      }
+      if (method === "HEAD") {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            "content-length": String(sampleMp3Bytes.byteLength),
+            "content-type": "audio/mpeg",
+          },
+        });
+      }
+      return new Response(null, { status: 204 });
+    },
+  });
+
+  let releaseRenderGate: (() => void) | null = null;
+  const renderStartedPromise = new Promise<void>((resolve) => {
+    releaseRenderGate = resolve;
+  });
+  let continueRenderAfterAbort: (() => void) | null = null;
+  const waitAbortHandledPromise = new Promise<void>((resolve) => {
+    continueRenderAfterAbort = resolve;
+  });
+
+  const gatedMixer = new AudioMixer({
+    cacheDir: path.join(tempRoot, "mix-cache"),
+    ambientDir,
+    renderMix: async (job) => {
+      releaseRenderGate!();
+      await waitAbortHandledPromise;
+      // After caller 1 has aborted, `job.voiceMp3Path` MUST still exist on disk for caller 2!
+      const st = await stat(job.voiceMp3Path);
+      assert.equal(st.isFile(), true);
+      assert.equal(st.size, sampleMp3Bytes.byteLength);
+      await copyFile(job.voiceMp3Path, job.outputTempMp3Path);
+    },
+  });
+
+  const runtime = createServerRuntime({
+    env: {
+      YOSHI_AUTH_MODE: "invite",
+      YOSHI_SIGNING_SECRET: TEST_SIGNING_SECRET,
+    },
+    dataDir: tempRoot,
+    ambientDir,
+    audioStore: r2Store,
+    mixer: gatedMixer,
+    ttlCleanupIntervalMs: null,
+  });
+
+  try {
+    runtime.repository.upsertCuratedEpisode({
+      id: "curated_coalesce_01",
+      title: "厳選・同時混音テスト",
+      presetId: "rainy_night_talk",
+      voice: "Despina",
+      durationTargetMin: 1,
+      durationActualSec: 15,
+      segments: [],
+      audioKey: "curated_coalesce_01.mp3",
+    });
+
+    const mixPath =
+      "http://localhost/api/episodes/curated_coalesce_01/mix?ambient=rain&gainStep=60&download=0";
+
+    const caller1Abort = new AbortController();
+    const req1Promise = runtime.app.request(
+      new Request(mixPath, { signal: caller1Abort.signal }),
+    );
+    const req2Promise = runtime.app.request(new Request(mixPath));
+
+    // Wait until single-flight job has downloaded R2 voice once and entered renderMix
+    await renderStartedPromise;
+    assert.equal(r2GetCalls, 1);
+
+    // Abort caller 1 while caller 2 is still awaiting the same coalesced mix flight
+    caller1Abort.abort();
+    const res1 = await req1Promise;
+    assert.equal(res1.status, 500);
+
+    // Now let renderMix read `job.voiceMp3Path` and finish for caller 2
+    continueRenderAfterAbort!();
+    const res2 = await req2Promise;
+    assert.equal(res2.status, 200);
+    assert.equal((await res2.arrayBuffer()).byteLength, sampleMp3Bytes.byteLength);
+    assert.equal(r2GetCalls, 1);
+
+    // Subsequent hit on cached mix serves from 500 MiB LRU disk cache with ZERO additional R2 GETs
+    const res3Cached = await runtime.app.request(new Request(mixPath));
+    assert.equal(res3Cached.status, 200);
+    assert.equal(
+      (await res3Cached.arrayBuffer()).byteLength,
+      sampleMp3Bytes.byteLength,
+    );
+    assert.equal(r2GetCalls, 1);
+
+    // Verify temporary `.r2-*` file was cleaned up in `runCoalescedMixJob` finally block
+    const tmpRemaining = await readdir(path.join(tempRoot, "tmp")).catch(
+      () => [] as string[],
+    );
+    assert.deepEqual(
+      tmpRemaining.filter((name) => name.startsWith(".r2-")),
+      [],
     );
   } finally {
     await runtime.close();

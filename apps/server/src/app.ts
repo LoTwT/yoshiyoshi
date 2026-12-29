@@ -53,7 +53,10 @@ import {
 } from "./auth/rate-limiter.ts";
 import { probeFfmpeg } from "./ffmpeg.ts";
 import { GeminiTtsClient, ScriptPlanner } from "./gemini/index.ts";
-import { serveAudioFileWithRange } from "./http/range-stream.ts";
+import {
+  serveAudioFileWithRange,
+  serveAudioHeadFromMetadata,
+} from "./http/range-stream.ts";
 import { createStaticWebMiddleware } from "./http/static-web.ts";
 import {
   EpisodeRunner,
@@ -67,7 +70,6 @@ import {
   resolveR2ConfigFromEnv,
   type AudioStore,
   type AudioStoreKind,
-  type DownloadedTempAudioFile,
   type ResolvedR2Config,
 } from "./storage/audio-store.ts";
 import {
@@ -1648,18 +1650,29 @@ export function createServerRuntime(
       );
     }
 
-    let downloadedVoice: DownloadedTempAudioFile | null = null;
+    const isHead = c.req.method.toUpperCase() === "HEAD";
+    const isPassthroughSelection =
+      parsedMix.ambient === "none" || parsedMix.gainStep === 0;
+    const cacheControl =
+      record.visibility === "public_curated"
+        ? "public, max-age=3600"
+        : "private, max-age=3600";
+    const contentDisposition = isDownload
+      ? `attachment; filename="yoshiyoshi-${record.id}.mp3"`
+      : undefined;
+
+    let passthroughCleanup: (() => Promise<void>) | undefined;
     let deferTempVoiceCleanupToStream = false;
 
     try {
-      let voiceMp3Path: string;
-      if (typeof audioStore.downloadToTempFile === "function") {
-        downloadedVoice = await audioStore.downloadToTempFile(
-          record.audioKey,
-          path.join(effectiveDataDir, "tmp"),
-          c.req.raw.signal,
-        );
-        if (!downloadedVoice) {
+      const audioKey = record.audioKey;
+      const hasRemoteDownloader =
+        typeof audioStore.downloadToTempFile === "function";
+
+      // Fast metadata-only HEAD for R2 passthrough (`ambient=none` or `gainStep=0`): zero R2 GET bytes!
+      if (isHead && isPassthroughSelection && hasRemoteDownloader) {
+        const remoteStat = await audioStore.stat(audioKey);
+        if (!remoteStat) {
           return jsonError(
             c,
             404,
@@ -1667,9 +1680,20 @@ export function createServerRuntime(
             `Primary voice MP3 missing for episode: ${id}`,
           );
         }
-        voiceMp3Path = downloadedVoice.filePath;
-      } else {
-        const voiceInfo = await audioStore.stat(record.audioKey);
+        return serveAudioHeadFromMetadata({
+          sizeBytes: remoteStat.sizeBytes,
+          mtimeMs: remoteStat.mtimeMs,
+          rangeHeader: c.req.header("range"),
+          ifRangeHeader: c.req.header("if-range"),
+          contentType: "audio/mpeg",
+          cacheControl,
+          ...(contentDisposition ? { contentDisposition } : {}),
+        });
+      }
+
+      let localVoicePath: string | undefined;
+      if (!hasRemoteDownloader) {
+        const voiceInfo = await audioStore.stat(audioKey);
         if (!voiceInfo) {
           return jsonError(
             c,
@@ -1678,16 +1702,26 @@ export function createServerRuntime(
             `Primary voice MP3 missing for episode: ${id}`,
           );
         }
-        voiceMp3Path = voiceInfo.filePath;
+        localVoicePath = voiceInfo.filePath;
       }
 
       const mixed = await mixer.mix({
         episodeId: record.id,
-        voiceMp3Path,
+        ...(hasRemoteDownloader
+          ? {
+              acquireVoiceMp3: (jobSignal) =>
+                audioStore.downloadToTempFile!(
+                  audioKey,
+                  path.join(effectiveDataDir, "tmp"),
+                  jobSignal,
+                ),
+            }
+          : { voiceMp3Path: localVoicePath }),
         ambient: parsedMix.ambient,
         gainStep: parsedMix.gainStep,
         signal: c.req.raw.signal,
       });
+      passthroughCleanup = mixed.cleanup;
 
       if (!repository.getEpisodeRecord(id)) {
         await mixer.invalidateEpisode(id).catch(() => 0);
@@ -1700,15 +1734,8 @@ export function createServerRuntime(
         rangeHeader: c.req.header("range"),
         ifRangeHeader: c.req.header("if-range"),
         contentType: "audio/mpeg",
-        cacheControl:
-          record.visibility === "public_curated"
-            ? "public, max-age=3600"
-            : "private, max-age=3600",
-        ...(isDownload
-          ? {
-              contentDisposition: `attachment; filename="yoshiyoshi-${record.id}.mp3"`,
-            }
-          : {}),
+        cacheControl,
+        ...(contentDisposition ? { contentDisposition } : {}),
       });
 
       if (!response) {
@@ -1721,18 +1748,26 @@ export function createServerRuntime(
       }
 
       if (
-        downloadedVoice !== null &&
+        passthroughCleanup !== undefined &&
         mixed.passthrough &&
         response.body !== null
       ) {
         deferTempVoiceCleanupToStream = true;
-        return attachStreamCleanup(response, downloadedVoice.cleanup);
+        return attachStreamCleanup(response, passthroughCleanup);
       }
       return response;
     } catch (error) {
       if (error instanceof AudioMixerError) {
+        if (error.code === "VOICE_NOT_FOUND") {
+          return jsonError(
+            c,
+            404,
+            "AUDIO_NOT_FOUND",
+            `Primary voice MP3 missing for episode: ${id}`,
+          );
+        }
         const status =
-          error.code === "AMBIENT_NOT_FOUND" || error.code === "VOICE_NOT_FOUND"
+          error.code === "AMBIENT_NOT_FOUND"
             ? 404
             : error.code === "MIX_RENDER_FAILED"
               ? 500
@@ -1746,8 +1781,8 @@ export function createServerRuntime(
         error instanceof Error ? error.message : "Failed to mix episode audio",
       );
     } finally {
-      if (downloadedVoice !== null && !deferTempVoiceCleanupToStream) {
-        await downloadedVoice.cleanup().catch(() => undefined);
+      if (passthroughCleanup !== undefined && !deferTempVoiceCleanupToStream) {
+        await passthroughCleanup().catch(() => undefined);
       }
     }
   });

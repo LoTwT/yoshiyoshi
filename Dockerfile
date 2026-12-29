@@ -16,7 +16,8 @@ RUN apt-get update && \
 RUN corepack enable 2>/dev/null || npm install -g pnpm@10
 
 ARG NSH_VERSION=0.10.1
-ENV NSH_VERSION=${NSH_VERSION} \
+ENV CI=true \
+    NSH_VERSION=${NSH_VERSION} \
     PATH="/root/.local/bin:/root/.nsh/bin:${PATH}"
 
 RUN curl -fsSL https://nsh.dev/install.sh | sh && \
@@ -44,7 +45,7 @@ RUN if [ -n "$R2_ORIGIN" ]; then \
       bash scripts/package-app.sh --target web --same-origin --out /tmp/web-pkg; \
     fi
 
-RUN pnpm prune --prod
+RUN pnpm install --prod --frozen-lockfile --ignore-scripts --prefer-offline
 
 # -----------------------------------------------------------------------------
 # Stage 2: Production Runtime (Debian/Node 26 slim + ffmpeg + non-root user)

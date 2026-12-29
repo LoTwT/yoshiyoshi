@@ -62,23 +62,58 @@ export function resolveRuntimeApiBaseUrl(): string {
   return DEFAULT_API_BASE_URL;
 }
 
-function readBrowserHttpOrigin(): string | null {
-  const loc = (
-    globalThis as {
-      readonly location?: {
-        readonly origin?: unknown;
-        readonly protocol?: unknown;
-      };
-    }
-  ).location;
-  if (!loc || typeof loc.origin !== "string") {
+function parseHttpOriginCandidate(raw: unknown): string | null {
+  if (typeof raw !== "string") {
     return null;
   }
-  const origin = loc.origin.trim();
-  if (/^https?:\/\/[^/]+$/i.test(origin)) {
-    return trimTrailingSlash(origin);
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "null") {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return trimTrailingSlash(parsed.origin);
+    }
+  } catch {
+    return null;
   }
   return null;
+}
+
+/**
+ * Extracts the real page HTTP(S) origin across standard browsers and NSH 0.10.1's
+ * isolated `about:blank` realm iframe (where `location.origin === "null"`, while
+ * `globalThis.origin` and `document.baseURI` carry the hosting site's origin).
+ */
+export function readBrowserHttpOrigin(): string | null {
+  const g = globalThis as {
+    readonly location?: {
+      readonly origin?: unknown;
+      readonly href?: unknown;
+    };
+    readonly origin?: unknown;
+    readonly document?: {
+      readonly baseURI?: unknown;
+    };
+  };
+
+  const fromLocationOrigin = parseHttpOriginCandidate(g.location?.origin);
+  if (fromLocationOrigin !== null) {
+    return fromLocationOrigin;
+  }
+
+  const fromGlobalOrigin = parseHttpOriginCandidate(g.origin);
+  if (fromGlobalOrigin !== null) {
+    return fromGlobalOrigin;
+  }
+
+  const fromBaseUri = parseHttpOriginCandidate(g.document?.baseURI);
+  if (fromBaseUri !== null) {
+    return fromBaseUri;
+  }
+
+  return parseHttpOriginCandidate(g.location?.href);
 }
 
 /**
@@ -177,7 +212,14 @@ export function resolveServerMediaUrl(
     }
     if (effectiveOrigin) {
       const baseParsed = new URL(effectiveOrigin);
-      if (parsed.hostname === baseParsed.hostname) {
+      if (parsed.origin === baseParsed.origin) {
+        if (normalizedBase === "") {
+          const relPath = parsed.pathname || "/";
+          if (relPath.startsWith("//")) {
+            return null;
+          }
+          return `${relPath}${parsed.search}`;
+        }
         return parsed.toString();
       }
     }

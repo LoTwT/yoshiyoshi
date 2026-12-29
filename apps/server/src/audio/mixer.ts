@@ -80,9 +80,25 @@ export interface AudioMixerOptions {
   readonly renderMix?: MixRenderExecutor;
 }
 
+export interface AcquiredVoiceAudio {
+  readonly filePath: string;
+  readonly cleanup?: () => Promise<void>;
+}
+
+export type VoiceAudioProvider = (
+  signal?: AbortSignal,
+) => Promise<AcquiredVoiceAudio | null>;
+
 export interface MixEpisodeAudioRequest {
   readonly episodeId: string;
-  readonly voiceMp3Path: string;
+  readonly voiceMp3Path?: string;
+  /**
+   * Lazy voice file provider (e.g. R2 object downloader):
+   * - Not invoked when a non-passthrough mix hits the 500 MiB LRU disk cache;
+   * - Invoked once per coalesced single-flight render under the flight's own `AbortSignal`
+   *   and cleaned up in the coalesced job's `finally` block.
+   */
+  readonly acquireVoiceMp3?: VoiceAudioProvider;
   readonly ambient: unknown;
   readonly gainStep: unknown;
   readonly timeoutMs?: number;
@@ -101,6 +117,8 @@ export interface MixEpisodeAudioResult {
   readonly cacheHit: boolean;
   readonly cacheKey: string | null;
   readonly sizeBytes: number;
+  /** Present when `passthrough === true` acquired a temporary file that the caller must release after streaming. */
+  readonly cleanup?: () => Promise<void>;
 }
 
 export interface MixCacheStats {
@@ -701,31 +719,100 @@ export class AudioMixer {
       gainStep: request.gainStep,
     });
 
-    const voiceStat = await stat(request.voiceMp3Path).catch(
-      (cause: unknown) => {
-        throw new AudioMixerError(
-          "VOICE_NOT_FOUND",
-          `Voice MP3 file does not exist: ${request.voiceMp3Path}`,
-          { cause },
-        );
-      },
-    );
-    if (!voiceStat.isFile() || voiceStat.size <= 0) {
+    if (
+      request.voiceMp3Path === undefined &&
+      request.acquireVoiceMp3 === undefined
+    ) {
       throw new AudioMixerError(
         "VOICE_NOT_FOUND",
-        `Voice MP3 file is empty or not a regular file: ${request.voiceMp3Path}`,
+        `Neither voiceMp3Path nor acquireVoiceMp3 provided for episode=${selection.episodeId}`,
       );
     }
 
     // Fast path: zero re-encoding when ambient is disabled or gainStep is 0
     if (selection.ambient === "none" || selection.gainStep === 0) {
+      if (request.voiceMp3Path !== undefined) {
+        const voiceStat = await stat(request.voiceMp3Path).catch(
+          (cause: unknown) => {
+            throw new AudioMixerError(
+              "VOICE_NOT_FOUND",
+              `Voice MP3 file does not exist: ${request.voiceMp3Path}`,
+              { cause },
+            );
+          },
+        );
+        if (!voiceStat.isFile() || voiceStat.size <= 0) {
+          throw new AudioMixerError(
+            "VOICE_NOT_FOUND",
+            `Voice MP3 file is empty or not a regular file: ${request.voiceMp3Path}`,
+          );
+        }
+        return {
+          filePath: request.voiceMp3Path,
+          passthrough: true,
+          cacheHit: false,
+          cacheKey: null,
+          sizeBytes: voiceStat.size,
+        };
+      }
+
+      if (request.signal?.aborted) {
+        throw new AudioMixerError(
+          "MIX_RENDER_FAILED",
+          `Mix request aborted before start for episode=${selection.episodeId}`,
+        );
+      }
+
+      const acquired = await request.acquireVoiceMp3!(request.signal);
+      if (acquired === null) {
+        throw new AudioMixerError(
+          "VOICE_NOT_FOUND",
+          `Voice MP3 object not found for episode=${selection.episodeId}`,
+        );
+      }
+      const acquiredStat = await stat(acquired.filePath).catch(
+        async (cause: unknown) => {
+          await acquired.cleanup?.().catch(() => undefined);
+          throw new AudioMixerError(
+            "VOICE_NOT_FOUND",
+            `Voice MP3 file does not exist: ${acquired.filePath}`,
+            { cause },
+          );
+        },
+      );
+      if (!acquiredStat.isFile() || acquiredStat.size <= 0) {
+        await acquired.cleanup?.().catch(() => undefined);
+        throw new AudioMixerError(
+          "VOICE_NOT_FOUND",
+          `Voice MP3 file is empty or not a regular file: ${acquired.filePath}`,
+        );
+      }
       return {
-        filePath: request.voiceMp3Path,
+        filePath: acquired.filePath,
         passthrough: true,
         cacheHit: false,
         cacheKey: null,
-        sizeBytes: voiceStat.size,
+        sizeBytes: acquiredStat.size,
+        ...(acquired.cleanup ? { cleanup: acquired.cleanup } : {}),
       };
+    }
+
+    if (request.voiceMp3Path !== undefined) {
+      const voiceStat = await stat(request.voiceMp3Path).catch(
+        (cause: unknown) => {
+          throw new AudioMixerError(
+            "VOICE_NOT_FOUND",
+            `Voice MP3 file does not exist: ${request.voiceMp3Path}`,
+            { cause },
+          );
+        },
+      );
+      if (!voiceStat.isFile() || voiceStat.size <= 0) {
+        throw new AudioMixerError(
+          "VOICE_NOT_FOUND",
+          `Voice MP3 file is empty or not a regular file: ${request.voiceMp3Path}`,
+        );
+      }
     }
 
     await this.ensureInitialized();
@@ -759,6 +846,7 @@ export class AudioMixer {
         cacheKey,
         episodeId: selection.episodeId,
         voiceMp3Path: request.voiceMp3Path,
+        acquireVoiceMp3: request.acquireVoiceMp3,
         ambient: ambientTrack,
         gainStep: nonZeroGain,
         timeoutMs: request.timeoutMs ?? this.timeoutMs,
@@ -852,7 +940,8 @@ export class AudioMixer {
   private async runCoalescedMixJob(params: {
     readonly cacheKey: string;
     readonly episodeId: string;
-    readonly voiceMp3Path: string;
+    readonly voiceMp3Path?: string;
+    readonly acquireVoiceMp3?: VoiceAudioProvider;
     readonly ambient: AmbientTrackId;
     readonly gainStep: Exclude<GainStep, 0>;
     readonly timeoutMs: number;
@@ -873,6 +962,7 @@ export class AudioMixer {
       this.cacheDir,
       `.${params.cacheKey}.${randomUUID()}.tmp.mp3`,
     );
+    let acquiredVoice: AcquiredVoiceAudio | null = null;
 
     try {
       const pendingDelete = this.pendingDeletions.get(params.cacheKey);
@@ -892,9 +982,38 @@ export class AudioMixer {
         return doubleCheckedHit;
       }
 
+      let resolvedVoicePath: string;
+      if (params.voiceMp3Path !== undefined) {
+        resolvedVoicePath = params.voiceMp3Path;
+      } else {
+        acquiredVoice = await params.acquireVoiceMp3!(params.signal);
+        if (acquiredVoice === null) {
+          throw new AudioMixerError(
+            "VOICE_NOT_FOUND",
+            `Voice MP3 object not found for episode=${params.episodeId}`,
+          );
+        }
+        const voiceStat = await stat(acquiredVoice.filePath).catch(
+          (cause: unknown) => {
+            throw new AudioMixerError(
+              "VOICE_NOT_FOUND",
+              `Acquired voice MP3 does not exist: ${acquiredVoice!.filePath}`,
+              { cause },
+            );
+          },
+        );
+        if (!voiceStat.isFile() || voiceStat.size <= 0) {
+          throw new AudioMixerError(
+            "VOICE_NOT_FOUND",
+            `Acquired voice MP3 is empty: ${acquiredVoice.filePath}`,
+          );
+        }
+        resolvedVoicePath = acquiredVoice.filePath;
+      }
+
       await this.renderMixExecutor({
         episodeId: params.episodeId,
-        voiceMp3Path: params.voiceMp3Path,
+        voiceMp3Path: resolvedVoicePath,
         ambient: params.ambient,
         ambientTrackPath,
         gainStep: params.gainStep,
@@ -962,6 +1081,9 @@ export class AudioMixer {
         sizeBytes: outStat.size,
       };
     } finally {
+      if (acquiredVoice?.cleanup) {
+        await acquiredVoice.cleanup().catch(() => undefined);
+      }
       await rm(tempMp3Path, { force: true }).catch(() => undefined);
       this.unpinKey(params.cacheKey);
       releaseSemaphore();

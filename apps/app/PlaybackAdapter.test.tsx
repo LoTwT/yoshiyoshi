@@ -12,6 +12,7 @@ import {
   buildMixEpisodeUrl,
   buildVoiceAudioUrl,
   createApiClient,
+  readBrowserHttpOrigin,
   resolveDefaultApiBaseUrl,
   resolveExternalOpenUrl,
   resolveRuntimeApiBaseUrl,
@@ -1418,28 +1419,62 @@ test("Same-origin relative API mode (baseUrl === '') drives createApiClient, Pla
     "/api/episodes/ep_same_01/mix-url?ambient=rain&gainStep=40&download=1",
   ]);
 
-  // Verify `PlaybackAdapter({ baseUrl: "" })` opens relative `/api/audio/...` & `/api/ambient/...`,
-  // and promotes relative export URL to `https://yoshi.example.com/api/...` when `location.origin` is present
+  // Verify `PlaybackAdapter({ baseUrl: "" })` inside a realistic NSH 0.10.1 `about:blank` realm iframe
+  // (`location.href === "about:blank"`, `location.origin === "null"`, `globalThis.origin` & `document.baseURI` set):
+  // - opens relative `/api/audio/...` & `/api/ambient/...` (avoiding `network.hosts: []` ERR_ACCESS_DENIED);
+  // - normalizes same-origin absolute media URLs back to relative `/api/...` paths while rejecting wrong port/scheme;
+  // - promotes relative export URL to `https://yoshi.example.com/api/...` so `openUrl` never throws `ERR_INVALID_URL`.
   const g = globalThis as Record<string, unknown>;
   const prevLocation = g.location;
+  const prevOrigin = g.origin;
+  const prevDocument = g.document;
   const prevRuntimeOverride = g.__YOSHI_API_BASE_URL__;
   g.location = {
-    origin: "https://yoshi.example.com",
-    protocol: "https:",
+    href: "about:blank",
+    origin: "null",
+    protocol: "about:",
+  };
+  g.origin = "https://yoshi.example.com";
+  g.document = {
+    baseURI: "https://yoshi.example.com/player/",
   };
   g.__YOSHI_API_BASE_URL__ = "";
 
   try {
     expect(resolveRuntimeApiBaseUrl()).toBe("");
+    expect(readBrowserHttpOrigin()).toBe("https://yoshi.example.com");
     expect(resolveExternalOpenUrl(mixSigned.url)).toBe(
       "https://yoshi.example.com/api/episodes/ep_same_01/mix?ambient=rain&gainStep=40&download=1&exp=1999999999&sig=mix_same",
     );
+
+    // Even if `globalThis.origin` is `"null"`, `document.baseURI` fallback still resolves the real HTTPS origin
+    g.origin = "null";
+    expect(readBrowserHttpOrigin()).toBe("https://yoshi.example.com");
+    expect(resolveExternalOpenUrl(mixSigned.url)).toBe(
+      "https://yoshi.example.com/api/episodes/ep_same_01/mix?ambient=rain&gainStep=40&download=1&exp=1999999999&sig=mix_same",
+    );
+    g.origin = "https://yoshi.example.com";
+
+    // Same-origin absolute URL normalizes to relative path when `baseUrl === ""` (preventing ERR_ACCESS_DENIED),
+    // whereas mismatched scheme or port is strictly rejected (`parsed.origin === baseParsed.origin`)
     expect(
       resolveServerMediaUrl(
-        "https://yoshi.example.com/api/audio/ep_same_01",
+        "https://yoshi.example.com/api/audio/ep_same_01?exp=1900000000&sig=ok",
         "",
       ),
-    ).toBe("https://yoshi.example.com/api/audio/ep_same_01");
+    ).toBe("/api/audio/ep_same_01?exp=1900000000&sig=ok");
+    expect(
+      resolveServerMediaUrl(
+        "http://yoshi.example.com/api/audio/ep_same_01",
+        "",
+      ),
+    ).toBeNull();
+    expect(
+      resolveServerMediaUrl(
+        "https://yoshi.example.com:8443/api/audio/ep_same_01",
+        "",
+      ),
+    ).toBeNull();
 
     const sameOriginPlayers: FakeAudioPlayer[] = [];
     const openedExternalUrls: string[] = [];
@@ -1462,7 +1497,8 @@ test("Same-origin relative API mode (baseUrl === '') drives createApiClient, Pla
     sameOriginAdapter.loadEpisode({
       ...SAMPLE_EPISODE,
       id: "ep_same_01",
-      audioUrl: "/api/audio/ep_same_01?exp=1999999999&sig=voice_same",
+      audioUrl:
+        "https://yoshi.example.com/api/audio/ep_same_01?exp=1999999999&sig=voice_same",
     });
     await sameOriginAdapter.play();
     expect(sameOriginPlayers).toHaveLength(2);
@@ -1480,6 +1516,10 @@ test("Same-origin relative API mode (baseUrl === '') drives createApiClient, Pla
   } finally {
     if (prevLocation === undefined) delete g.location;
     else g.location = prevLocation;
+    if (prevOrigin === undefined) delete g.origin;
+    else g.origin = prevOrigin;
+    if (prevDocument === undefined) delete g.document;
+    else g.document = prevDocument;
     if (prevRuntimeOverride === undefined) delete g.__YOSHI_API_BASE_URL__;
     else g.__YOSHI_API_BASE_URL__ = prevRuntimeOverride;
   }

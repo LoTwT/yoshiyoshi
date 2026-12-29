@@ -142,6 +142,75 @@ function createFileSliceStream(
   ) as ReadableStream<Uint8Array>;
 }
 
+export interface ServeAudioHeadMetadataOptions {
+  readonly sizeBytes: number;
+  readonly mtimeMs: number;
+  readonly rangeHeader?: string | null;
+  readonly ifRangeHeader?: string | null;
+  readonly contentType?: string;
+  readonly cacheControl?: string;
+  readonly contentDisposition?: string;
+}
+
+export function serveAudioHeadFromMetadata(
+  options: ServeAudioHeadMetadataOptions,
+): Response {
+  const totalSize = options.sizeBytes;
+  const etag = buildAudioEtag(totalSize, options.mtimeMs);
+  const contentType = options.contentType ?? "audio/mpeg";
+
+  const headers = new Headers();
+  headers.set("Accept-Ranges", "bytes");
+  headers.set("Content-Type", contentType);
+  headers.set("ETag", etag);
+  headers.set("Last-Modified", new Date(options.mtimeMs).toUTCString());
+  if (options.cacheControl) {
+    headers.set("Cache-Control", options.cacheControl);
+  }
+  if (options.contentDisposition) {
+    headers.set("Content-Disposition", options.contentDisposition);
+  }
+
+  const effectiveRangeHeader = isIfRangeSatisfied(
+    options.ifRangeHeader,
+    etag,
+    options.mtimeMs,
+  )
+    ? options.rangeHeader
+    : null;
+
+  const parsedRange = parseHttpByteRange(effectiveRangeHeader, totalSize);
+
+  if (parsedRange.kind === "unsatisfiable") {
+    const errHeaders = new Headers();
+    errHeaders.set("Accept-Ranges", "bytes");
+    errHeaders.set("Content-Range", `bytes */${totalSize}`);
+    errHeaders.set("Content-Length", "0");
+    return new Response(null, {
+      status: 416,
+      headers: errHeaders,
+    });
+  }
+
+  if (parsedRange.kind === "partial") {
+    headers.set(
+      "Content-Range",
+      `bytes ${parsedRange.start}-${parsedRange.end}/${totalSize}`,
+    );
+    headers.set("Content-Length", String(parsedRange.length));
+    return new Response(null, {
+      status: 206,
+      headers,
+    });
+  }
+
+  headers.set("Content-Length", String(totalSize));
+  return new Response(null, {
+    status: 200,
+    headers,
+  });
+}
+
 export interface ServeAudioRangeOptions {
   readonly method: string;
   readonly filePath: string;
