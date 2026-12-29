@@ -42,7 +42,31 @@ function emitHostAction(player, payload) {
   }
 }
 
-function installPlayerGainBridge(player) {
+/**
+ * Resumes `AudioContext` whenever it is neither `"running"` nor `"closed"`,
+ * covering both standard `"suspended"` and iOS Safari / WebKit `"interrupted"`.
+ */
+export function resumeAudioContextIfNeeded(playerLike) {
+  if (!playerLike || typeof playerLike.audioContext !== "function") {
+    return;
+  }
+  try {
+    const ctx = playerLike.audioContext();
+    if (
+      ctx &&
+      ctx.state !== "running" &&
+      ctx.state !== "closed" &&
+      typeof ctx.resume === "function"
+    ) {
+      Promise.resolve(ctx.resume()).catch(() => {});
+    }
+  } catch {
+    // Best-effort unlock/resume must never throw synchronously inside gestures.
+  }
+}
+
+function installPlayerGainBridge(player, options = {}) {
+  const volumeWritable = options.volumeWritable ?? true;
   const hasDom =
     typeof globalThis.window !== "undefined" &&
     typeof globalThis.document !== "undefined";
@@ -54,10 +78,16 @@ function installPlayerGainBridge(player) {
     typeof player.playerApply !== "function" ||
     typeof player.audioContext !== "function"
   ) {
-    return { installed: false, activeNodes: 0, lastError: null };
+    return {
+      installed: false,
+      activeNodes: 0,
+      lastError: null,
+      volumeWritable,
+    };
   }
 
   if (player._yoshiGainBridgeState) {
+    player._yoshiGainBridgeState.volumeWritable = volumeWritable;
     return player._yoshiGainBridgeState;
   }
 
@@ -65,12 +95,27 @@ function installPlayerGainBridge(player) {
     installed: true,
     activeNodes: 0,
     lastError: null,
+    volumeWritable,
   };
 
   const origPlayerElement = player.playerElement;
   const origPlayerApply = player.playerApply;
+  const origPlayerResume =
+    typeof player.playerResume === "function" ? player.playerResume : null;
   const origPlayerClose =
     typeof player.playerClose === "function" ? player.playerClose : null;
+
+  const failGainGraph = (self, entry, reason) => {
+    entry._yoshiGainFailed = true;
+    state.lastError = reason;
+    if (!state.volumeWritable) {
+      emitHostAction(self, {
+        action: "gain_bridge_failed",
+        reason,
+      });
+    }
+    return false;
+  };
 
   const ensureGainGraph = (self, entry, el) => {
     if (!entry || !el || entry._yoshiGain || entry._yoshiGainFailed) {
@@ -79,9 +124,13 @@ function installPlayerGainBridge(player) {
     try {
       const ctx = self.audioContext();
       if (!ctx || typeof ctx.createMediaElementSource !== "function") {
-        entry._yoshiGainFailed = true;
-        return false;
+        return failGainGraph(
+          self,
+          entry,
+          "AudioContext.createMediaElementSource unavailable",
+        );
       }
+      resumeAudioContextIfNeeded(self);
       const source = ctx.createMediaElementSource(el);
       const gain = ctx.createGain();
       const initialVol = clampUnit(entry.settings?.volume ?? 1);
@@ -94,9 +143,7 @@ function installPlayerGainBridge(player) {
         // iOS Safari has read-only HTMLMediaElement.volume (already 1).
       }
       const resumeOnPlay = () => {
-        if (ctx.state === "suspended" && typeof ctx.resume === "function") {
-          Promise.resolve(ctx.resume()).catch(() => {});
-        }
+        resumeAudioContextIfNeeded(self);
       };
       el.addEventListener("play", resumeOnPlay);
       entry._yoshiSource = source;
@@ -105,9 +152,7 @@ function installPlayerGainBridge(player) {
       state.activeNodes += 1;
       return true;
     } catch (err) {
-      entry._yoshiGainFailed = true;
-      state.lastError = String(err?.message ?? err);
-      return false;
+      return failGainGraph(self, entry, String(err?.message ?? err));
     }
   };
 
@@ -176,6 +221,13 @@ function installPlayerGainBridge(player) {
     param.value = targetVolume;
   };
 
+  if (origPlayerResume) {
+    player.playerResume = function yoshiPlayerResume(id) {
+      resumeAudioContextIfNeeded(this);
+      return origPlayerResume.call(this, id);
+    };
+  }
+
   if (origPlayerClose) {
     player.playerClose = function yoshiPlayerClose(id) {
       const entry = this.audioState?.()?.players?.get?.(id);
@@ -219,7 +271,13 @@ function setupMediaSessionController(player) {
     }
     handlersBound = true;
     const actions = [
-      ["play", () => emitHostAction(player, { action: "play" })],
+      [
+        "play",
+        () => {
+          resumeAudioContextIfNeeded(player);
+          emitHostAction(player, { action: "play" });
+        },
+      ],
       ["pause", () => emitHostAction(player, { action: "pause" })],
       ["stop", () => emitHostAction(player, { action: "stop" })],
       [
@@ -320,8 +378,8 @@ export async function createHost(player) {
   const hasDom =
     typeof globalThis.window !== "undefined" &&
     typeof globalThis.document !== "undefined";
-  const gainBridge = installPlayerGainBridge(player);
   const volumeWritable = hasDom ? probeHtmlAudioVolumeWritable() : true;
+  const gainBridge = installPlayerGainBridge(player, { volumeWritable });
   const mediaController = setupMediaSessionController(player);
 
   const handleMessage = (name, args) => {

@@ -206,6 +206,9 @@ export class PlaybackAdapter {
   private hostActionCleanup: (() => void) | null = null;
 
   private voiceEnded = false;
+  private voiceMetadataLoaded = false;
+  private mixMetadataLoaded = false;
+  private pendingVoiceSeekSec: number | null = null;
   private pendingMixSeekSec: number | null = null;
   private timerDeadlineMs: number | null = null;
   private pausedRemainingMs: number | null = null;
@@ -295,6 +298,16 @@ export class PlaybackAdapter {
             Number.isFinite(payload.seekTime)
           ) {
             this.seekTo(payload.seekTime);
+          } else if (action === "gain_bridge_failed") {
+            const prev = this.webCapabilitiesSig();
+            this.webCapabilitiesSig.set({
+              ...prev,
+              gainBridge: false,
+              volumeReadOnly: true,
+            });
+            if (this.engineModeSig() === "dual") {
+              this.degradeToSingleMix("readonly_volume", this.isActivelyPlaying());
+            }
           }
         },
       );
@@ -325,6 +338,14 @@ export class PlaybackAdapter {
     }
   }
 
+  private isVolumeReadOnlyWithoutGainBridge(): boolean {
+    const caps = this.webCapabilitiesSig();
+    return (
+      this.fallbackReasonSig() === "readonly_volume" ||
+      (caps.volumeReadOnly && !caps.gainBridge)
+    );
+  }
+
   private isActivelyPlaying(): boolean {
     const current = this.statusSig();
     return (
@@ -345,6 +366,9 @@ export class PlaybackAdapter {
     this.stopTimerTick();
     this.disposeAllPlayers();
     this.voiceEnded = false;
+    this.voiceMetadataLoaded = false;
+    this.mixMetadataLoaded = false;
+    this.pendingVoiceSeekSec = null;
     this.pendingMixSeekSec = null;
     this.timerDeadlineMs = null;
     this.pausedRemainingMs = null;
@@ -387,6 +411,9 @@ export class PlaybackAdapter {
     this.stopTimerTick();
     this.disposeAllPlayers();
     this.voiceEnded = false;
+    this.voiceMetadataLoaded = false;
+    this.mixMetadataLoaded = false;
+    this.pendingVoiceSeekSec = null;
     this.pendingMixSeekSec = null;
     this.timerDeadlineMs = null;
     this.pausedRemainingMs = null;
@@ -419,9 +446,18 @@ export class PlaybackAdapter {
     if (!episode) return;
 
     if (this.statusSig() === "ended") {
+      const knownDuration = this.durationSecSig();
+      const currentPos = this.currentTimeSecSig();
+      const hasCustomSeek =
+        !this.voiceEnded &&
+        currentPos > 0 &&
+        (knownDuration <= 0 || currentPos < Math.max(0, knownDuration - 0.5));
       this.voiceEnded = false;
-      this.currentTimeSecSig.set(0);
-      this.pendingMixSeekSec = 0;
+      if (!hasCustomSeek) {
+        this.currentTimeSecSig.set(0);
+        this.pendingVoiceSeekSec = null;
+        this.pendingMixSeekSec = null;
+      }
       this.pausedRemainingMs = null;
       this.timerDeadlineMs = null;
       this.disposeAllPlayers();
@@ -452,8 +488,11 @@ export class PlaybackAdapter {
       isAmbientTrackId(ambientId) && this.ambientVolumeSig() > 0;
 
     if (!this.voiceEnded && !this.voicePlayer) {
-      this.voicePlayer = this.createVoicePlayer(episode, targetVoiceVol);
       const resumeAt = this.currentTimeSecSig();
+      if (resumeAt > 0) {
+        this.pendingVoiceSeekSec = resumeAt;
+      }
+      this.voicePlayer = this.createVoicePlayer(episode, targetVoiceVol);
       if (resumeAt > 0) {
         try {
           this.voicePlayer.seek(resumeAt);
@@ -536,9 +575,14 @@ export class PlaybackAdapter {
     const fade = this.fadeMultiplierSig();
     const ambientId = this.ambientSig();
 
-    // If voice already finished and ambient tail is active, only 1 AudioPlayer is needed.
+    // If voice already finished and ambient tail is active, only 1 AudioPlayer is needed,
+    // except on read-only volume devices where bare ambient cannot be attenuated safely.
     if (this.voiceEnded) {
-      if (!isAmbientTrackId(ambientId) || this.ambientGainStepSig() === 0) {
+      if (
+        !isAmbientTrackId(ambientId) ||
+        this.ambientGainStepSig() === 0 ||
+        this.isVolumeReadOnlyWithoutGainBridge()
+      ) {
         this.finishPlaybackNaturally();
         return;
       }
@@ -639,6 +683,9 @@ export class PlaybackAdapter {
     this.stopTimerTick();
     this.disposeAllPlayers();
     this.voiceEnded = false;
+    this.voiceMetadataLoaded = false;
+    this.mixMetadataLoaded = false;
+    this.pendingVoiceSeekSec = null;
     this.pendingMixSeekSec = null;
     this.timerDeadlineMs = null;
     this.pausedRemainingMs = null;
@@ -682,32 +729,69 @@ export class PlaybackAdapter {
         ? Math.min(knownDuration, Math.max(0, targetSeconds))
         : Math.max(0, targetSeconds);
 
-    const wasAmbientTail = this.voiceEnded && this.statusSig() === "ambient_tail";
-    if (
-      wasAmbientTail &&
-      (knownDuration <= 0 || clamped < Math.max(0, knownDuration - 0.5))
-    ) {
-      // Seeking back from ambient tail revives the voice track at `clamped`.
+    const currentStatus = this.statusSig();
+    const withinPlayableRange =
+      knownDuration <= 0 || clamped < Math.max(0, knownDuration - 0.5);
+
+    if (this.voiceEnded && withinPlayableRange) {
       this.voiceEnded = false;
-      this.currentTimeSecSig.set(clamped);
       if (this.engineModeSig() === "single_mix") {
         this.disposeAmbientPlayer();
       }
-      void this.play();
+      this.currentTimeSecSig.set(clamped);
+      this.pendingVoiceSeekSec = clamped > 0 ? clamped : null;
+      this.pendingMixSeekSec = clamped > 0 ? clamped : null;
+
+      if (currentStatus === "ambient_tail") {
+        void this.play();
+        return;
+      }
+      if (currentStatus === "paused" || currentStatus === "ended") {
+        this.statusSig.set("paused");
+        this.syncMediaSession("paused");
+      }
       return;
     }
 
     this.currentTimeSecSig.set(clamped);
-    const activeVoice =
-      this.engineModeSig() === "dual" ? this.voicePlayer : this.mixPlayer;
-    if (activeVoice) {
-      try {
-        activeVoice.seek(clamped);
-      } catch {
-        this.pendingMixSeekSec = clamped;
+    if (currentStatus === "ended" && withinPlayableRange) {
+      this.pendingVoiceSeekSec = clamped > 0 ? clamped : null;
+      this.pendingMixSeekSec = clamped > 0 ? clamped : null;
+      this.statusSig.set("paused");
+      this.syncMediaSession("paused");
+      return;
+    }
+
+    if (this.engineModeSig() === "dual") {
+      if (this.voicePlayer) {
+        if (!this.voiceMetadataLoaded) {
+          this.pendingVoiceSeekSec = clamped > 0 ? clamped : null;
+        } else {
+          this.pendingVoiceSeekSec = null;
+        }
+        try {
+          this.voicePlayer.seek(clamped);
+        } catch {
+          this.pendingVoiceSeekSec = clamped > 0 ? clamped : null;
+        }
+      } else {
+        this.pendingVoiceSeekSec = clamped > 0 ? clamped : null;
       }
     } else {
-      this.pendingMixSeekSec = clamped;
+      if (this.mixPlayer) {
+        if (!this.mixMetadataLoaded) {
+          this.pendingMixSeekSec = clamped > 0 ? clamped : null;
+        } else {
+          this.pendingMixSeekSec = null;
+        }
+        try {
+          this.mixPlayer.seek(clamped);
+        } catch {
+          this.pendingMixSeekSec = clamped > 0 ? clamped : null;
+        }
+      } else {
+        this.pendingMixSeekSec = clamped > 0 ? clamped : null;
+      }
     }
     this.syncMediaSession(this.isActivelyPlaying() ? "playing" : "paused");
   }
@@ -736,7 +820,7 @@ export class PlaybackAdapter {
         this.timerDeadlineMs = null;
         this.pausedRemainingMs = null;
         this.stopTimerTick();
-        this.fadeMultiplierSig.set(1);
+        this.applyFadeMultiplier(1);
         this.sleepRemainingMsSig.set(null);
       } else if (wasPlaying && this.timerDeadlineMs === null) {
         this.timerDeadlineMs = this.now() + nextAutoStop;
@@ -796,15 +880,16 @@ export class PlaybackAdapter {
   setAmbientVolume(linear: number): void {
     const clamped = clampUnit(linear);
     const snapped = snapLinearToGainStep(clamped);
-    batch(() => {
-      this.ambientVolumeSig.set(clamped);
-      this.ambientGainStepSig.set(snapped);
-    });
 
     if (this.engineModeSig() === "single_mix") {
       this.setAmbientGainStep(snapped);
       return;
     }
+
+    batch(() => {
+      this.ambientVolumeSig.set(clamped);
+      this.ambientGainStepSig.set(snapped);
+    });
 
     const ambientId = this.ambientSig();
     if (!isAmbientTrackId(ambientId)) return;
@@ -901,8 +986,10 @@ export class PlaybackAdapter {
     }
 
     const wasPlaying = this.isActivelyPlaying();
+    const keepPosition = this.currentTimeSecSig();
     const episode = this.episodeSig();
     this.disposeAllPlayers();
+    this.pendingVoiceSeekSec = keepPosition > 0 ? keepPosition : null;
     batch(() => {
       this.engineModeSig.set("dual");
       this.fallbackReasonSig.set("none");
@@ -1005,7 +1092,10 @@ export class PlaybackAdapter {
   }
 
   private switchToSingleMixState(reason: PlaybackFallbackReason): void {
+    const keepPosition = this.currentTimeSecSig();
     this.disposeAllPlayers();
+    this.pendingVoiceSeekSec = null;
+    this.pendingMixSeekSec = keepPosition > 0 ? keepPosition : null;
     const snapped = snapLinearToGainStep(this.ambientVolumeSig());
     batch(() => {
       this.ambientGainStepSig.set(snapped);
@@ -1120,6 +1210,7 @@ export class PlaybackAdapter {
     episode: EpisodeSummary,
     initialVolume: number,
   ): AudioPlayerLike {
+    this.voiceMetadataLoaded = false;
     const src = buildVoiceAudioUrl(episode, this.baseUrl);
     const player = this.createAudioPlayer(src, {
       volume: initialVolume,
@@ -1130,14 +1221,20 @@ export class PlaybackAdapter {
     cleanups.push(
       player.on("load", (info) => {
         if (this.voicePlayer !== player) return;
+        this.voiceMetadataLoaded = true;
         if (Number.isFinite(info.duration) && info.duration > 0) {
           this.durationSecSig.set(info.duration);
         }
-        const resumeAt = this.currentTimeSecSig();
-        if (resumeAt > 0 && Math.abs(player.currentTime - resumeAt) > 0.5) {
-          try {
-            player.seek(resumeAt);
-          } catch {}
+        const pendingSeek = this.pendingVoiceSeekSec;
+        this.pendingVoiceSeekSec = null;
+        const resumeAt = pendingSeek ?? this.currentTimeSecSig();
+        if (resumeAt > 0) {
+          if (Math.abs(player.currentTime - resumeAt) > 0.5) {
+            try {
+              player.seek(resumeAt);
+            } catch {}
+          }
+          this.currentTimeSecSig.set(resumeAt);
         }
       }),
     );
@@ -1145,6 +1242,14 @@ export class PlaybackAdapter {
     cleanups.push(
       player.on("progress", (prog) => {
         if (this.voicePlayer !== player) return;
+        if (
+          this.pendingVoiceSeekSec !== null &&
+          this.pendingVoiceSeekSec > 0 &&
+          prog.currentTime < 0.5 &&
+          Math.abs(prog.currentTime - this.pendingVoiceSeekSec) > 0.5
+        ) {
+          return;
+        }
         if (Number.isFinite(prog.currentTime) && prog.currentTime >= 0) {
           this.currentTimeSecSig.set(prog.currentTime);
         }
@@ -1187,6 +1292,7 @@ export class PlaybackAdapter {
   private createAmbientPlayer(
     ambientId: Exclude<AmbientId, "none">,
     initialVolume: number,
+    options?: { readonly gracefulAutoStart?: () => boolean },
   ): AudioPlayerLike {
     const src = buildAmbientAudioUrl(ambientId, this.baseUrl);
     const player = this.createAudioPlayer(src, {
@@ -1198,6 +1304,11 @@ export class PlaybackAdapter {
     cleanups.push(
       player.on("error", (err) => {
         if (this.ambientPlayer !== player) return;
+        if (options?.gracefulAutoStart?.()) {
+          this.disposeAmbientPlayer();
+          this.finishPlaybackNaturally();
+          return;
+        }
         if (this.engineModeSig() === "dual" && !this.voiceEnded) {
           this.degradeToSingleMix("dual_conflict", this.isActivelyPlaying());
           return;
@@ -1214,6 +1325,7 @@ export class PlaybackAdapter {
     episode: EpisodeSummary,
     initialVolume: number,
   ): AudioPlayerLike {
+    this.mixMetadataLoaded = false;
     const src = buildMixEpisodeUrl(
       episode.id,
       {
@@ -1232,6 +1344,7 @@ export class PlaybackAdapter {
     cleanups.push(
       player.on("load", (info) => {
         if (this.mixPlayer !== player) return;
+        this.mixMetadataLoaded = true;
         if (Number.isFinite(info.duration) && info.duration > 0) {
           this.durationSecSig.set(info.duration);
         }
@@ -1241,6 +1354,7 @@ export class PlaybackAdapter {
           try {
             player.seek(target);
           } catch {}
+          this.currentTimeSecSig.set(target);
         }
       }),
     );
@@ -1248,6 +1362,14 @@ export class PlaybackAdapter {
     cleanups.push(
       player.on("progress", (prog) => {
         if (this.mixPlayer !== player) return;
+        if (
+          this.pendingMixSeekSec !== null &&
+          this.pendingMixSeekSec > 0 &&
+          prog.currentTime < 0.5 &&
+          Math.abs(prog.currentTime - this.pendingMixSeekSec) > 0.5
+        ) {
+          return;
+        }
         if (Number.isFinite(prog.currentTime) && prog.currentTime >= 0) {
           this.currentTimeSecSig.set(prog.currentTime);
         }
@@ -1312,7 +1434,11 @@ export class PlaybackAdapter {
     this.disposeVoicePlayer();
     this.disposeMixPlayer();
 
-    if (!keepAmbient) {
+    if (
+      !keepAmbient ||
+      (this.engineModeSig() === "single_mix" &&
+        this.isVolumeReadOnlyWithoutGainBridge())
+    ) {
       this.finishPlaybackNaturally();
       return;
     }
@@ -1328,12 +1454,28 @@ export class PlaybackAdapter {
     const amb = this.ambientSig();
     if (!this.ambientPlayer && isAmbientTrackId(amb)) {
       const vol = clampUnit(effectiveAmbientGain * this.fadeMultiplierSig());
-      this.ambientPlayer = this.createAmbientPlayer(amb, vol);
-      void this.ambientPlayer.play().catch((err) => {
-        if (!this.disposed) {
-          this.handleFatalPlayRejection(err);
-        }
+      let autoStartingInSingleMix = this.engineModeSig() === "single_mix";
+      const createdPlayer = this.createAmbientPlayer(amb, vol, {
+        gracefulAutoStart: () => autoStartingInSingleMix,
       });
+      this.ambientPlayer = createdPlayer;
+      void createdPlayer.play().then(
+        () => {
+          autoStartingInSingleMix = false;
+        },
+        (err) => {
+          if (this.disposed) return;
+          if (autoStartingInSingleMix) {
+            autoStartingInSingleMix = false;
+            if (this.ambientPlayer === createdPlayer) {
+              this.disposeAmbientPlayer();
+              this.finishPlaybackNaturally();
+            }
+            return;
+          }
+          this.handleFatalPlayRejection(err);
+        },
+      );
     }
     this.syncMediaSession("playing");
   }
@@ -1346,6 +1488,8 @@ export class PlaybackAdapter {
     batch(() => {
       this.fadeMultiplierSig.set(1);
       this.bufferingSig.set(false);
+      this.statusNoticeSig.set(null);
+      this.errorMessageSig.set(null);
       this.statusSig.set("ended");
     });
     this.syncMediaSession("none");
@@ -1409,6 +1553,7 @@ export class PlaybackAdapter {
   }
 
   private disposeVoicePlayer(): void {
+    this.voiceMetadataLoaded = false;
     for (const fn of this.voicePlayerCleanups) {
       try {
         fn();
@@ -1441,6 +1586,7 @@ export class PlaybackAdapter {
   }
 
   private disposeMixPlayer(): void {
+    this.mixMetadataLoaded = false;
     for (const fn of this.mixPlayerCleanups) {
       try {
         fn();
