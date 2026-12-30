@@ -1,4 +1,4 @@
-import { mkdir, open, type FileHandle } from "node:fs/promises";
+import { mkdir, open, rm, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 
 export type AudioFormatErrorCode =
@@ -429,6 +429,15 @@ export function decodeAudioPayload(
   }
 
   if (baseType === "audio/l16" || baseType === "audio/pcm") {
+    if (
+      params.codec !== undefined &&
+      params.codec.trim().toLowerCase() !== "pcm"
+    ) {
+      throw new AudioFormatError(
+        "UNSUPPORTED_WAV_FORMAT",
+        `Unsupported codec parameter for ${baseType}: ${JSON.stringify(params.codec)} (only "pcm" is supported)`,
+      );
+    }
     const mimeRate = parsePositiveIntParam(
       params.rate ?? params.samplerate,
       "rate",
@@ -649,6 +658,7 @@ export class StereoWavFileWriter {
   private readonly scratchBuffer: Buffer;
   private readonly silenceBuffer: Buffer;
   private dataBytesWritten = 0;
+  private closed = false;
   private finalized = false;
 
   private constructor(
@@ -680,6 +690,7 @@ export class StereoWavFileWriter {
       return new StereoWavFileWriter(filePath, sampleRate, handle);
     } catch (error) {
       await handle.close().catch(() => undefined);
+      await rm(filePath, { force: true }).catch(() => undefined);
       throw error;
     }
   }
@@ -693,7 +704,7 @@ export class StereoWavFileWriter {
   }
 
   private ensureOpen(): FileHandle {
-    if (this.finalized || this.handle === null) {
+    if (this.closed || this.handle === null) {
       throw new AudioFormatError(
         "WAV_WRITER_CLOSED",
         "StereoWavFileWriter is already closed",
@@ -813,7 +824,7 @@ export class StereoWavFileWriter {
 
   async finalize(): Promise<StereoWavFinalizeResult> {
     const handle = this.ensureOpen();
-    this.finalized = true;
+    this.closed = true;
     this.handle = null;
     try {
       const finalHeader = createWavHeaderBuffer({
@@ -823,6 +834,7 @@ export class StereoWavFileWriter {
       });
       await writeBufferFully(handle, finalHeader, WAV_HEADER_BYTES, 0);
       await handle.close();
+      this.finalized = true;
       const totalFrames = this.dataBytesWritten / 4;
       return {
         filePath: this.filePath,
@@ -835,16 +847,20 @@ export class StereoWavFileWriter {
       };
     } catch (error) {
       await handle.close().catch(() => undefined);
+      await rm(this.filePath, { force: true }).catch(() => undefined);
       throw error;
     }
   }
 
   async abort(): Promise<void> {
     const handle = this.handle;
-    this.finalized = true;
+    this.closed = true;
     this.handle = null;
     if (handle !== null) {
       await handle.close().catch(() => undefined);
+    }
+    if (!this.finalized) {
+      await rm(this.filePath, { force: true }).catch(() => undefined);
     }
   }
 }

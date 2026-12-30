@@ -144,6 +144,23 @@ test("decodeAudioPayload parses audio/l16 s16le raw PCM with MIME parameters", (
     (err: unknown) =>
       err instanceof AudioFormatError && err.code === "INVALID_AUDIO_PARAMS",
   );
+  assert.equal(
+    decodeAudioPayload(rawStereo, "audio/pcm; codec=PCM; rate=24000; channels=2")
+      .sampleRate,
+    24_000,
+  );
+  for (const badMime of [
+    "audio/L16; codec=ulaw; rate=24000",
+    "audio/pcm; codec=alaw; rate=24000",
+    "audio/l16; codec=opus; rate=24000",
+  ]) {
+    assert.throws(
+      () => decodeAudioPayload(rawStereo, badMime),
+      (err: unknown) =>
+        err instanceof AudioFormatError && err.code === "UNSUPPORTED_WAV_FORMAT",
+      `Expected UNSUPPORTED_WAV_FORMAT for ${badMime}`,
+    );
+  }
   assert.throws(
     () =>
       decodeAudioPayload(
@@ -223,6 +240,24 @@ test("StereoWavFileWriter streams multi-chunk stereo frames and backfills exact 
           1 / 32767 + 1e-5,
       );
     }
+
+    // abort() on an active unfinalized writer closes handle AND deletes partial WAV from disk
+    const abortedPath = path.join(tmpDir, "partial-aborted.wav");
+    const abortedWriter = await StereoWavFileWriter.open(
+      abortedPath,
+      sampleRate,
+    );
+    await abortedWriter.appendSilenceFrames(512);
+    assert.equal((await stat(abortedPath)).isFile(), true);
+    await abortedWriter.abort();
+    await assert.rejects(
+      () => stat(abortedPath),
+      (err: NodeJS.ErrnoException) => err.code === "ENOENT",
+    );
+
+    // Calling abort() after finalize() succeeded must NEVER delete the finalized WAV
+    await writer.abort();
+    assert.equal((await stat(wavPath)).size, 44 + expectedTotalFrames * 4);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

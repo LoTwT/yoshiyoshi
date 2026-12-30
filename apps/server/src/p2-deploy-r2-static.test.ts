@@ -37,6 +37,7 @@ import {
 } from "./storage/audio-store.ts";
 import {
   EMPTY_PAYLOAD_SHA256,
+  encodeS3CanonicalUri,
   presignAwsSigV4Url,
   sha256Hex,
   signAwsSigV4Headers,
@@ -1148,8 +1149,187 @@ test("YOSHI_TRUST_PROXY=1 prioritizes O(1) rightmost X-Forwarded-For over unstri
       proxySocketEnv,
     );
     assert.equal(throttledRealIp.status, 429);
+
+    // 4) Blank / whitespace-only `X-Forwarded-For` (`""` or `"   "`) MUST NOT fall through to spoofed `X-Real-IP`!
+    //    `198.51.100.123` is currently blocked (429), whereas socket `127.0.0.1` is clean (200).
+    for (const blankXff of ["", "    "]) {
+      const blankXffRes = await runtime.app.request(
+        "/api/me",
+        {
+          headers: {
+            Authorization: `Bearer ${validInvite.plaintextCode}`,
+            "x-forwarded-for": blankXff,
+            "x-real-ip": "198.51.100.123",
+          },
+        },
+        proxySocketEnv,
+      );
+      assert.equal(blankXffRes.status, 200);
+    }
+
+    // 5) `extractRightmostForwardedIp` pre-rejects raw trailing segment > 256 chars before trimming
+    const oversizedSingleSegment = `${" ".repeat(250)}203.0.113.9`; // 261 raw chars > 256
+    assert.equal(extractRightmostForwardedIp(oversizedSingleSegment), null);
+    assert.equal(
+      extractRightmostForwardedIp(`10.0.0.1,${oversizedSingleSegment}`),
+      null,
+    );
+    const withinLimitSegment = `${" ".repeat(20)}203.0.113.9`; // 31 raw chars <= 256
+    assert.equal(
+      extractRightmostForwardedIp(`10.0.0.1,${withinLimitSegment}`),
+      "203.0.113.9",
+    );
   } finally {
     await runtime.close();
     await rm(tempDir, { recursive: true, force: true });
   }
+});
+
+test("AWS SigV4 normalizes unencoded/pre-encoded RFC 3986 path segments and signs optional sessionToken in headers and presigned URLs", () => {
+  const fixedNow = new Date("2026-12-30T04:00:00.000Z");
+  const credentialsWithToken = {
+    accessKeyId: "ASIAEXAMPLEKEY123",
+    secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    region: "auto",
+    sessionToken: "FwoGZXIvYXdzEBYaDHSessionTokenValue==",
+  };
+
+  // Unencoded sub-delims `!$'()*+,;=:@` in URL.pathname must normalize identically to pre-encoded paths while keeping `~` and `/`
+  const rawSpecialUrl = new URL(
+    "https://acct.r2.cloudflarestorage.com/yoshi-bucket/dir~v1/ep!$'()*+,;=:@~%7e 100%25.mp3",
+  );
+  const preEncodedUrl = new URL(
+    "https://acct.r2.cloudflarestorage.com/yoshi-bucket/dir~v1/ep%21%24%27%28%29%2A%2B%2C%3B%3D%3A%40~~%20100%25.mp3",
+  );
+
+  const expectedCanonicalUri =
+    "/yoshi-bucket/dir~v1/ep%21%24%27%28%29%2A%2B%2C%3B%3D%3A%40~~%20100%25.mp3";
+
+  const signedRaw = signAwsSigV4Headers({
+    method: "PUT",
+    url: rawSpecialUrl,
+    credentials: credentialsWithToken,
+    now: fixedNow,
+    payloadHash: EMPTY_PAYLOAD_SHA256,
+  });
+  const signedPreEncoded = signAwsSigV4Headers({
+    method: "PUT",
+    url: preEncodedUrl,
+    credentials: credentialsWithToken,
+    now: fixedNow,
+    payloadHash: EMPTY_PAYLOAD_SHA256,
+  });
+
+  assert.equal(
+    signedRaw.canonicalRequest.split("\n")[1],
+    expectedCanonicalUri,
+  );
+  assert.equal(signedRaw.signature, signedPreEncoded.signature);
+  assert.equal(signedRaw.url, signedPreEncoded.url);
+  assert.equal(
+    signedRaw.signedHeaders.includes("x-amz-security-token"),
+    true,
+  );
+  assert.equal(
+    signedRaw.headers["x-amz-security-token"],
+    credentialsWithToken.sessionToken,
+  );
+
+  const presignedRaw = presignAwsSigV4Url({
+    method: "GET",
+    url: rawSpecialUrl,
+    credentials: credentialsWithToken,
+    expiresSec: 900,
+    now: fixedNow,
+  });
+  const presignedPreEncoded = presignAwsSigV4Url({
+    method: "GET",
+    url: preEncodedUrl,
+    credentials: credentialsWithToken,
+    expiresSec: 900,
+    now: fixedNow,
+  });
+
+  assert.equal(
+    presignedRaw.canonicalRequest.split("\n")[1],
+    expectedCanonicalUri,
+  );
+  assert.equal(presignedRaw.signature, presignedPreEncoded.signature);
+  assert.equal(presignedRaw.url, presignedPreEncoded.url);
+  const parsedPresigned = new URL(presignedRaw.url);
+  assert.equal(
+    parsedPresigned.searchParams.get("X-Amz-Security-Token"),
+    credentialsWithToken.sessionToken,
+  );
+
+  // Octet-level RFC 3986 segment normalization: non-UTF-8 `%ff`, mixed `%7e%20%ff`, bare `%` (`100%raw` / `%GG`), and 2nd-pass idempotency
+  assert.equal(encodeS3CanonicalUri("/bucket/%ff"), "/bucket/%FF");
+  assert.equal(
+    encodeS3CanonicalUri("/bucket/%7e%20%ff"),
+    "/bucket/~%20%FF",
+  );
+  assert.equal(
+    encodeS3CanonicalUri("/bucket/100%raw/%GG/trail%"),
+    "/bucket/100%25raw/%25GG/trail%25",
+  );
+
+  const octetCases = [
+    "/bucket/%ff",
+    "/bucket/%7e%20%ff",
+    "/bucket/100%raw/%GG/trail%",
+    "/yoshi-bucket/dir~v1/ep!$'()*+,;=:@~%7e%20%ff/100%raw.mp3",
+  ];
+  for (const inputPath of octetCases) {
+    const once = encodeS3CanonicalUri(inputPath);
+    const twice = encodeS3CanonicalUri(once);
+    assert.equal(twice, once, `Expected idempotency for ${inputPath}`);
+  }
+
+  const rawNonUtf8Url = new URL(
+    "https://acct.r2.cloudflarestorage.com/yoshi-bucket/%7e%20%ff/100%raw.mp3",
+  );
+  const canonicalNonUtf8Url = new URL(
+    "https://acct.r2.cloudflarestorage.com/yoshi-bucket/~%20%FF/100%25raw.mp3",
+  );
+  const signedNonUtf8A = signAwsSigV4Headers({
+    method: "GET",
+    url: rawNonUtf8Url,
+    credentials: credentialsWithToken,
+    now: fixedNow,
+    payloadHash: EMPTY_PAYLOAD_SHA256,
+  });
+  const signedNonUtf8B = signAwsSigV4Headers({
+    method: "GET",
+    url: canonicalNonUtf8Url,
+    credentials: credentialsWithToken,
+    now: fixedNow,
+    payloadHash: EMPTY_PAYLOAD_SHA256,
+  });
+  assert.equal(
+    signedNonUtf8A.canonicalRequest.split("\n")[1],
+    "/yoshi-bucket/~%20%FF/100%25raw.mp3",
+  );
+  assert.equal(signedNonUtf8A.url, signedNonUtf8B.url);
+  assert.equal(signedNonUtf8A.signature, signedNonUtf8B.signature);
+
+  const presignedNonUtf8A = presignAwsSigV4Url({
+    method: "GET",
+    url: rawNonUtf8Url,
+    credentials: credentialsWithToken,
+    expiresSec: 900,
+    now: fixedNow,
+  });
+  const presignedNonUtf8B = presignAwsSigV4Url({
+    method: "GET",
+    url: canonicalNonUtf8Url,
+    credentials: credentialsWithToken,
+    expiresSec: 900,
+    now: fixedNow,
+  });
+  assert.equal(
+    presignedNonUtf8A.canonicalRequest.split("\n")[1],
+    "/yoshi-bucket/~%20%FF/100%25raw.mp3",
+  );
+  assert.equal(presignedNonUtf8A.url, presignedNonUtf8B.url);
+  assert.equal(presignedNonUtf8A.signature, presignedNonUtf8B.signature);
 });

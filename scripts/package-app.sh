@@ -15,7 +15,8 @@ TARGET=""
 OUT_DIR_RAW=""
 API_ORIGIN=""
 SAME_ORIGIN="0"
-R2_ORIGIN=""
+R2_ORIGINS_RAW=""
+R2_ORIGIN_FLAG_COUNT="0"
 
 usage() {
   cat <<'EOF'
@@ -30,7 +31,7 @@ API Origin (choose one):
   --api-origin <https://domain>  Production HTTPS API origin (required for macos & android; supported on web)
 
 Optional:
-  --r2-origin <https://domain>   Cloudflare R2 HTTPS origin (endpoint or custom media domain) for 302 audio redirects
+  --r2-origin <https://domain>   Cloudflare R2 HTTPS origin(s) for 302 audio redirects (repeatable or comma-separated)
   --out <dir>                    Output directory (default: <repo>/dist/packages)
   -h, --help                     Show this help message
 EOF
@@ -86,15 +87,32 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --r2-origin)
-      if [ "$#" -lt 2 ]; then
-        echo "error: --r2-origin requires an https:// URL" >&2
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "error: --r2-origin requires at least one https:// URL" >&2
         exit 1
       fi
-      R2_ORIGIN="$2"
+      R2_ORIGIN_FLAG_COUNT="$((R2_ORIGIN_FLAG_COUNT + 1))"
+      if [ -z "$R2_ORIGINS_RAW" ]; then
+        R2_ORIGINS_RAW="$2"
+      else
+        R2_ORIGINS_RAW="${R2_ORIGINS_RAW}
+$2"
+      fi
       shift 2
       ;;
     --r2-origin=*)
-      R2_ORIGIN="${1#--r2-origin=}"
+      R2_ORIGIN_VAL="${1#--r2-origin=}"
+      if [ -z "$R2_ORIGIN_VAL" ]; then
+        echo "error: --r2-origin requires at least one https:// URL" >&2
+        exit 1
+      fi
+      R2_ORIGIN_FLAG_COUNT="$((R2_ORIGIN_FLAG_COUNT + 1))"
+      if [ -z "$R2_ORIGINS_RAW" ]; then
+        R2_ORIGINS_RAW="$R2_ORIGIN_VAL"
+      else
+        R2_ORIGINS_RAW="${R2_ORIGINS_RAW}
+$R2_ORIGIN_VAL"
+      fi
       shift
       ;;
     *)
@@ -254,7 +272,7 @@ cp -R "$APP_SRC_DIR/web" "$STAGE_APP_DIR/web"
 ln -s "$APP_SRC_DIR/node_modules" "$STAGE_APP_DIR/node_modules"
 
 # Generate production-converged nsh.json and src/build-config.ts inside STAGE_APP_DIR
-node - "$APP_SRC_DIR/nsh.json" "$STAGE_APP_DIR" "$TARGET" "$SAME_ORIGIN" "$API_ORIGIN" "$R2_ORIGIN" <<'NODE'
+node - "$APP_SRC_DIR/nsh.json" "$STAGE_APP_DIR" "$TARGET" "$SAME_ORIGIN" "$API_ORIGIN" "$R2_ORIGIN_FLAG_COUNT" "$R2_ORIGINS_RAW" <<'NODE'
 const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
@@ -267,7 +285,8 @@ const [
   target,
   sameOriginFlag,
   rawApiOrigin,
-  rawR2Origin,
+  rawR2FlagCount,
+  rawR2Origins,
 ] = process.argv;
 
 const FORBIDDEN_LOOPBACK_HOSTS = new Set([
@@ -326,20 +345,39 @@ function parseStrictHttpsOrigin(raw, flagName) {
 }
 
 const sameOrigin = sameOriginFlag === "1";
+const r2FlagCount = Number(rawR2FlagCount || "0");
 const allowedHosts = [];
+const allowedHostsLower = new Set();
 let buildApiBaseUrl = "";
+
+function pushUniqueHost(hostname) {
+  const key = hostname.toLowerCase();
+  if (!allowedHostsLower.has(key)) {
+    allowedHostsLower.add(key);
+    allowedHosts.push(key);
+  }
+}
 
 try {
   if (!sameOrigin) {
     const apiInfo = parseStrictHttpsOrigin(rawApiOrigin, "--api-origin");
     buildApiBaseUrl = apiInfo.origin;
-    allowedHosts.push(apiInfo.hostname);
+    pushUniqueHost(apiInfo.hostname);
   }
 
-  if (rawR2Origin && rawR2Origin.trim().length > 0) {
-    const r2Info = parseStrictHttpsOrigin(rawR2Origin.trim(), "--r2-origin");
-    if (!allowedHosts.includes(r2Info.hostname)) {
-      allowedHosts.push(r2Info.hostname);
+  if (r2FlagCount > 0) {
+    const segments = (rawR2Origins || "")
+      .split(/\r?\n/)
+      .flatMap((line) => line.split(","))
+      .map((entry) => entry.trim());
+    if (segments.length === 0 || segments.some((entry) => entry.length === 0)) {
+      throw new Error(
+        "--r2-origin must not contain empty entries when provided",
+      );
+    }
+    for (const entry of segments) {
+      const r2Info = parseStrictHttpsOrigin(entry, "--r2-origin");
+      pushUniqueHost(r2Info.hostname);
     }
   }
 } catch (err) {

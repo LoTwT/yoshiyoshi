@@ -217,3 +217,84 @@ test("EpisodeRepository transactionally heals all non-terminal zombie tasks on s
     await rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test("EpisodeRepository migrates legacy Phase 1 SQLite schema by adding owner_id and backfilling 'dev:local' only on private episodes", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "yoshi-p1-migrate-"));
+  const dbPath = path.join(tempDir, "legacy-phase1.sqlite");
+
+  try {
+    // Construct an authentic Phase 1 `episodes` table lacking `owner_id` and `title_customized`
+    const rawLegacyDb = new DatabaseSync(dbPath);
+    rawLegacyDb.exec(`
+      CREATE TABLE episodes (
+        id TEXT PRIMARY KEY,
+        visibility TEXT NOT NULL DEFAULT 'private',
+        title TEXT NOT NULL,
+        preset_id TEXT NOT NULL,
+        voice TEXT NOT NULL,
+        playback_mode TEXT NOT NULL DEFAULT 'headphones',
+        custom_hint TEXT,
+        duration_target_min INTEGER NOT NULL,
+        duration_actual_sec REAL,
+        script_json TEXT,
+        audio_key TEXT,
+        status TEXT NOT NULL,
+        progress_done INTEGER NOT NULL DEFAULT 0,
+        progress_total INTEGER NOT NULL DEFAULT 0,
+        error_code TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT
+      );
+    `);
+    const insertStmt = rawLegacyDb.prepare(`
+      INSERT INTO episodes (
+        id, visibility, title, preset_id, voice, playback_mode,
+        duration_target_min, duration_actual_sec, audio_key, status,
+        progress_done, progress_total, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, 'headphones', 3, 180.0, ?, 'ready', 4, 4, '2026-12-20T12:00:00.000Z', ?)
+    `);
+    insertStmt.run(
+      "ep_legacy_priv_01",
+      "private",
+      "旧バージョンのマイ音声",
+      "yoshiyoshi_comfort",
+      "Achernar",
+      "ep_legacy_priv_01.mp3",
+      "2026-12-27T12:00:00.000Z",
+    );
+    insertStmt.run(
+      "curated_legacy_01",
+      "public_curated",
+      "旧バージョンの厳選音声",
+      "rainy_night_talk",
+      "Despina",
+      "curated_legacy_01.mp3",
+      null,
+    );
+    rawLegacyDb.close();
+
+    const migratedRepo = new EpisodeRepository(dbPath);
+    try {
+      const privRec = migratedRepo.getEpisodeRecord("ep_legacy_priv_01");
+      assert.ok(privRec !== null);
+      assert.equal(privRec.ownerId, "dev:local");
+      assert.equal(privRec.visibility, "private");
+
+      const curatedRec = migratedRepo.getEpisodeRecord("curated_legacy_01");
+      assert.ok(curatedRec !== null);
+      assert.equal(curatedRec.ownerId, null);
+      assert.equal(curatedRec.visibility, "public_curated");
+
+      const visibleToLocalDev =
+        migratedRepo.listVisibleEpisodeRecords("dev:local");
+      assert.deepEqual(
+        visibleToLocalDev.map((r) => r.record.id).sort(),
+        ["curated_legacy_01", "ep_legacy_priv_01"],
+      );
+    } finally {
+      migratedRepo.close();
+    }
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});

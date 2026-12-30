@@ -215,6 +215,49 @@ export interface SavePreferencesResult {
   readonly error?: string;
 }
 
+export interface QueuedPreferenceWrite {
+  readonly preferences: UserPreferences;
+  readonly serialized: string;
+  readonly bytes: number;
+}
+
+/**
+ * Serializes `Storage.setItem(PREFERENCES_STORAGE_KEY, ...)` calls into a strict
+ * FIFO queue so rapid consecutive UI updates never overwrite newer snapshots with
+ * slower earlier writes.
+ */
+export function createSerialPreferenceWriter(
+  storage: StorageLike = Storage,
+): (entry: QueuedPreferenceWrite) => Promise<SavePreferencesResult> {
+  let writeChain: Promise<void> = Promise.resolve();
+
+  return (entry: QueuedPreferenceWrite): Promise<SavePreferencesResult> => {
+    const task = writeChain.then(async (): Promise<SavePreferencesResult> => {
+      try {
+        await storage.setItem(PREFERENCES_STORAGE_KEY, entry.serialized);
+        return {
+          saved: true,
+          bytes: entry.bytes,
+          preferences: entry.preferences,
+        };
+      } catch (err) {
+        return {
+          saved: false,
+          bytes: entry.bytes,
+          preferences: entry.preferences,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    });
+
+    writeChain = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
+  };
+}
+
 export async function savePreferences(
   next: Partial<UserPreferences>,
   current: UserPreferences = DEFAULT_USER_PREFERENCES,

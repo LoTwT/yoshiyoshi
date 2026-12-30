@@ -132,6 +132,35 @@ const DEFAULT_WEB_CAPABILITIES: WebAudioCapabilities = {
   mediaSession: false,
 };
 
+export const MIN_SIGNED_MIX_URL_REMAINING_TTL_MS = 10 * 60_000;
+
+interface CachedSignedMixUrlEntry {
+  readonly url: string;
+  readonly expiresAtMs: number | null;
+}
+
+function parseSignedUrlExpiresAtMs(rawUrl: string): number | null {
+  const queryStart = rawUrl.indexOf("?");
+  if (queryStart === -1) {
+    return null;
+  }
+  const hashStart = rawUrl.indexOf("#", queryStart);
+  const queryString =
+    hashStart === -1
+      ? rawUrl.slice(queryStart + 1)
+      : rawUrl.slice(queryStart + 1, hashStart);
+  const params = new URLSearchParams(queryString);
+  const rawExp = params.get("exp");
+  if (!rawExp || !/^\d+$/.test(rawExp)) {
+    return null;
+  }
+  const expSeconds = Number(rawExp);
+  if (!Number.isFinite(expSeconds) || expSeconds <= 0) {
+    return null;
+  }
+  return expSeconds * 1000;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -230,7 +259,10 @@ export class PlaybackAdapter {
   private mixPlayerCleanups: (() => void)[] = [];
   private hostActionCleanup: (() => void) | null = null;
 
-  private readonly signedMixUrlCache = new Map<string, string>();
+  private readonly signedMixUrlCache = new Map<
+    string,
+    CachedSignedMixUrlEntry
+  >();
   private urlRenewalAttempts = 0;
   private urlRenewalBaselineSec: number | null = null;
   private urlRenewalInFlight = false;
@@ -411,6 +443,21 @@ export class PlaybackAdapter {
     return `${episodeId}:${query.ambient}:${query.gainStep}:${dl}`;
   }
 
+  private getFreshCachedSignedMixUrl(cacheKey: string): string | null {
+    const cached = this.signedMixUrlCache.get(cacheKey);
+    if (!cached) {
+      return null;
+    }
+    if (
+      cached.expiresAtMs !== null &&
+      cached.expiresAtMs - this.now() < MIN_SIGNED_MIX_URL_REMAINING_TTL_MS
+    ) {
+      this.signedMixUrlCache.delete(cacheKey);
+      return null;
+    }
+    return cached.url;
+  }
+
   private async obtainMixUrl(
     episode: EpisodeSummary,
     query: MixEpisodeQuery,
@@ -428,9 +475,9 @@ export class PlaybackAdapter {
     ) {
       const cacheKey = this.buildMixCacheKey(episode.id, normalizedQuery);
       if (!options?.forceRefresh) {
-        const cached = this.signedMixUrlCache.get(cacheKey);
-        if (cached) {
-          return cached;
+        const cachedUrl = this.getFreshCachedSignedMixUrl(cacheKey);
+        if (cachedUrl !== null) {
+          return cachedUrl;
         }
       }
       const rawSigned = await this.resolveSignedMixUrl(
@@ -440,7 +487,10 @@ export class PlaybackAdapter {
       const resolved =
         resolveServerMediaUrl(rawSigned, this.baseUrl) ??
         buildMixEpisodeUrl(episode.id, normalizedQuery, this.baseUrl);
-      this.signedMixUrlCache.set(cacheKey, resolved);
+      this.signedMixUrlCache.set(cacheKey, {
+        url: resolved,
+        expiresAtMs: parseSignedUrlExpiresAtMs(resolved),
+      });
       return resolved;
     }
 
@@ -748,10 +798,10 @@ export class PlaybackAdapter {
         episode.visibility === "private" &&
         this.resolveSignedMixUrl !== undefined
       ) {
-        const cached = this.signedMixUrlCache.get(
+        const cached = this.getFreshCachedSignedMixUrl(
           this.buildMixCacheKey(episode.id, mixQuery),
         );
-        if (cached) {
+        if (cached !== null) {
           resolvedMixSrc = cached;
         } else {
           this.statusSig.set("loading");
@@ -1223,10 +1273,10 @@ export class PlaybackAdapter {
       gainStep: this.ambientGainStepSig(),
       download: 1,
     };
-    const cached = this.signedMixUrlCache.get(
+    const cached = this.getFreshCachedSignedMixUrl(
       this.buildMixCacheKey(episode.id, query),
     );
-    if (cached) {
+    if (cached !== null) {
       return cached;
     }
     return buildMixEpisodeUrl(episode.id, query, this.baseUrl);
@@ -1235,11 +1285,15 @@ export class PlaybackAdapter {
   async exportMixMp3(): Promise<ExportMp3Result | null> {
     const episode = this.episodeSig();
     if (!episode) return null;
-    const rawUrl = await this.obtainMixUrl(episode, {
-      ambient: this.ambientSig(),
-      gainStep: this.ambientGainStepSig(),
-      download: 1,
-    });
+    const rawUrl = await this.obtainMixUrl(
+      episode,
+      {
+        ambient: this.ambientSig(),
+        gainStep: this.ambientGainStepSig(),
+        download: 1,
+      },
+      { forceRefresh: true },
+    );
     const url = resolveExternalOpenUrl(rawUrl);
     const result = await this.openExternalUrl(url);
     return {

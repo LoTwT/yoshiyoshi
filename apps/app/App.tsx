@@ -32,6 +32,7 @@ import {
 import {
   AudioPlayer,
   Scroll,
+  Storage,
   Text,
   View,
   batch,
@@ -66,8 +67,12 @@ import {
 import {
   DEFAULT_USER_PREFERENCES,
   MAX_DEV_TOKEN_CHARS,
+  MAX_PREFERENCES_BYTES,
+  createSerialPreferenceWriter,
   loadPreferences,
-  savePreferences,
+  sanitizePreferences,
+  utf8ByteLength,
+  type SavePreferencesResult,
   type UserPreferences,
 } from "./src/preferences";
 import {
@@ -344,10 +349,32 @@ function App(): JSX.Element {
     adapter.dispose();
   });
 
-  const persistPreferencePatch = async (patch: Partial<UserPreferences>) => {
-    const result = await savePreferences(patch, prefs());
-    prefs.set(result.preferences);
-    return result;
+  const enqueuePreferenceWrite = createSerialPreferenceWriter(Storage);
+
+  const persistPreferencePatch = (
+    patch: Partial<UserPreferences>,
+  ): Promise<SavePreferencesResult> => {
+    const current = prefs();
+    const nextSnapshot = sanitizePreferences({
+      ...current,
+      ...patch,
+    });
+    const serialized = JSON.stringify(nextSnapshot);
+    const bytes = utf8ByteLength(serialized);
+    if (bytes >= MAX_PREFERENCES_BYTES) {
+      return Promise.resolve({
+        saved: false,
+        bytes,
+        preferences: current,
+        error: `Preferences payload (${bytes} B) exceeds ${MAX_PREFERENCES_BYTES} B budget`,
+      });
+    }
+    prefs.set(nextSnapshot);
+    return enqueuePreferenceWrite({
+      preferences: nextSnapshot,
+      serialized,
+      bytes,
+    });
   };
 
   const isEpisodeFavorited = (ep: EpisodeSummary): boolean => {

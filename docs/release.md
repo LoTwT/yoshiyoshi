@@ -25,7 +25,7 @@
 |---|---|---|
 | `YOSHI_HOST` | `0.0.0.0`（容器内）或 `127.0.0.1`（宿主机反代后） | 非回环绑定自动强制启用严格 `invite` 模式 |
 | `YOSHI_AUTH_MODE` | `invite` | 生产强制使用邀请码 SHA-256 鉴权，禁用 `dev` 模式 |
-| `YOSHI_SIGNING_SECRET` | **必填（`>= 32` 字符）** | 通过 `openssl rand -base64 36` 生成；未满足长度服务直接 Fail-Closed 拒绝启动 |
+| `YOSHI_SIGNING_SECRET` | **必填（`>= 32` 字符）** | 通过 `openssl rand -base64 32` 生成；未满足长度或使用示例占位符（`replace-with-*`）时服务直接 Fail-Closed 拒绝启动 |
 | `GEMINI_API_KEY` | 在线生成必填 | Gemini 3.8 Flash / TTS `v1beta` 标准密钥（仅通过运行期环境变量或平台 Secret 注入） |
 | `YOSHI_DATA_DIR` | `/data` | 持久化挂载点（含 `yoshiyoshi.sqlite`、`ambient/`、`mix-cache/` 及本地 `episodes/`） |
 | `YOSHI_WEB_DIR` | `/app/web` | 启用 Hono 同源静态 Web 托管（精确返回 `.wasm` `application/wasm` 与 WASM CSP） |
@@ -48,9 +48,9 @@
 # 1. 构建镜像（本地磁盘存储模式）
 docker build -t yoshiyoshi:latest .
 
-# （可选）若启用 Cloudflare R2，将 R2 域名传入构建参数：
+# （可选）若启用 Cloudflare R2，将 R2 域名（支持逗号分隔同时传入 R2_ENDPOINT 与 R2_PUBLIC_BASE_URL）传入构建参数：
 docker build \
-  --build-arg R2_ORIGIN="https://<account-id>.r2.cloudflarestorage.com" \
+  --build-arg R2_ORIGIN="https://<account-id>.r2.cloudflarestorage.com,https://media.yoshi.example.com" \
   -t yoshiyoshi:latest .
 
 # 2. 创建持久化卷并启动容器（仅向宿主机回环暴露 8787，由宿主机 Nginx/Caddy 提供 HTTPS）
@@ -235,7 +235,7 @@ docker exec yoshiyoshi node /app/apps/server/dist/cli/invite.js revoke <invite-i
 所有客户端生产打包统一通过 [../scripts/package-app.sh](../scripts/package-app.sh)（兼容 macOS `/bin/bash` 3.2）执行。该脚本在隔离临时目录中生成生产收敛版 `nsh.json` 与 `src/build-config.ts`（**绝不改动 Git 跟踪的 `apps/app/nsh.json` 与源码**，退出时通过 `trap EXIT` 清理）：
 - 彻底移除 `127.0.0.1`、`localhost`、`10.0.2.2` 与全部 `capabilities.network.http` 明文规则；
 - 将 `capabilities.openUrl.schemes` 严格收敛为 `["https"]`；
-- 将 `capabilities.network.hosts` 严格收敛为 `--api-origin`（及可选 `--r2-origin`）对应的 HTTPS 域名。
+- 将 `capabilities.network.hosts` 严格收敛为 `--api-origin`（及可选 `--r2-origin`，支持重复传入或逗号分隔多个 HTTPS Origin 并自动去重）对应的 HTTPS 域名。
 
 默认输出目录为 `dist/packages`（可通过 `--out <dir>` 覆盖）。
 
@@ -245,11 +245,14 @@ docker exec yoshiyoshi node /app/apps/server/dist/cli/invite.js revoke <invite-i
 # 同源单容器部署（客户端发起相对路径 /api/* 请求）
 pnpm package:web -- --same-origin
 
-# 若启用了 R2 302 重定向，同时声明 R2 域名：
-pnpm package:web -- --same-origin --r2-origin https://<account-id>.r2.cloudflarestorage.com
+# 若启用了 R2 302 重定向，同时声明 R2 域名（支持逗号分隔或重复传入 --r2-origin，以同时覆盖 R2_ENDPOINT 与 R2_PUBLIC_BASE_URL）：
+pnpm package:web -- --same-origin \
+  --r2-origin https://<account-id>.r2.cloudflarestorage.com,https://media.yoshi.example.com
 
-# 若前后端分离部署在不同 HTTPS 域名：
-pnpm package:web -- --api-origin https://api.yoshi.example.com --r2-origin https://<account-id>.r2.cloudflarestorage.com
+# 若前后端分离部署在不同 HTTPS 域名（亦可重复传入 --r2-origin）：
+pnpm package:web -- --api-origin https://api.yoshi.example.com \
+  --r2-origin https://<account-id>.r2.cloudflarestorage.com \
+  --r2-origin https://media.yoshi.example.com
 ```
 
 脚本会自动校验 `dist/packages/yoshiyoshi/` 下 `index.html`、`*.wasm`、`host.*.js` 齐全，提取并写出 `capabilities.json`，同时校验产物内零回环地址与零明文 `http` 规则。

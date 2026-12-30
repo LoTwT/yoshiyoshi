@@ -858,4 +858,31 @@ test("Storage recovers safely from corrupt JSON and persists lightweight prefere
 
   const savedRaw = app.storage()[PREFERENCES_STORAGE_KEY]!;
   expect(savedRaw.length).toBeLessThan(4096);
+
+  // Rapid consecutive preference updates synchronously merge onto prefs Signal and persist all fields without stale-snapshot overwrite
+  await Promise.all([
+    app.press("id:voice-option-Enceladus"),
+    app.press("id:duration-option-10"),
+    app.press("id:create-ambient-fireplace"),
+    app.press("id:create-gain-80"),
+  ]);
+
+  await app.waitUntil(() => {
+    const raw = app.storage()[PREFERENCES_STORAGE_KEY];
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as {
+      defaultPreset?: string;
+      defaultVoice?: string;
+      defaultDurationTier?: number;
+      defaultAmbient?: string;
+      defaultGainStep?: number;
+    };
+    return (
+      parsed.defaultPreset === "sleep_breathing" &&
+      parsed.defaultVoice === "Enceladus" &&
+      parsed.defaultDurationTier === 10 &&
+      parsed.defaultAmbient === "fireplace" &&
+      parsed.defaultGainStep === 80
+    );
+  });
 });

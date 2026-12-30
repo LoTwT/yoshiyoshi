@@ -30,16 +30,88 @@ export function encodeRfc3986(value: string): string {
   );
 }
 
+function parseAsciiHexNibble(charCode: number): number {
+  if (charCode >= 0x30 && charCode <= 0x39) {
+    return charCode - 0x30;
+  }
+  if (charCode >= 0x41 && charCode <= 0x46) {
+    return charCode - 0x41 + 10;
+  }
+  if (charCode >= 0x61 && charCode <= 0x66) {
+    return charCode - 0x61 + 10;
+  }
+  return -1;
+}
+
+function isRfc3986UnreservedOctet(byte: number): boolean {
+  return (
+    (byte >= 0x41 && byte <= 0x5a) || // A-Z
+    (byte >= 0x61 && byte <= 0x7a) || // a-z
+    (byte >= 0x30 && byte <= 0x39) || // 0-9
+    byte === 0x2d || // -
+    byte === 0x2e || // .
+    byte === 0x5f || // _
+    byte === 0x7e // ~
+  );
+}
+
+function formatNormalizedOctet(byte: number): string {
+  if (isRfc3986UnreservedOctet(byte)) {
+    return String.fromCharCode(byte);
+  }
+  return `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+}
+
+function normalizeCanonicalUriSegment(segment: string): string {
+  if (segment.length === 0) {
+    return "";
+  }
+  let out = "";
+  let literalStart = 0;
+  let i = 0;
+
+  while (i < segment.length) {
+    if (segment.charCodeAt(i) === 0x25 && i + 2 < segment.length) {
+      const hi = parseAsciiHexNibble(segment.charCodeAt(i + 1));
+      const lo = parseAsciiHexNibble(segment.charCodeAt(i + 2));
+      if (hi !== -1 && lo !== -1) {
+        if (i > literalStart) {
+          const utf8Bytes = Buffer.from(segment.slice(literalStart, i), "utf8");
+          for (let b = 0; b < utf8Bytes.length; b += 1) {
+            out += formatNormalizedOctet(utf8Bytes[b]!);
+          }
+        }
+        out += formatNormalizedOctet((hi << 4) | lo);
+        i += 3;
+        literalStart = i;
+        continue;
+      }
+    }
+    i += 1;
+  }
+
+  if (literalStart < segment.length) {
+    const utf8Bytes = Buffer.from(segment.slice(literalStart), "utf8");
+    for (let b = 0; b < utf8Bytes.length; b += 1) {
+      out += formatNormalizedOctet(utf8Bytes[b]!);
+    }
+  }
+
+  return out;
+}
+
 /**
  * S3 / Cloudflare R2 SigV4 canonical URI path encoding:
- * single-encodes each `/` segment per RFC 3986 while preserving `/` separators.
+ * normalizes each `/` segment at the octet level (parsing `%[0-9A-Fa-f]{2}` directly
+ * as raw octets and UTF-8 encoding remaining literal characters) per RFC 3986 while
+ * preserving unreserved characters (`A-Za-z0-9-._~`) and `/` separators.
  */
 export function encodeS3CanonicalUri(pathname: string): string {
+  if (!pathname) {
+    return "/";
+  }
   const normalized = pathname.startsWith("/") ? pathname : `/${pathname}`;
-  return normalized
-    .split("/")
-    .map((segment) => encodeRfc3986(segment))
-    .join("/");
+  return normalized.split("/").map(normalizeCanonicalUriSegment).join("/");
 }
 
 export function formatAmzTimestamps(now: Date): {
@@ -102,6 +174,7 @@ export interface AwsSigV4Credentials {
   readonly secretAccessKey: string;
   readonly region: string;
   readonly service?: string;
+  readonly sessionToken?: string;
 }
 
 export interface AwsSigV4HeaderSignInput {
@@ -141,6 +214,10 @@ export function signAwsSigV4Headers(
   headerMap.set("host", input.url.host);
   headerMap.set("x-amz-content-sha256", payloadHash);
   headerMap.set("x-amz-date", amzDate);
+  const sessionToken = input.credentials.sessionToken?.trim();
+  if (sessionToken) {
+    headerMap.set("x-amz-security-token", normalizeHeaderValue(sessionToken));
+  }
 
   const sortedNames = [...headerMap.keys()].sort();
   const canonicalHeaders = sortedNames
@@ -153,7 +230,7 @@ export function signAwsSigV4Headers(
     queryEntries.push([key, value]);
   });
   const canonicalQuery = buildCanonicalQueryString(queryEntries);
-  const canonicalUri = input.url.pathname || "/";
+  const canonicalUri = encodeS3CanonicalUri(input.url.pathname || "/");
 
   const canonicalRequest = [
     input.method,
@@ -253,10 +330,14 @@ export function presignAwsSigV4Url(
   ]);
   queryEntries.push(["X-Amz-Date", amzDate]);
   queryEntries.push(["X-Amz-Expires", String(input.expiresSec)]);
+  const sessionToken = input.credentials.sessionToken?.trim();
+  if (sessionToken) {
+    queryEntries.push(["X-Amz-Security-Token", sessionToken]);
+  }
   queryEntries.push(["X-Amz-SignedHeaders", "host"]);
 
   const canonicalQuery = buildCanonicalQueryString(queryEntries);
-  const canonicalUri = input.url.pathname || "/";
+  const canonicalUri = encodeS3CanonicalUri(input.url.pathname || "/");
   const canonicalHeaders = `host:${input.url.host}\n`;
   const signedHeaders = "host";
 
