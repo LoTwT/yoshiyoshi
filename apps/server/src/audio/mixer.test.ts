@@ -569,3 +569,85 @@ test("AudioMixer renders real ffmpeg 96kbps stereo MP3 aligned to voice duration
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("AudioMixer passes explicit -i to ffprobe (safe for leading-dash paths) and shares a single deadline across ffprobe + ffmpeg", async () => {
+  const tmpDir = await mkdtemp(
+    path.join(os.tmpdir(), "yoshiyoshi-mixer-budget-"),
+  );
+  const cacheDir = path.join(tmpDir, "cache");
+  const ambientDir = path.join(tmpDir, "ambient");
+  const voiceFile = path.join(tmpDir, "-leading-dash-voice.mp3");
+  const rainFile = path.join(ambientDir, "rain.mp3");
+  const argsLogPath = path.join(tmpDir, "ffprobe-args.txt");
+  const ffmpegStartedPath = path.join(tmpDir, "ffmpeg-started.txt");
+  const fakeFfprobeSh = path.join(tmpDir, "fake-ffprobe.sh");
+  const fakeFfmpegSh = path.join(tmpDir, "fake-ffmpeg.sh");
+
+  try {
+    await mkdir(ambientDir, { recursive: true });
+    await writeFile(voiceFile, Buffer.alloc(1024, 0x41));
+    await writeFile(rainFile, Buffer.alloc(1024, 0x42));
+
+    await writeFile(
+      fakeFfprobeSh,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--warmup" ]; then exit 0; fi',
+        `for arg in "$@"; do printf '%s\\n' "$arg"; done > "${argsLogPath}"`,
+        "sleep 0.13",
+        "printf '12.5\\n'",
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+
+    await writeFile(
+      fakeFfmpegSh,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--warmup" ]; then exit 0; fi',
+        `printf 'started\\n' > "${ffmpegStartedPath}"`,
+        "sleep 0.16",
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+
+    await runSubprocess(fakeFfprobeSh, ["--warmup"]);
+    await runSubprocess(fakeFfmpegSh, ["--warmup"]);
+
+    // Combined ffprobe (130ms) + ffmpeg (160ms) = 290ms > shared 220ms budget -> ffprobe finishes, ffmpeg times out!
+    const mixer = new AudioMixer({
+      cacheDir,
+      ambientDir,
+      ffprobeBinary: fakeFfprobeSh,
+      ffmpegBinary: fakeFfmpegSh,
+      timeoutMs: 220,
+    });
+
+    await assert.rejects(
+      () =>
+        mixer.mix({
+          episodeId: "ep_budget_01",
+          voiceMp3Path: voiceFile,
+          ambient: "rain",
+          gainStep: 40,
+        }),
+      (err: unknown) =>
+        err instanceof AudioMixerError &&
+        err.code === "MIX_RENDER_FAILED" &&
+        /timed out/i.test(err.message),
+    );
+
+    assert.equal((await readFile(ffmpegStartedPath, "utf8")).trim(), "started");
+    const recordedProbeArgs = (await readFile(argsLogPath, "utf8"))
+      .split(/\r?\n/)
+      .filter((line) => line.length > 0);
+    const dashIIndex = recordedProbeArgs.indexOf("-i");
+    assert.ok(
+      dashIIndex >= 0,
+      `Expected '-i' in ffprobe args: ${recordedProbeArgs.join(" ")}`,
+    );
+    assert.equal(recordedProbeArgs[dashIIndex + 1], voiceFile);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

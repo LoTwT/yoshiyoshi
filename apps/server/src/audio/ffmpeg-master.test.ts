@@ -390,3 +390,80 @@ test("FfmpegMaster rejects pure-silence input cleanly without leaking temporary 
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("FfmpegMaster shares a single deadline budget across Pass 1 + Pass 2 and deduplicates child kill escalation on timeout + abort", async () => {
+  const tmpDir = await mkdtemp(
+    path.join(os.tmpdir(), "yoshiyoshi-ffmpeg-deadline-"),
+  );
+  const inputWavPath = path.join(tmpDir, "in.wav");
+  const outMp3Path = path.join(tmpDir, "out.mp3");
+  const fakeFfmpegSh = path.join(tmpDir, "fake-ffmpeg.sh");
+  const callsLogPath = path.join(tmpDir, "ffmpeg-calls.log");
+
+  try {
+    const tone = synthesizeWhisperPhrase(24_000, 0.5, 7);
+    await writeFile(
+      inputWavPath,
+      encodeFloat32WavBuffer([tone, tone], 24_000),
+    );
+
+    await writeFile(
+      fakeFfmpegSh,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--warmup" ]; then exit 0; fi',
+        `printf 'call\\n' >> "${callsLogPath}"`,
+        "sleep 0.14",
+        'printf \'%s\\n\' \'{"input_i":"-23.0","input_tp":"-4.0","input_lra":"5.0","input_thresh":"-33.0","target_offset":"0.5","normalization_type":"linear"}\' >&2',
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+    // Warm macOS vnode exec policy cache once so timing measures only Pass 1 + Pass 2 budget
+    await runSubprocess(fakeFfmpegSh, ["--warmup"]);
+
+    // Each pass sleeps 140ms: Pass 1 (< 220ms) succeeds, Pass 2 only gets ~80ms remaining budget and times out!
+    const scriptedMaster = new FfmpegMaster({
+      ffmpegBinary: fakeFfmpegSh,
+      timeoutMs: 220,
+    });
+
+    const startedMs = Date.now();
+    await assert.rejects(
+      () =>
+        scriptedMaster.masterWavToMp3({
+          inputWavPath,
+          outputMp3Path: outMp3Path,
+        }),
+      (err: unknown) =>
+        err instanceof FfmpegMasterError && err.code === "SUBPROCESS_TIMEOUT",
+    );
+    const elapsedMs = Date.now() - startedMs;
+    const callCount = (await readFile(callsLogPath, "utf8"))
+      .trim()
+      .split(/\r?\n/).length;
+    assert.equal(callCount, 2, "Expected Pass 1 to succeed and Pass 2 to start");
+    assert.ok(
+      elapsedMs < 360,
+      `Expected Pass 1 + Pass 2 shared 220ms deadline to abort Pass 2 early (elapsed=${elapsedMs}ms)`,
+    );
+
+    // Simultaneous timeout + AbortSignal.abort() on a SIGTERM-ignoring process must cleanly settle once without duplicate escalation timers
+    const abortCtrl = new AbortController();
+    const stubbornTask = runSubprocess(
+      process.execPath,
+      [
+        "-e",
+        'process.on("SIGTERM", () => { console.error("SIGTERM"); setTimeout(() => process.exit(0), 60); }); setInterval(() => {}, 1000);',
+      ],
+      { timeoutMs: 25, signal: abortCtrl.signal },
+    );
+    setTimeout(() => abortCtrl.abort(), 30);
+    await assert.rejects(
+      () => stubbornTask,
+      (err: unknown) =>
+        err instanceof FfmpegMasterError && err.code === "SUBPROCESS_TIMEOUT",
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

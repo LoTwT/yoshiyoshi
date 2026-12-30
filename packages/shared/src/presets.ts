@@ -232,23 +232,34 @@ export const AMBIENTS: readonly AmbientMeta[] = [
   },
 ];
 
-export const PRESET_MAP: Readonly<Record<PresetId, PresetMeta>> = {
-  yoshiyoshi_comfort: PRESETS[0]!,
-  sleep_breathing: PRESETS[1]!,
-  rainy_night_talk: PRESETS[2]!,
-  goodnight_counting: PRESETS[3]!,
-};
+export function buildCatalogMap<
+  K extends string,
+  T extends { readonly id: K },
+>(
+  expectedIds: readonly K[],
+  entries: readonly T[],
+  catalogName: string,
+): Readonly<Record<K, T>> {
+  const map = {} as Record<K, T>;
+  for (const entry of entries) {
+    if (Object.prototype.hasOwnProperty.call(map, entry.id)) {
+      throw new Error(`Duplicate ${catalogName} id: ${entry.id}`);
+    }
+    map[entry.id] = entry;
+  }
+  for (const id of expectedIds) {
+    if (!Object.prototype.hasOwnProperty.call(map, id)) {
+      throw new Error(`Missing ${catalogName} entry for id: ${id}`);
+    }
+  }
+  return Object.freeze(map);
+}
 
-export const VOICE_MAP: Readonly<Record<VoiceId, VoiceMeta>> = {
-  Achernar: VOICES[0]!,
-  Despina: VOICES[1]!,
-  Aoede: VOICES[2]!,
-  Enceladus: VOICES[3]!,
-};
+export const PRESET_MAP: Readonly<Record<PresetId, PresetMeta>> =
+  buildCatalogMap(PRESET_IDS, PRESETS, "preset");
 
-export const AMBIENT_MAP: Readonly<Record<AmbientId, AmbientMeta>> = {
-  none: AMBIENTS[0]!,
-  rain: AMBIENTS[1]!,
-  fireplace: AMBIENTS[2]!,
-  night_breeze: AMBIENTS[3]!,
-};
+export const VOICE_MAP: Readonly<Record<VoiceId, VoiceMeta>> =
+  buildCatalogMap(VOICE_IDS, VOICES, "voice");
+
+export const AMBIENT_MAP: Readonly<Record<AmbientId, AmbientMeta>> =
+  buildCatalogMap(AMBIENT_IDS, AMBIENTS, "ambient");

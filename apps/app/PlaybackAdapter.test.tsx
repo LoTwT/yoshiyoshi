@@ -27,8 +27,11 @@ import {
   DEFAULT_USER_PREFERENCES,
   MAX_PREFERENCES_BYTES,
   PREFERENCES_STORAGE_KEY,
+  createSerialPreferenceWriter,
   loadPreferences,
+  sanitizePreferences,
   savePreferences,
+  utf8ByteLength,
   type StorageLike,
 } from "./src/preferences";
 import {
@@ -1036,6 +1039,56 @@ test("Storage preferences enforce < 4 KiB ceiling and sanitize malformed fields"
   );
   const fallbackFromOversized = await loadPreferences(memStorage);
   expect(fallbackFromOversized).toEqual(DEFAULT_USER_PREFERENCES);
+
+  // Serialized preference writer prevents a slow earlier setItem from overwriting a faster subsequent patch
+  const writeOrder: string[] = [];
+  let releaseFirstWrite: (() => void) | null = null;
+  let setCallCount = 0;
+  const slowFirstStorage: StorageLike = {
+    getItem: async (k) => backing.get(k) ?? null,
+    setItem: async (k, v) => {
+      setCallCount += 1;
+      if (setCallCount === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirstWrite = resolve;
+        });
+      }
+      writeOrder.push(v);
+      backing.set(k, v);
+    },
+    removeItem: async (k) => {
+      backing.delete(k);
+    },
+  };
+
+  let signalState = DEFAULT_USER_PREFERENCES;
+  const enqueue = createSerialPreferenceWriter(slowFirstStorage);
+  const patchSyncAndQueue = (patch: Partial<typeof DEFAULT_USER_PREFERENCES>) => {
+    signalState = sanitizePreferences({ ...signalState, ...patch });
+    const serialized = JSON.stringify(signalState);
+    return enqueue({
+      preferences: signalState,
+      serialized,
+      bytes: utf8ByteLength(serialized),
+    });
+  };
+
+  const p1 = patchSyncAndQueue({ defaultVoice: "Despina" });
+  const p2 = patchSyncAndQueue({ defaultDurationTier: 10 });
+
+  // Signal state already synchronously merged BOTH patches before Storage I/O completed
+  expect(signalState.defaultVoice).toBe("Despina");
+  expect(signalState.defaultDurationTier).toBe(10);
+  await Promise.resolve();
+  expect(setCallCount).toBe(1); // p2 is queued behind p1, not racing concurrently
+
+  releaseFirstWrite!();
+  await Promise.all([p1, p2]);
+  expect(setCallCount).toBe(2);
+  expect(writeOrder).toHaveLength(2);
+  const finalPersisted = await loadPreferences(slowFirstStorage);
+  expect(finalPersisted.defaultVoice).toBe("Despina");
+  expect(finalPersisted.defaultDurationTier).toBe(10);
 });
 
 test("buildVoiceAudioUrl rejects protocol-relative //... URLs and finishPlaybackNaturally resets sleepRemainingMs", async () => {
@@ -1215,6 +1268,50 @@ test("PlaybackAdapter uses signed /mix-url for private episodes and auto-renews 
     "http://127.0.0.1:8787/api/episodes/ep_unit_01/mix?ambient=fireplace&gainStep=60&download=1&exp=1999999999&sig=mix_sig_3",
   ]);
   singleMixAdapter.dispose();
+
+  // 3) Private episode exportMixMp3 refreshes signed URL after >2h idle stay, and signedMixUrlCache evicts entries with <10m TTL remaining
+  let exportClockMs = 1_700_000_000_000;
+  let timedSignCalls = 0;
+  const timedOpenedUrls: string[] = [];
+  const timedPlayers: FakeAudioPlayer[] = [];
+
+  const timedAdapter = new PlaybackAdapter({
+    now: () => exportClockMs,
+    initialEngineMode: "single_mix",
+    initialAmbient: "rain",
+    initialGainStep: 40,
+    resolveSignedMixUrl: async (episodeId, query) => {
+      timedSignCalls += 1;
+      const expSec = Math.floor(exportClockMs / 1000) + 7200; // 2h TTL
+      return `/api/episodes/${episodeId}/mix?ambient=${query.ambient}&gainStep=${query.gainStep}&download=${query.download ?? 0}&exp=${expSec}&sig=timed_${timedSignCalls}`;
+    },
+    openExternalUrl: async (url) => {
+      timedOpenedUrls.push(url);
+      return { opened: true };
+    },
+    createAudioPlayer: (src, opts) => {
+      const p = new FakeAudioPlayer(src, opts);
+      timedPlayers.push(p);
+      return p;
+    },
+  });
+
+  timedAdapter.loadEpisode(SAMPLE_EPISODE, { ambient: "rain", gainStep: 40 });
+  const firstExport = await timedAdapter.exportMixMp3();
+  expect(firstExport?.url).toContain("sig=timed_1");
+  expect(timedAdapter.buildExportUrl()).toContain("sig=timed_1");
+
+  // Advance clock by 1h55m (only 5m left < 10m freshness threshold): cached entry is treated as stale,
+  // and exportMixMp3 forces a fresh signed download URL after >2h total elapsed!
+  exportClockMs += 115 * 60_000;
+  expect(timedAdapter.buildExportUrl()).not.toContain("sig=timed_1");
+
+  exportClockMs += 15 * 60_000; // Now 2h10m after first export (first URL completely expired)
+  const secondExport = await timedAdapter.exportMixMp3();
+  expect(timedSignCalls).toBe(2);
+  expect(secondExport?.url).toContain("sig=timed_2");
+  expect(timedOpenedUrls[1]).toContain("sig=timed_2");
+  timedAdapter.dispose();
 });
 
 test("PlaybackAdapter disposes ambientPlayer on fatal error and isolates urlRenewalInFlight/urlRenewalAttempts across loadEpisode switches", async () => {

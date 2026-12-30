@@ -13,6 +13,7 @@ import {
 import {
   DEFAULT_FFMPEG_TIMEOUT_MS,
   FfmpegMasterError,
+  resolveRemainingSubprocessTimeoutMs,
   runSubprocess,
 } from "./ffmpeg-master.ts";
 
@@ -326,6 +327,7 @@ async function probeAudioDurationSec(
       "format=duration",
       "-of",
       "default=noprint_wrappers=1:nokey=1",
+      "-i",
       audioPath,
     ],
     { timeoutMs, signal },
@@ -630,11 +632,16 @@ export class AudioMixer {
   }
 
   private async renderWithFfmpeg(job: MixRenderJobParams): Promise<void> {
+    const deadlineMs = job.timeoutMs > 0 ? Date.now() + job.timeoutMs : null;
     try {
       const voiceDurationSec = await probeAudioDurationSec(
         this.ffprobeBinary,
         job.voiceMp3Path,
-        job.timeoutMs,
+        resolveRemainingSubprocessTimeoutMs(
+          deadlineMs,
+          job.timeoutMs,
+          this.ffprobeBinary,
+        ),
         job.signal,
       );
 
@@ -692,7 +699,11 @@ export class AudioMixer {
           job.outputTempMp3Path,
         ],
         {
-          timeoutMs: job.timeoutMs,
+          timeoutMs: resolveRemainingSubprocessTimeoutMs(
+            deadlineMs,
+            job.timeoutMs,
+            this.ffmpegBinary,
+          ),
           signal: job.signal,
         },
       );

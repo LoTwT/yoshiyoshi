@@ -972,10 +972,12 @@ async function main(): Promise<void> {
   );
 }
 
-main().catch((err: unknown) => {
-  const apiKey = process.env.GEMINI_API_KEY?.trim() ?? "";
-  const message =
-    err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-  process.stderr.write(`${redactPotentialApiKeys(message, apiKey)}\n`);
-  process.exitCode = 1;
-});
+if (import.meta.main) {
+  main().catch((err: unknown) => {
+    const apiKey = process.env.GEMINI_API_KEY?.trim() ?? "";
+    const message =
+      err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    process.stderr.write(`${redactPotentialApiKeys(message, apiKey)}\n`);
+    process.exitCode = 1;
+  });
+}

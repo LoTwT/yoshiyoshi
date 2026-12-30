@@ -30,15 +30,31 @@ export function encodeRfc3986(value: string): string {
   );
 }
 
+function decodeValidPercentRuns(segment: string): string {
+  return segment.replace(/(?:%[0-9A-Fa-f]{2})+/g, (pctRun) => {
+    try {
+      return decodeURIComponent(pctRun);
+    } catch {
+      return pctRun;
+    }
+  });
+}
+
 /**
  * S3 / Cloudflare R2 SigV4 canonical URI path encoding:
- * single-encodes each `/` segment per RFC 3986 while preserving `/` separators.
+ * normalizes each `/` segment by decoding existing valid percent-encodings and
+ * single-encoding per RFC 3986 (preserving `~` and `/` separators).
  */
 export function encodeS3CanonicalUri(pathname: string): string {
+  if (!pathname) {
+    return "/";
+  }
   const normalized = pathname.startsWith("/") ? pathname : `/${pathname}`;
   return normalized
     .split("/")
-    .map((segment) => encodeRfc3986(segment))
+    .map((segment) =>
+      segment.length === 0 ? "" : encodeRfc3986(decodeValidPercentRuns(segment)),
+    )
     .join("/");
 }
 
@@ -102,6 +118,7 @@ export interface AwsSigV4Credentials {
   readonly secretAccessKey: string;
   readonly region: string;
   readonly service?: string;
+  readonly sessionToken?: string;
 }
 
 export interface AwsSigV4HeaderSignInput {
@@ -141,6 +158,10 @@ export function signAwsSigV4Headers(
   headerMap.set("host", input.url.host);
   headerMap.set("x-amz-content-sha256", payloadHash);
   headerMap.set("x-amz-date", amzDate);
+  const sessionToken = input.credentials.sessionToken?.trim();
+  if (sessionToken) {
+    headerMap.set("x-amz-security-token", normalizeHeaderValue(sessionToken));
+  }
 
   const sortedNames = [...headerMap.keys()].sort();
   const canonicalHeaders = sortedNames
@@ -153,7 +174,7 @@ export function signAwsSigV4Headers(
     queryEntries.push([key, value]);
   });
   const canonicalQuery = buildCanonicalQueryString(queryEntries);
-  const canonicalUri = input.url.pathname || "/";
+  const canonicalUri = encodeS3CanonicalUri(input.url.pathname || "/");
 
   const canonicalRequest = [
     input.method,
@@ -253,10 +274,14 @@ export function presignAwsSigV4Url(
   ]);
   queryEntries.push(["X-Amz-Date", amzDate]);
   queryEntries.push(["X-Amz-Expires", String(input.expiresSec)]);
+  const sessionToken = input.credentials.sessionToken?.trim();
+  if (sessionToken) {
+    queryEntries.push(["X-Amz-Security-Token", sessionToken]);
+  }
   queryEntries.push(["X-Amz-SignedHeaders", "host"]);
 
   const canonicalQuery = buildCanonicalQueryString(queryEntries);
-  const canonicalUri = input.url.pathname || "/";
+  const canonicalUri = encodeS3CanonicalUri(input.url.pathname || "/");
   const canonicalHeaders = `host:${input.url.host}\n`;
   const signedHeaders = "host";
 

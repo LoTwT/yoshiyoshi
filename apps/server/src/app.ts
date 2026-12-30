@@ -51,7 +51,7 @@ import {
   SlidingWindowAuthRateLimiter,
   type AuthRateLimiterOptions,
 } from "./auth/rate-limiter.ts";
-import { probeFfmpeg } from "./ffmpeg.ts";
+import { createCachedFfmpegProbe } from "./ffmpeg.ts";
 import { GeminiTtsClient, ScriptPlanner } from "./gemini/index.ts";
 import {
   serveAudioFileWithRange,
@@ -198,9 +198,12 @@ export function normalizeClientIpCandidate(
   return null;
 }
 
+export const MAX_FORWARDED_FOR_SEGMENT_RAW_CHARS = 256;
+
 /**
  * Extracts the rightmost proxy-appended client IP from `X-Forwarded-For` in O(1)
- * without arbitrary header-length cutoffs or full-array string splitting.
+ * without arbitrary header-length cutoffs or full-array string splitting,
+ * pre-rejecting oversized raw trailing segments before allocating/trimming.
  */
 export function extractRightmostForwardedIp(
   xffHeader: string | null | undefined,
@@ -209,8 +212,12 @@ export function extractRightmostForwardedIp(
     return null;
   }
   const lastCommaIdx = xffHeader.lastIndexOf(",");
+  const segmentStart = lastCommaIdx === -1 ? 0 : lastCommaIdx + 1;
+  if (xffHeader.length - segmentStart > MAX_FORWARDED_FOR_SEGMENT_RAW_CHARS) {
+    return null;
+  }
   const rightmostSegment =
-    lastCommaIdx === -1 ? xffHeader : xffHeader.slice(lastCommaIdx + 1);
+    lastCommaIdx === -1 ? xffHeader : xffHeader.slice(segmentStart);
   return normalizeClientIpCandidate(rightmostSegment);
 }
 
@@ -311,13 +318,17 @@ export function resolveServerConfig(
     !isLoopback || rawAuthMode === "invite" ? "invite" : "dev";
 
   const rawSigningSecret = env.YOSHI_SIGNING_SECRET?.trim() ?? "";
-  if (
-    authMode === "invite" &&
-    rawSigningSecret.length < MIN_SIGNING_SECRET_CHARS
-  ) {
-    throw new Error(
-      `Refusing to start in invite auth mode (YOSHI_HOST=${rawHost}) without YOSHI_SIGNING_SECRET of at least ${MIN_SIGNING_SECRET_CHARS} characters`,
-    );
+  if (authMode === "invite") {
+    if (rawSigningSecret.length < MIN_SIGNING_SECRET_CHARS) {
+      throw new Error(
+        `Refusing to start in invite auth mode (YOSHI_HOST=${rawHost}) without YOSHI_SIGNING_SECRET of at least ${MIN_SIGNING_SECRET_CHARS} characters`,
+      );
+    }
+    if (/^replace-with-/i.test(rawSigningSecret)) {
+      throw new Error(
+        `Refusing to start in invite auth mode (YOSHI_HOST=${rawHost}) with example placeholder YOSHI_SIGNING_SECRET ('replace-with-*'); generate a real secret via: openssl rand -base64 32`,
+      );
+    }
   }
   if (
     authMode === "dev" &&
@@ -406,6 +417,9 @@ export function verifyBearerTokenTimingSafe(
   authorizationHeader: string | null | undefined,
   expectedToken: string,
 ): boolean {
+  if (!expectedToken) {
+    return false;
+  }
   if (!authorizationHeader) {
     return false;
   }
@@ -611,9 +625,13 @@ export function createServerRuntime(
 ): ServerRuntime {
   const env = options.env ?? process.env;
   const config = resolveServerConfig(env);
-  const ffmpegProbe = options.ffmpegProbe ?? (() => probeFfmpeg());
-  const version = options.version ?? "0.1.0";
   const nowFn = options.now ?? (() => Date.now());
+  const ffmpegProbe =
+    options.ffmpegProbe ??
+    createCachedFfmpegProbe({
+      now: nowFn,
+    });
+  const version = options.version ?? "0.1.0";
 
   const hasExplicitDiskPersistence = Boolean(
     options.dataDir ||
@@ -629,13 +647,17 @@ export function createServerRuntime(
     : options.dataDir
       ? path.join(effectiveDataDir, "ambient")
       : config.ambientDir;
-  const effectiveDbPath =
-    options.dbPath ??
-    (hasExplicitDiskPersistence
-      ? env.YOSHI_DB_PATH?.trim()
-        ? config.dbPath
-        : path.join(effectiveDataDir, "yoshiyoshi.sqlite")
-      : ":memory:");
+  const effectiveDbPath = options.dbPath
+    ? options.dbPath === ":memory:"
+      ? ":memory:"
+      : path.resolve(options.dbPath)
+    : options.dataDir
+      ? path.join(effectiveDataDir, "yoshiyoshi.sqlite")
+      : hasExplicitDiskPersistence
+        ? env.YOSHI_DB_PATH?.trim()
+          ? config.dbPath
+          : path.join(effectiveDataDir, "yoshiyoshi.sqlite")
+        : ":memory:";
 
   const ownsRepository = options.repository === undefined;
   const repository = options.repository ?? new EpisodeRepository(effectiveDbPath);
@@ -821,9 +843,8 @@ export function createServerRuntime(
     }
 
     const rawXff = c.req.header("x-forwarded-for");
-    if (typeof rawXff === "string" && rawXff.trim().length > 0) {
-      const trustedProxyAppendedIp = extractRightmostForwardedIp(rawXff);
-      return trustedProxyAppendedIp ?? normalizedSocket;
+    if (rawXff !== undefined) {
+      return extractRightmostForwardedIp(rawXff) ?? normalizedSocket;
     }
 
     const realIp = normalizeClientIpCandidate(c.req.header("x-real-ip"));
@@ -1376,8 +1397,12 @@ export function createServerRuntime(
     let rawGainStep: unknown = c.req.query("gainStep");
     let rawDownload: unknown = c.req.query("download");
 
-    if (c.req.method === "POST" && rawAmbient === undefined) {
-      if (!isJsonContentType(c.req.header("content-type"))) {
+    if (c.req.method === "POST") {
+      const contentTypeHeader = c.req.header("content-type");
+      if (
+        contentTypeHeader !== undefined &&
+        !isJsonContentType(contentTypeHeader)
+      ) {
         return jsonError(
           c,
           415,
@@ -1385,22 +1410,45 @@ export function createServerRuntime(
           "Content-Type must be application/json",
         );
       }
-      let rawBody: unknown;
-      try {
-        rawBody = await c.req.json();
-      } catch {
+
+      const rawBodyText = await c.req.text();
+      if (
+        contentTypeHeader === undefined &&
+        (rawBodyText.length > 0 || rawAmbient === undefined)
+      ) {
         return jsonError(
           c,
-          400,
-          "INVALID_JSON",
-          "Request body must be valid JSON",
+          415,
+          "UNSUPPORTED_MEDIA_TYPE",
+          "Content-Type must be application/json",
         );
       }
-      if (typeof rawBody === "object" && rawBody !== null) {
-        const rec = rawBody as Record<string, unknown>;
-        rawAmbient = rec.ambient;
-        rawGainStep = rec.gainStep;
-        rawDownload = rec.download;
+
+      if (
+        rawBodyText.length > 0 ||
+        (contentTypeHeader !== undefined && rawAmbient === undefined)
+      ) {
+        let rawBody: unknown;
+        try {
+          rawBody = JSON.parse(rawBodyText);
+        } catch {
+          return jsonError(
+            c,
+            400,
+            "INVALID_JSON",
+            "Request body must be valid JSON",
+          );
+        }
+        if (
+          rawAmbient === undefined &&
+          typeof rawBody === "object" &&
+          rawBody !== null
+        ) {
+          const rec = rawBody as Record<string, unknown>;
+          rawAmbient = rec.ambient;
+          rawGainStep = rec.gainStep;
+          rawDownload = rec.download;
+        }
       }
     }
 

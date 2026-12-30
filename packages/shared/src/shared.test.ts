@@ -2,15 +2,20 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   AMBIENTS,
+  AMBIENT_IDS,
+  AMBIENT_MAP,
   DEFAULT_LOCALE,
   DURATION_TIERS,
   GAIN_STEPS,
   MAX_EPISODE_TITLE_CHARS,
   PLAYBACK_MODES,
   PRESETS,
+  PRESET_IDS,
   PRESET_MAP,
   SLEEP_TIMER_OPTIONS,
   VOICES,
+  VOICE_IDS,
+  VOICE_MAP,
   isAmbientMeta,
   isAuthMeResponse,
   isMixUrlResponse,
@@ -22,6 +27,7 @@ import {
   validatePatchEpisodeRequest,
   type PresetsResponse,
 } from "./index.ts";
+import { buildCatalogMap } from "./presets.ts";
 
 test("preset catalog enforces locked style and pause bounds", () => {
   assert.equal(PRESETS.length, 4);
@@ -38,13 +44,62 @@ test("preset catalog enforces locked style and pause bounds", () => {
     assert.equal(isPresetMeta(preset), true);
     assert.ok(preset.lockedStyle.length > 20);
     assert.deepEqual(preset.panBounds, [-0.85, 0.85]);
+    assert.equal(PRESET_MAP[preset.id], preset);
   }
+  for (const [key, entry] of Object.entries(PRESET_MAP)) {
+    assert.equal(entry.id, key);
+  }
+
   for (const voice of VOICES) {
     assert.equal(isVoiceMeta(voice), true);
+    assert.equal(VOICE_MAP[voice.id], voice);
   }
+  for (const [key, entry] of Object.entries(VOICE_MAP)) {
+    assert.equal(entry.id, key);
+  }
+
   for (const ambient of AMBIENTS) {
     assert.equal(isAmbientMeta(ambient), true);
+    assert.equal(AMBIENT_MAP[ambient.id], ambient);
   }
+  for (const [key, entry] of Object.entries(AMBIENT_MAP)) {
+    assert.equal(entry.id, key);
+  }
+
+  // Reordering source arrays never misaligns ID-indexed catalog maps
+  const reversedPresetMap = buildCatalogMap(
+    PRESET_IDS,
+    [...PRESETS].reverse(),
+    "preset",
+  );
+  for (const id of PRESET_IDS) {
+    assert.equal(reversedPresetMap[id].id, id);
+    assert.equal(reversedPresetMap[id], PRESET_MAP[id]);
+  }
+  const reversedVoiceMap = buildCatalogMap(
+    VOICE_IDS,
+    [...VOICES].reverse(),
+    "voice",
+  );
+  for (const id of VOICE_IDS) {
+    assert.equal(reversedVoiceMap[id].id, id);
+  }
+  const reversedAmbientMap = buildCatalogMap(
+    AMBIENT_IDS,
+    [...AMBIENTS].reverse(),
+    "ambient",
+  );
+  for (const id of AMBIENT_IDS) {
+    assert.equal(reversedAmbientMap[id].id, id);
+  }
+  assert.throws(
+    () => buildCatalogMap(PRESET_IDS, PRESETS.slice(1), "preset"),
+    /Missing preset entry/,
+  );
+  assert.throws(
+    () => buildCatalogMap(PRESET_IDS, [...PRESETS, PRESETS[0]!], "preset"),
+    /Duplicate preset id/,
+  );
 });
 
 test("runtime guards accept discrete contract values and reject invalid inputs", () => {

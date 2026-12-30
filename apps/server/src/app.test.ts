@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { copyFile, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -29,7 +38,10 @@ import {
   formatListenHostForUrl,
   isLoopbackHost,
   resolveServerConfig,
+  verifyBearerTokenTimingSafe,
 } from "./app.ts";
+import { createCachedFfmpegProbe } from "./ffmpeg.ts";
+import { createGracefulShutdown } from "./index.ts";
 import type { SynthesizeSegmentResult } from "./gemini/index.ts";
 
 function buildMockSegmentSynthesis(
@@ -219,6 +231,29 @@ test("resolveServerConfig normalizes [::1], recognizes IPv4/IPv6 loopback varian
       }),
     /YOSHI_SIGNING_SECRET/,
   );
+
+  // Reject example placeholder `replace-with-*` secrets (case-insensitive) in strict invite / non-loopback mode
+  for (const placeholderSecret of [
+    "replace-with-at-least-32-random-characters-from-openssl-rand",
+    "REPLACE-WITH-SOME-COPIED-EXAMPLE-SIGNING-SECRET-VALUE-1234",
+  ]) {
+    assert.throws(
+      () =>
+        resolveServerConfig({
+          YOSHI_AUTH_MODE: "invite",
+          YOSHI_SIGNING_SECRET: placeholderSecret,
+        }),
+      /replace-with-/i,
+    );
+    assert.throws(
+      () =>
+        resolveServerConfig({
+          YOSHI_HOST: "0.0.0.0",
+          YOSHI_SIGNING_SECRET: placeholderSecret,
+        }),
+      /replace-with-/i,
+    );
+  }
 
   const lanInviteCfg = resolveServerConfig({
     YOSHI_HOST: "0.0.0.0",
@@ -964,4 +999,209 @@ test("Concurrent DELETE during in-flight /mix render aborts and leaves zero resu
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
+});
+
+test("Cleanup regressions: .env.example empty secret, /api/health 30s single-flight cache, POST /mix-url 415 check, dataDir DB precedence, probe.ts import guard, and graceful shutdown", async () => {
+  // 1) `.env.example` leaves `YOSHI_SIGNING_SECRET=` empty and documents `openssl rand -base64 32`
+  const envExamplePath = new URL("../../../.env.example", import.meta.url);
+  const envExampleText = await readFile(envExamplePath, "utf8");
+  assert.match(envExampleText, /^YOSHI_SIGNING_SECRET=$/m);
+  assert.match(envExampleText, /openssl rand -base64 32/);
+
+  // 2) `verifyBearerTokenTimingSafe` defensive early return when `expectedToken` is empty
+  assert.equal(verifyBearerTokenTimingSafe("Bearer some-token", ""), false);
+  assert.equal(verifyBearerTokenTimingSafe("Bearer ", ""), false);
+
+  // 3) `createCachedFfmpegProbe` & `/api/health` 30s TTL cache + concurrent single-flight coalescing
+  let fakeClockMs = 1_000_000;
+  let underlyingProbeCalls = 0;
+  const cachedProbe = createCachedFfmpegProbe({
+    ttlMs: 30_000,
+    now: () => fakeClockMs,
+    probe: async () => {
+      underlyingProbeCalls += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return { available: true, version: `9.1-run-${underlyingProbeCalls}` };
+    },
+  });
+
+  const healthApp = createApp({
+    env: {},
+    now: () => fakeClockMs,
+    ffmpegProbe: cachedProbe,
+  });
+
+  const burstResponses = await Promise.all(
+    Array.from({ length: 6 }, () => healthApp.request("/api/health")),
+  );
+  assert.equal(underlyingProbeCalls, 1);
+  for (const res of burstResponses) {
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      capabilities: { ffmpeg: { version: string } };
+    };
+    assert.equal(body.capabilities.ffmpeg.version, "9.1-run-1");
+  }
+
+  // Within 30s TTL -> zero additional probe calls
+  fakeClockMs += 29_999;
+  const cachedRes = await healthApp.request("/api/health");
+  assert.equal(cachedRes.status, 200);
+  assert.equal(underlyingProbeCalls, 1);
+
+  // Past 30s TTL -> triggers fresh probe once
+  fakeClockMs += 2;
+  const refreshedRes = await healthApp.request("/api/health");
+  const refreshedBody = (await refreshedRes.json()) as {
+    capabilities: { ffmpeg: { version: string } };
+  };
+  assert.equal(underlyingProbeCalls, 2);
+  assert.equal(refreshedBody.capabilities.ffmpeg.version, "9.1-run-2");
+
+  // 4) `options.dataDir` (without `options.dbPath`) takes precedence over host `env.YOSHI_DB_PATH`,
+  //    and `POST /api/episodes/:id/mix-url` enforces `Content-Type: application/json` (415)
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "yoshi-cleanup-app-"));
+  const explicitDataDir = path.join(tempDir, "isolated-data");
+  const unwantedEnvDbPath = path.join(tempDir, "host-override", "wrong.sqlite");
+
+  const runtime = createServerRuntime({
+    env: {
+      YOSHI_DB_PATH: unwantedEnvDbPath,
+    },
+    dataDir: explicitDataDir,
+    ttlCleanupIntervalMs: null,
+  });
+
+  try {
+    assert.equal(
+      runtime.repository.dbPath,
+      path.join(explicitDataDir, "yoshiyoshi.sqlite"),
+    );
+    await assert.rejects(
+      () => stat(unwantedEnvDbPath),
+      (err: NodeJS.ErrnoException) => err.code === "ENOENT",
+    );
+
+    const ep = runtime.repository.createEpisode({
+      id: "ep_mixurl_ct_01",
+      ownerId: "dev:local",
+      presetId: "yoshiyoshi_comfort",
+      voice: "Achernar",
+      durationTargetMin: 1,
+    });
+    runtime.repository.markReady({
+      id: ep.id,
+      audioKey: `${ep.id}.mp3`,
+      durationActualSec: 30,
+    });
+
+    // POST /mix-url with query params + non-JSON Content-Type -> 415 UNSUPPORTED_MEDIA_TYPE
+    const badCtWithQuery = await runtime.app.request(
+      `/api/episodes/${ep.id}/mix-url?ambient=rain&gainStep=40`,
+      {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+      },
+    );
+    assert.equal(badCtWithQuery.status, 415);
+    assert.equal(
+      ((await badCtWithQuery.json()) as { error: { code: string } }).error.code,
+      "UNSUPPORTED_MEDIA_TYPE",
+    );
+
+    // POST /mix-url with query params + non-empty body without application/json -> 415
+    const rawReqWithoutCt = new Request(
+      `http://localhost/api/episodes/${ep.id}/mix-url?ambient=rain&gainStep=40`,
+      {
+        method: "POST",
+        body: new Uint8Array([0x7b, 0x7d]), // `{}` without Content-Type header
+      },
+    );
+    rawReqWithoutCt.headers.delete("content-type");
+    const nonEmptyNoCtRes = await runtime.app.request(rawReqWithoutCt);
+    assert.equal(nonEmptyNoCtRes.status, 415);
+
+    // POST /mix-url with query params, NO Content-Type, and empty body -> 200 OK
+    const emptyQueryPost = await runtime.app.request(
+      `/api/episodes/${ep.id}/mix-url?ambient=rain&gainStep=40`,
+      { method: "POST" },
+    );
+    assert.equal(emptyQueryPost.status, 200);
+
+    // POST /mix-url with `Content-Type: application/json` and JSON body -> 200 OK
+    const jsonBodyPost = await runtime.app.request(
+      `/api/episodes/${ep.id}/mix-url`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: JSON.stringify({ ambient: "rain", gainStep: 40, download: 1 }),
+      },
+    );
+    assert.equal(jsonBodyPost.status, 200);
+  } finally {
+    await runtime.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+
+  // 5) Importing `./gemini/probe.ts` under `if (import.meta.main)` guard does NOT execute `main()`
+  const prevKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  try {
+    await import("./gemini/probe.ts");
+  } finally {
+    if (prevKey !== undefined) {
+      process.env.GEMINI_API_KEY = prevKey;
+    }
+  }
+  const tsconfigBuild = JSON.parse(
+    await readFile(
+      new URL("../tsconfig.build.json", import.meta.url),
+      "utf8",
+    ),
+  ) as { exclude?: string[] };
+  assert.equal(tsconfigBuild.exclude?.includes("src/gemini/probe.ts"), true);
+
+  // 6) `createGracefulShutdown` runs `runtime.close()` in parallel with `server.close()`,
+  //    forces `server.closeAllConnections()` on hung audio streams after timeout, and exits once
+  const events: string[] = [];
+  let pendingCloseCallback: (() => void) | null = null;
+  let exitCodes: number[] = [];
+
+  const shutdown = createGracefulShutdown({
+    forceCloseTimeoutMs: 35,
+    runtime: {
+      close: async () => {
+        events.push("runtime.close:start");
+        await new Promise((r) => setTimeout(r, 10));
+        events.push("runtime.close:done");
+      },
+    },
+    server: {
+      close: (cb) => {
+        events.push("server.close:start");
+        // Simulate an open audio Range stream preventing server.close() from completing on its own
+        pendingCloseCallback = cb ?? null;
+      },
+      closeAllConnections: () => {
+        events.push("server.closeAllConnections");
+        pendingCloseCallback?.();
+      },
+    },
+    onExit: (code) => {
+      exitCodes.push(code);
+    },
+  });
+
+  // Trigger twice concurrently (SIGINT + SIGTERM) to verify idempotency
+  await Promise.all([shutdown(), shutdown()]);
+
+  assert.equal(events.includes("runtime.close:start"), true);
+  assert.equal(events.includes("server.close:start"), true);
+  // runtime.close() MUST complete before the 35ms force-close timeout fires!
+  assert.ok(
+    events.indexOf("runtime.close:done") <
+      events.indexOf("server.closeAllConnections"),
+    `Expected parallel runtime.close() before force-close timeout, got order: ${events.join(" -> ")}`,
+  );
+  assert.deepEqual(exitCodes, [0]);
 });

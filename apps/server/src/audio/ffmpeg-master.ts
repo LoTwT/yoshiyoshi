@@ -86,6 +86,24 @@ export interface MasterWavToMp3Result {
   readonly pass2: LoudnormPass2Summary | null;
 }
 
+export function resolveRemainingSubprocessTimeoutMs(
+  deadlineMs: number | null,
+  totalTimeoutMs: number,
+  binary: string,
+): number {
+  if (deadlineMs === null) {
+    return totalTimeoutMs;
+  }
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    throw new FfmpegMasterError(
+      "SUBPROCESS_TIMEOUT",
+      `${binary} timed out after ${totalTimeoutMs}ms`,
+    );
+  }
+  return remainingMs;
+}
+
 function appendBoundedChunk(
   chunks: Buffer[],
   currentBytes: number,
@@ -137,6 +155,9 @@ export function runSubprocess(
 
     const terminateChild = (): void => {
       if (child.exitCode !== null || child.signalCode !== null) {
+        return;
+      }
+      if (killEscalationTimer !== null) {
         return;
       }
       child.kill("SIGTERM");
@@ -434,6 +455,7 @@ export class FfmpegMaster {
   ): Promise<MasterWavToMp3Result> {
     const { inputWavPath, outputMp3Path } = request;
     const timeoutMs = request.timeoutMs ?? this.timeoutMs;
+    const deadlineMs = timeoutMs > 0 ? Date.now() + timeoutMs : null;
 
     const inputStat = await stat(inputWavPath).catch((cause: unknown) => {
       throw new FfmpegMasterError(
@@ -474,7 +496,11 @@ export class FfmpegMaster {
         "-",
       ],
       {
-        timeoutMs,
+        timeoutMs: resolveRemainingSubprocessTimeoutMs(
+          deadlineMs,
+          timeoutMs,
+          this.ffmpegBinary,
+        ),
         signal: request.signal,
       },
     );
@@ -517,7 +543,11 @@ export class FfmpegMaster {
           tempMp3Path,
         ],
         {
-          timeoutMs,
+          timeoutMs: resolveRemainingSubprocessTimeoutMs(
+            deadlineMs,
+            timeoutMs,
+            this.ffmpegBinary,
+          ),
           signal: request.signal,
         },
       );

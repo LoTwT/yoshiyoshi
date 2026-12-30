@@ -327,7 +327,12 @@ export class EpisodeRepository {
     );
 
     if (!existingColumns.has("owner_id")) {
-      this.db.exec("ALTER TABLE episodes ADD COLUMN owner_id TEXT;");
+      this.runImmediateTransaction(() => {
+        this.db.exec("ALTER TABLE episodes ADD COLUMN owner_id TEXT;");
+        this.db.exec(
+          "UPDATE episodes SET owner_id = 'dev:local' WHERE visibility = 'private' AND owner_id IS NULL;",
+        );
+      });
     }
     if (!existingColumns.has("title_customized")) {
       this.db.exec(
