@@ -21,6 +21,8 @@ import {
   PRESETS,
   PRESET_MAP,
   SLEEP_TIMER_OPTIONS,
+  TRIGGERS,
+  TRIGGER_INTENSITIES,
   VOICES,
   isHealthResponse,
   isPresetsResponse,
@@ -139,6 +141,8 @@ test("GET /api/presets returns complete shared catalog contract", async () => {
     presets: PRESETS,
     voices: VOICES,
     ambients: AMBIENTS,
+    triggers: TRIGGERS,
+    triggerIntensities: TRIGGER_INTENSITIES,
     gainSteps: GAIN_STEPS,
     durationTiers: DURATION_TIERS,
     playbackModes: PLAYBACK_MODES,
@@ -1204,4 +1208,187 @@ test("Cleanup regressions: .env.example empty secret, /api/health 30s single-fli
     `Expected parallel runtime.close() before force-close timeout, got order: ${events.join(" -> ")}`,
   );
   assert.deepEqual(exitCodes, [0]);
+});
+
+test("createGracefulShutdown skips force-close timer registration when server.close completes synchronously", async () => {
+  const scheduledTimeouts: number[] = [];
+  const originalSetTimeout = globalThis.setTimeout;
+  let closeAllCalled = false;
+  const exitCodes: number[] = [];
+
+  (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = ((
+    fn: (...args: unknown[]) => void,
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    scheduledTimeouts.push(ms ?? 0);
+    return originalSetTimeout(fn, ms, ...args);
+  }) as typeof setTimeout;
+
+  try {
+    const shutdown = createGracefulShutdown({
+      forceCloseTimeoutMs: 4321,
+      runtime: {
+        close: () => Promise.resolve(),
+      },
+      server: {
+        close: (cb) => {
+          cb?.();
+        },
+        closeAllConnections: () => {
+          closeAllCalled = true;
+        },
+      },
+      onExit: (code) => {
+        exitCodes.push(code);
+      },
+    });
+
+    await shutdown();
+    assert.equal(closeAllCalled, false);
+    assert.equal(
+      scheduledTimeouts.includes(4321),
+      false,
+      `Expected no 4321ms force-close timer when server.close() settles synchronously, got timeouts=${JSON.stringify(scheduledTimeouts)}`,
+    );
+    assert.deepEqual(exitCodes, [0]);
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+  }
+});
+
+test("GET /api/presets exposes triggers catalog and POST /api/episodes wires triggerIntensity through EpisodeRunner", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "yoshi-api-triggers-"));
+  let capturedPlanTriggerIntensity: string | undefined;
+
+  const runtime = createServerRuntime({
+    dataDir: tempDir,
+    env: {
+      YOSHI_HOST: "127.0.0.1",
+      YOSHI_AUTH_MODE: "dev",
+    },
+    scriptPlanner: {
+      async plan(input) {
+        capturedPlanTriggerIntensity = input.triggerIntensity;
+        return {
+          title: "トリガー連携テスト",
+          presetId: input.presetId,
+          lockedStyle: "whisper",
+          triggerIntensity: input.triggerIntensity ?? "off",
+          segments: [
+            {
+              index: 0,
+              text: "ゆっくりおやすみなさい。",
+              pauseAfterMs: 600,
+              panStart: -0.3,
+              panEnd: 0.3,
+              ...(input.triggerIntensity && input.triggerIntensity !== "off"
+                ? {
+                    triggers: [
+                      {
+                        triggerId: "soft_tapping" as const,
+                        offsetMs: 200,
+                        panStart: -0.7,
+                        panEnd: -0.4,
+                        gainDb: -14,
+                      },
+                    ],
+                  }
+                : {}),
+            },
+          ],
+          totalEffectiveJaChars: 12,
+          totalPauseMs: 600,
+          estimatedDurationSec: 4,
+          trimmedExcessSegments: 0,
+        };
+      },
+    },
+    ttsClient: {
+      synthesizeSegment: async () => buildMockSegmentSynthesis(),
+    },
+    ffmpegMaster: {
+      async masterWavToMp3(req) {
+        const raw = await readFile(req.inputWavPath);
+        await writeFile(req.outputMp3Path, raw);
+        return {
+          outputMp3Path: req.outputMp3Path,
+          sizeBytes: raw.byteLength,
+          pass1: {
+            measuredI: -18,
+            measuredTp: -2,
+            measuredLra: 7,
+            measuredThresh: -28,
+            offset: 0,
+            normalizationType: "linear",
+          },
+          pass2: null,
+        };
+      },
+    },
+  });
+
+  try {
+    // 1) GET /api/presets includes 4 triggers and 3 triggerIntensities
+    const presetsRes = await runtime.app.request("/api/presets");
+    assert.equal(presetsRes.status, 200);
+    const presetsJson = (await presetsRes.json()) as {
+      triggers?: Array<{ id: string }>;
+      triggerIntensities?: string[];
+    };
+    assert.equal(presetsJson.triggers?.length, 4);
+    assert.deepEqual(presetsJson.triggerIntensities, [
+      "off",
+      "subtle",
+      "medium",
+    ]);
+
+    // 2) Invalid triggerIntensity rejected with 400
+    const badRes = await runtime.app.request("/api/episodes", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        presetId: "yoshiyoshi_comfort",
+        voice: "Achernar",
+        durationTargetMin: 1,
+        triggerIntensity: "ultra",
+      }),
+    });
+    assert.equal(badRes.status, 400);
+
+    // 3) Valid triggerIntensity ("subtle") flows into ScriptPlanner and EpisodeDetail (even if trigger WAV is missing -> graceful skip)
+    const createRes = await runtime.app.request("/api/episodes", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        presetId: "yoshiyoshi_comfort",
+        voice: "Achernar",
+        durationTargetMin: 1,
+        triggerIntensity: "subtle",
+      }),
+    });
+    assert.equal(createRes.status, 202);
+    const created = (await createRes.json()) as {
+      id: string;
+      triggerIntensity?: string;
+    };
+    assert.equal(created.triggerIntensity, "subtle");
+
+    await runtime.runner.waitForEpisode(created.id);
+    assert.equal(capturedPlanTriggerIntensity, "subtle");
+
+    const detailRes = await runtime.app.request(`/api/episodes/${created.id}`);
+    assert.equal(detailRes.status, 200);
+    const detail = (await detailRes.json()) as {
+      status: string;
+      triggerIntensity?: string;
+      segments?: Array<{ triggers?: Array<{ triggerId: string }> }>;
+    };
+    assert.equal(detail.status, "ready");
+    assert.equal(detail.triggerIntensity, "subtle");
+    assert.equal(detail.segments?.[0]?.triggers?.[0]?.triggerId, "soft_tapping");
+  } finally {
+    await runtime.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
 });

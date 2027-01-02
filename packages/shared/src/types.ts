@@ -12,6 +12,9 @@ import type {
   PresetId,
   PresetMeta,
   SleepTimerMinutes,
+  TriggerId,
+  TriggerIntensity,
+  TriggerMeta,
   VoiceId,
   VoiceMeta,
 } from "./presets.ts";
@@ -37,10 +40,20 @@ export interface PresetsResponse {
   readonly presets: readonly PresetMeta[];
   readonly voices: readonly VoiceMeta[];
   readonly ambients: readonly AmbientMeta[];
+  readonly triggers?: readonly TriggerMeta[];
+  readonly triggerIntensities?: readonly TriggerIntensity[];
   readonly gainSteps: readonly GainStep[];
   readonly durationTiers: readonly DurationTier[];
   readonly playbackModes: readonly PlaybackMode[];
   readonly sleepTimerOptions: readonly SleepTimerMinutes[];
+}
+
+export interface TriggerCue {
+  readonly triggerId: TriggerId;
+  readonly offsetMs: number;
+  readonly panStart: number;
+  readonly panEnd: number;
+  readonly gainDb: number;
 }
 
 export interface ScriptSegment {
@@ -49,6 +62,7 @@ export interface ScriptSegment {
   readonly pauseAfterMs: number;
   readonly panStart: number;
   readonly panEnd: number;
+  readonly triggers?: readonly TriggerCue[];
 }
 
 export interface CreateEpisodeRequest {
@@ -58,6 +72,7 @@ export interface CreateEpisodeRequest {
   readonly playbackMode?: PlaybackMode;
   readonly ambient?: AmbientId;
   readonly gainStep?: GainStep;
+  readonly triggerIntensity?: TriggerIntensity;
   readonly customHint?: string;
 }
 
@@ -69,6 +84,7 @@ export interface EpisodeSummary {
   readonly voice: VoiceId;
   readonly durationTargetMin: DurationTier;
   readonly durationActualSec: number | null;
+  readonly triggerIntensity?: TriggerIntensity;
   readonly status: EpisodeStatus;
   readonly progressDone: number;
   readonly progressTotal: number;

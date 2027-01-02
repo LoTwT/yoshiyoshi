@@ -7,6 +7,7 @@ import {
   DEFAULT_DAILY_USER_MINUTES,
   DEFAULT_PLAYBACK_MODE,
   DEFAULT_QUOTA_TIMEZONE,
+  DEFAULT_TRIGGER_INTENSITY,
   PRESET_MAP,
   PRIVATE_EPISODE_TTL_DAYS,
   isDurationTier,
@@ -14,6 +15,8 @@ import {
   isEpisodeVisibility,
   isPlaybackMode,
   isPresetId,
+  isTriggerCue,
+  isTriggerIntensity,
   isVoiceId,
   type DurationTier,
   type EpisodeDetail,
@@ -24,6 +27,8 @@ import {
   type PresetId,
   type QuotaSnapshot,
   type ScriptSegment,
+  type TriggerCue,
+  type TriggerIntensity,
   type VoiceId,
 } from "@yoshiyoshi/shared";
 
@@ -60,6 +65,7 @@ export interface CreateEpisodeRecordInput {
   readonly presetId: PresetId;
   readonly voice: VoiceId;
   readonly playbackMode?: PlaybackMode;
+  readonly triggerIntensity?: TriggerIntensity;
   readonly customHint?: string;
   readonly durationTargetMin: DurationTier;
   readonly createdAt?: string;
@@ -74,6 +80,7 @@ export interface StoredEpisodeRecord {
   readonly presetId: PresetId;
   readonly voice: VoiceId;
   readonly playbackMode: PlaybackMode;
+  readonly triggerIntensity: TriggerIntensity;
   readonly customHint: string | null;
   readonly durationTargetMin: DurationTier;
   readonly durationActualSec: number | null;
@@ -110,6 +117,7 @@ export interface ReserveQuotaAndCreateEpisodeInput {
     readonly presetId: PresetId;
     readonly voice: VoiceId;
     readonly playbackMode?: PlaybackMode;
+    readonly triggerIntensity?: TriggerIntensity;
     readonly customHint?: string;
     readonly durationTargetMin: DurationTier;
   };
@@ -152,6 +160,7 @@ export interface UpsertCuratedEpisodeInput {
   readonly presetId: PresetId;
   readonly voice: VoiceId;
   readonly playbackMode?: PlaybackMode;
+  readonly triggerIntensity?: TriggerIntensity;
   readonly durationTargetMin: DurationTier;
   readonly durationActualSec: number;
   readonly segments: readonly ScriptSegment[];
@@ -167,6 +176,7 @@ interface RawEpisodeRow {
   readonly preset_id: string;
   readonly voice: string;
   readonly playback_mode: string;
+  readonly trigger_intensity?: string | null;
   readonly custom_hint: string | null;
   readonly duration_target_min: number;
   readonly duration_actual_sec: number | null;
@@ -253,12 +263,22 @@ function parseStoredSegments(
         typeof (item as Record<string, unknown>).panEnd === "number"
       ) {
         const rec = item as Record<string, unknown>;
+        let triggers: TriggerCue[] | undefined;
+        if (Array.isArray(rec.triggers)) {
+          const validTriggers = rec.triggers.filter((c): c is TriggerCue =>
+            isTriggerCue(c),
+          );
+          if (validTriggers.length > 0) {
+            triggers = validTriggers;
+          }
+        }
         out.push({
           index: typeof rec.index === "number" ? rec.index : i,
           text: rec.text as string,
           pauseAfterMs: rec.pauseAfterMs as number,
           panStart: rec.panStart as number,
           panEnd: rec.panEnd as number,
+          ...(triggers !== undefined ? { triggers } : {}),
         });
       }
     }
@@ -301,6 +321,7 @@ export class EpisodeRepository {
         preset_id TEXT NOT NULL,
         voice TEXT NOT NULL,
         playback_mode TEXT NOT NULL DEFAULT 'headphones',
+        trigger_intensity TEXT NOT NULL DEFAULT 'off',
         custom_hint TEXT,
         duration_target_min INTEGER NOT NULL,
         duration_actual_sec REAL,
@@ -337,6 +358,11 @@ export class EpisodeRepository {
     if (!existingColumns.has("title_customized")) {
       this.db.exec(
         "ALTER TABLE episodes ADD COLUMN title_customized INTEGER NOT NULL DEFAULT 0;",
+      );
+    }
+    if (!existingColumns.has("trigger_intensity")) {
+      this.db.exec(
+        "ALTER TABLE episodes ADD COLUMN trigger_intensity TEXT NOT NULL DEFAULT 'off';",
       );
     }
 
@@ -802,6 +828,8 @@ export class EpisodeRepository {
       const title = input.episode.title?.trim() || preset.titleJa;
       const playbackMode: PlaybackMode =
         input.episode.playbackMode ?? DEFAULT_PLAYBACK_MODE;
+      const triggerIntensity: TriggerIntensity =
+        input.episode.triggerIntensity ?? DEFAULT_TRIGGER_INTENSITY;
       const customHint = input.episode.customHint?.trim() || null;
       const createdAtIso = now.toISOString();
       const expiresAtIso = new Date(
@@ -820,6 +848,7 @@ export class EpisodeRepository {
             preset_id,
             voice,
             playback_mode,
+            trigger_intensity,
             custom_hint,
             duration_target_min,
             duration_actual_sec,
@@ -831,7 +860,7 @@ export class EpisodeRepository {
             error_code,
             created_at,
             expires_at
-          ) VALUES (?, ?, 'private', ?, 0, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'queued', 0, 0, NULL, ?, ?)
+          ) VALUES (?, ?, 'private', ?, 0, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'queued', 0, 0, NULL, ?, ?)
         `,
         )
         .run(
@@ -841,6 +870,7 @@ export class EpisodeRepository {
           input.episode.presetId,
           input.episode.voice,
           playbackMode,
+          triggerIntensity,
           customHint,
           input.episode.durationTargetMin,
           createdAtIso,
@@ -902,6 +932,8 @@ export class EpisodeRepository {
     const title = input.title?.trim() || preset.titleJa;
     const playbackMode: PlaybackMode =
       input.playbackMode ?? DEFAULT_PLAYBACK_MODE;
+    const triggerIntensity: TriggerIntensity =
+      input.triggerIntensity ?? DEFAULT_TRIGGER_INTENSITY;
     const createdAt = input.createdAt ?? new Date().toISOString();
     const expiresAt =
       visibility === "public_curated" ? null : (input.expiresAt ?? null);
@@ -919,6 +951,7 @@ export class EpisodeRepository {
           preset_id,
           voice,
           playback_mode,
+          trigger_intensity,
           custom_hint,
           duration_target_min,
           duration_actual_sec,
@@ -930,7 +963,7 @@ export class EpisodeRepository {
           error_code,
           created_at,
           expires_at
-        ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'queued', 0, 0, NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'queued', 0, 0, NULL, ?, ?)
       `,
       )
       .run(
@@ -941,6 +974,7 @@ export class EpisodeRepository {
         input.presetId,
         input.voice,
         playbackMode,
+        triggerIntensity,
         customHint,
         input.durationTargetMin,
         createdAt,
@@ -958,6 +992,8 @@ export class EpisodeRepository {
     const createdAt = input.createdAt ?? new Date().toISOString();
     const playbackMode: PlaybackMode =
       input.playbackMode ?? DEFAULT_PLAYBACK_MODE;
+    const triggerIntensity: TriggerIntensity =
+      input.triggerIntensity ?? DEFAULT_TRIGGER_INTENSITY;
     const durationRounded = Number(input.durationActualSec.toFixed(2));
     const scriptJson = JSON.stringify(input.segments);
     const segmentCount = input.segments.length;
@@ -975,6 +1011,7 @@ export class EpisodeRepository {
             preset_id,
             voice,
             playback_mode,
+            trigger_intensity,
             custom_hint,
             duration_target_min,
             duration_actual_sec,
@@ -987,7 +1024,7 @@ export class EpisodeRepository {
             created_at,
             expires_at
           ) VALUES (
-            ?, NULL, 'public_curated', ?, 1, ?, ?, ?, NULL, ?, ?, ?, ?, 'ready', ?, ?, NULL, ?, NULL
+            ?, NULL, 'public_curated', ?, 1, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'ready', ?, ?, NULL, ?, NULL
           )
           ON CONFLICT(id) DO UPDATE SET
             owner_id = NULL,
@@ -997,6 +1034,7 @@ export class EpisodeRepository {
             preset_id = excluded.preset_id,
             voice = excluded.voice,
             playback_mode = excluded.playback_mode,
+            trigger_intensity = excluded.trigger_intensity,
             custom_hint = NULL,
             duration_target_min = excluded.duration_target_min,
             duration_actual_sec = excluded.duration_actual_sec,
@@ -1015,6 +1053,7 @@ export class EpisodeRepository {
           input.presetId,
           input.voice,
           playbackMode,
+          triggerIntensity,
           input.durationTargetMin,
           durationRounded,
           scriptJson,
@@ -1455,6 +1494,7 @@ export class EpisodeRepository {
       voice: record.voice,
       durationTargetMin: record.durationTargetMin,
       durationActualSec: record.durationActualSec,
+      triggerIntensity: record.triggerIntensity,
       status: record.status,
       progressDone: record.progressDone,
       progressTotal: record.progressTotal,
@@ -1495,6 +1535,11 @@ export class EpisodeRepository {
     const playbackMode: PlaybackMode = isPlaybackMode(row.playback_mode)
       ? row.playback_mode
       : DEFAULT_PLAYBACK_MODE;
+    const triggerIntensity: TriggerIntensity = isTriggerIntensity(
+      row.trigger_intensity,
+    )
+      ? row.trigger_intensity
+      : DEFAULT_TRIGGER_INTENSITY;
     const durationTargetMin: DurationTier = isDurationTier(
       row.duration_target_min,
     )
@@ -1512,6 +1557,7 @@ export class EpisodeRepository {
       presetId,
       voice,
       playbackMode,
+      triggerIntensity,
       customHint: row.custom_hint,
       durationTargetMin,
       durationActualSec: row.duration_actual_sec,

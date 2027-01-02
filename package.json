@@ -14,6 +14,7 @@
     "test": "pnpm --filter @yoshiyoshi/shared build && pnpm --filter @yoshiyoshi/shared test && pnpm --filter @yoshiyoshi/server test && pnpm --filter @yoshiyoshi/app test",
     "dev:server": "bash scripts/dev-server.sh",
     "ambient:dev": "bash scripts/generate-dev-ambient.sh",
+    "triggers:dev": "bash scripts/generate-dev-triggers.sh",
     "invite": "pnpm --filter @yoshiyoshi/server invite",
     "seed:curated": "node scripts/seed-curated.ts",
     "package:web": "bash scripts/package-app.sh --target web",

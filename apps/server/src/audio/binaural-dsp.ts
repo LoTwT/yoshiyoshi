@@ -5,7 +5,16 @@ import {
   DEFAULT_PLAYBACK_MODE,
   isPlaybackMode,
   type PlaybackMode,
+  type TriggerCue,
 } from "@yoshiyoshi/shared";
+import {
+  DEFAULT_SOFT_CLIP_THRESHOLD,
+  FileTriggerAssetLoader,
+  applySoftClipStereo,
+  validateTriggerCueStrict,
+  type TriggerAssetLoaderLike,
+  type TriggerWarning,
+} from "./triggers.ts";
 import {
   AudioFormatError,
   StereoWavFileWriter,
@@ -74,6 +83,7 @@ export interface BinauralEpisodeSegmentInput {
   readonly panStart: number;
   readonly panEnd: number;
   readonly pauseAfterMs: number;
+  readonly triggers?: readonly TriggerCue[];
 }
 
 export interface ScheduledSegmentMeta {
@@ -96,12 +106,27 @@ export interface RenderBinauralEpisodeOptions extends BinauralSegmentDspOptions 
     | AsyncIterable<BinauralEpisodeSegmentInput>;
   /** Optional output WAV sample rate; defaults to the first segment's sample rate. */
   readonly targetSampleRate?: number;
+  /** Optional directory containing whitelisted mono WAV trigger assets (`<triggerId>.wav`). */
+  readonly triggersDir?: string;
+  /** Optional custom trigger loader override (defaults to `FileTriggerAssetLoader` when `triggersDir` is set). */
+  readonly triggerLoader?: TriggerAssetLoaderLike;
+  /** Optional callback receiving non-fatal trigger warnings (e.g. missing asset skip). */
+  readonly onTriggerWarning?: (warning: TriggerWarning) => void;
+  /** Soft-clipper knee threshold applied when trigger cues overlay stereo windows (default `0.85`). */
+  readonly triggerSoftClipThreshold?: number;
+}
+
+export interface RenderTriggerMixStats {
+  readonly renderedCount: number;
+  readonly skippedMissingCount: number;
+  readonly warnings: readonly TriggerWarning[];
 }
 
 export interface RenderBinauralEpisodeResult {
   readonly wav: StereoWavFinalizeResult;
   readonly playbackMode: PlaybackMode;
   readonly segments: readonly ScheduledSegmentMeta[];
+  readonly triggerStats: RenderTriggerMixStats;
 }
 
 export type SegmentAudioIssueCode =
@@ -578,21 +603,183 @@ async function* toAsyncIterable<T>(
   }
 }
 
+const TRIGGER_STREAM_CHUNK_FRAMES = 16_384;
+const TRIGGER_EDGE_FADE_MS = 15;
+const MAX_TRIGGER_TAIL_FLUSH_SEC = 5;
+
+interface ActiveRenderedTriggerCue {
+  readonly startFrame: number;
+  readonly endFrame: number;
+  readonly left: Float32Array;
+  readonly right: Float32Array;
+  readonly linearGain: number;
+}
+
 /**
  * Streams an entire multi-segment episode through `processBinauralSegment` and writes
  * directly to a stereo 16-bit PCM WAV file one segment at a time (bounded O(segment) heap).
+ * Optional per-segment `TriggerCue`s are rendered through the exact same binaural DSP
+ * engine and overlap-added into the streaming output windows with soft-clip protection.
  * Never crossfades speech; enforces `>= 1500ms` pause on cross-ear jumps (`|Δpan| > 0.6`).
  */
 export async function renderBinauralEpisodeToWav(
   options: RenderBinauralEpisodeOptions,
 ): Promise<RenderBinauralEpisodeResult> {
   const playbackMode = options.playbackMode ?? DEFAULT_PLAYBACK_MODE;
+  const softClipThreshold =
+    options.triggerSoftClipThreshold ?? DEFAULT_SOFT_CLIP_THRESHOLD;
   if (options.targetSampleRate !== undefined) {
     validateSampleRate(options.targetSampleRate);
   }
 
+  const triggerWarnings: TriggerWarning[] = [];
+  const recordTriggerWarning = (warning: TriggerWarning): void => {
+    triggerWarnings.push(warning);
+    if (options.onTriggerWarning) {
+      options.onTriggerWarning(warning);
+    } else {
+      console.warn(`[yoshiyoshi-triggers] ${warning.message}`);
+    }
+  };
+
+  const triggerLoader: TriggerAssetLoaderLike | null =
+    options.triggerLoader ??
+    (options.triggersDir
+      ? new FileTriggerAssetLoader({
+          triggersDir: options.triggersDir,
+          onWarning: recordTriggerWarning,
+        })
+      : null);
+
+  let renderedTriggerCount = 0;
+  let skippedMissingTriggerCount = 0;
+
   let writer: StereoWavFileWriter | null = null;
   const scheduledMeta: ScheduledSegmentMeta[] = [];
+  const activeCues: ActiveRenderedTriggerCue[] = [];
+  let currentOutputFrame = 0;
+
+  const pruneFinishedCues = (): void => {
+    for (let i = activeCues.length - 1; i >= 0; i -= 1) {
+      if ((activeCues[i]?.endFrame ?? 0) <= currentOutputFrame) {
+        activeCues.splice(i, 1);
+      }
+    }
+  };
+
+  const hasOverlappingCues = (windowStart: number, windowEnd: number): boolean => {
+    for (let i = 0; i < activeCues.length; i += 1) {
+      const cue = activeCues[i]!;
+      if (cue.startFrame < windowEnd && cue.endFrame > windowStart) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const mixActiveCuesIntoWindow = (
+    left: Float32Array,
+    right: Float32Array,
+    windowStart: number,
+    frameCount: number,
+  ): boolean => {
+    const windowEnd = windowStart + frameCount;
+    let mixedAny = false;
+    for (let i = 0; i < activeCues.length; i += 1) {
+      const cue = activeCues[i]!;
+      const overlapStart = Math.max(windowStart, cue.startFrame);
+      const overlapEnd = Math.min(windowEnd, cue.endFrame);
+      if (overlapStart >= overlapEnd) {
+        continue;
+      }
+      mixedAny = true;
+      const dstOffset = overlapStart - windowStart;
+      const srcOffset = overlapStart - cue.startFrame;
+      const count = overlapEnd - overlapStart;
+      const gain = cue.linearGain;
+      const cueLeft = cue.left;
+      const cueRight = cue.right;
+      for (let k = 0; k < count; k += 1) {
+        left[dstOffset + k] =
+          (left[dstOffset + k] ?? 0) + (cueLeft[srcOffset + k] ?? 0) * gain;
+        right[dstOffset + k] =
+          (right[dstOffset + k] ?? 0) + (cueRight[srcOffset + k] ?? 0) * gain;
+      }
+    }
+    return mixedAny;
+  };
+
+  const writeStereoWindow = async (
+    w: StereoWavFileWriter,
+    left: Float32Array,
+    right: Float32Array,
+  ): Promise<void> => {
+    const frameCount = left.length;
+    if (frameCount === 0) {
+      return;
+    }
+    if (
+      activeCues.length > 0 &&
+      mixActiveCuesIntoWindow(left, right, currentOutputFrame, frameCount)
+    ) {
+      applySoftClipStereo(left, right, softClipThreshold);
+    }
+    await w.appendStereoFloat32(left, right);
+    currentOutputFrame += frameCount;
+    pruneFinishedCues();
+  };
+
+  const writeSilenceFramesWithCues = async (
+    w: StereoWavFileWriter,
+    totalFrames: number,
+  ): Promise<void> => {
+    if (totalFrames <= 0) {
+      return;
+    }
+    if (
+      activeCues.length === 0 ||
+      !hasOverlappingCues(currentOutputFrame, currentOutputFrame + totalFrames)
+    ) {
+      await w.appendSilenceFrames(totalFrames);
+      currentOutputFrame += totalFrames;
+      pruneFinishedCues();
+      return;
+    }
+
+    const chunkSize = Math.min(TRIGGER_STREAM_CHUNK_FRAMES, totalFrames);
+    const chunkLeft = new Float32Array(chunkSize);
+    const chunkRight = new Float32Array(chunkSize);
+    let remaining = totalFrames;
+
+    while (remaining > 0) {
+      const batch = Math.min(chunkSize, remaining);
+      const sliceL =
+        batch === chunkSize ? chunkLeft : chunkLeft.subarray(0, batch);
+      const sliceR =
+        batch === chunkSize ? chunkRight : chunkRight.subarray(0, batch);
+      sliceL.fill(0);
+      sliceR.fill(0);
+
+      if (mixActiveCuesIntoWindow(sliceL, sliceR, currentOutputFrame, batch)) {
+        applySoftClipStereo(sliceL, sliceR, softClipThreshold);
+      }
+      await w.appendStereoFloat32(sliceL, sliceR);
+      currentOutputFrame += batch;
+      remaining -= batch;
+      pruneFinishedCues();
+    }
+  };
+
+  const writePauseMsWithCues = async (
+    w: StereoWavFileWriter,
+    pauseMs: number,
+  ): Promise<void> => {
+    if (!Number.isFinite(pauseMs) || pauseMs <= 0) {
+      return;
+    }
+    const frames = Math.round((pauseMs / 1000) * w.sampleRate);
+    await writeSilenceFramesWithCues(w, frames);
+  };
 
   interface PendingSegmentTail {
     readonly index: number;
@@ -623,12 +810,75 @@ export async function renderBinauralEpisodeToWav(
           prevEffectivePanEnd: pendingTail.effectivePanEnd,
           nextPanStart: seg.panStart,
         });
-        await writer.appendSilenceMs(pauseResolution.effectivePauseAfterMs);
+        await writePauseMsWithCues(writer, pauseResolution.effectivePauseAfterMs);
         scheduledMeta.push({
           ...pendingTail,
           effectivePauseAfterMs: pauseResolution.effectivePauseAfterMs,
           crossEarGuardApplied: pauseResolution.crossEarGuardApplied,
         });
+      }
+
+      const segmentStartFrame = currentOutputFrame;
+
+      // Validate and schedule trigger cues anchored at (segmentStartFrame + offsetMs)
+      if (seg.triggers && seg.triggers.length > 0) {
+        for (const rawCue of seg.triggers) {
+          const cue = validateTriggerCueStrict(rawCue);
+          if (triggerLoader === null) {
+            skippedMissingTriggerCount += 1;
+            recordTriggerWarning({
+              code: "TRIGGER_ASSET_MISSING",
+              triggerId: cue.triggerId,
+              message: `No triggersDir configured for trigger '${cue.triggerId}'; skipping cue`,
+            });
+            continue;
+          }
+
+          const asset = await triggerLoader.loadMonoTrigger(cue.triggerId);
+          if (asset === null) {
+            skippedMissingTriggerCount += 1;
+            continue;
+          }
+
+          const triggerMono =
+            asset.sampleRate === writer.sampleRate
+              ? asset.samples
+              : resampleMonoLinear(
+                  asset.samples,
+                  asset.sampleRate,
+                  writer.sampleRate,
+                );
+
+          const renderedCue = processBinauralSegment(
+            triggerMono,
+            writer.sampleRate,
+            cue.panStart,
+            cue.panEnd,
+            {
+              playbackMode,
+              trimEdgeSilence: false,
+              fadeMs: TRIGGER_EDGE_FADE_MS,
+              headShadowCutoffHz: options.headShadowCutoffHz,
+              maxItdMs: options.maxItdMs,
+              minContralateralGain: options.minContralateralGain,
+              maxPanSpeedPerSec: options.maxPanSpeedPerSec,
+            },
+          );
+
+          if (renderedCue.frameCount > 0) {
+            const cueStartFrame =
+              segmentStartFrame +
+              Math.round((cue.offsetMs / 1000) * writer.sampleRate);
+            activeCues.push({
+              startFrame: cueStartFrame,
+              endFrame: cueStartFrame + renderedCue.frameCount,
+              left: renderedCue.left,
+              right: renderedCue.right,
+              linearGain: dbfsToLinear(cue.gainDb),
+            });
+            renderedTriggerCount += 1;
+          }
+        }
       }
 
       const monoSamples =
@@ -651,7 +901,7 @@ export async function renderBinauralEpisodeToWav(
         },
       );
 
-      await writer.appendStereoFloat32(processed.left, processed.right);
+      await writeStereoWindow(writer, processed.left, processed.right);
 
       pendingTail = {
         index: segmentIndex,
@@ -676,12 +926,32 @@ export async function renderBinauralEpisodeToWav(
     const finalPauseMs = Number.isFinite(pendingTail.requestedPauseAfterMs)
       ? Math.max(0, pendingTail.requestedPauseAfterMs)
       : 0;
-    await writer.appendSilenceMs(finalPauseMs);
+    await writePauseMsWithCues(writer, finalPauseMs);
     scheduledMeta.push({
       ...pendingTail,
       effectivePauseAfterMs: finalPauseMs,
       crossEarGuardApplied: false,
     });
+
+    // Smoothly finish any already-started trigger cue tails extending slightly beyond finalPauseMs.
+    if (activeCues.length > 0) {
+      let maxActiveTailEnd = currentOutputFrame;
+      for (const cue of activeCues) {
+        if (cue.startFrame <= currentOutputFrame && cue.endFrame > maxActiveTailEnd) {
+          maxActiveTailEnd = cue.endFrame;
+        }
+      }
+      const maxFlushFrames = Math.round(
+        MAX_TRIGGER_TAIL_FLUSH_SEC * writer.sampleRate,
+      );
+      const tailFrames = Math.min(
+        maxFlushFrames,
+        Math.max(0, maxActiveTailEnd - currentOutputFrame),
+      );
+      if (tailFrames > 0) {
+        await writeSilenceFramesWithCues(writer, tailFrames);
+      }
+    }
 
     const wav = await writer.finalize();
     writer = null;
@@ -689,6 +959,11 @@ export async function renderBinauralEpisodeToWav(
       wav,
       playbackMode,
       segments: scheduledMeta,
+      triggerStats: {
+        renderedCount: renderedTriggerCount,
+        skippedMissingCount: skippedMissingTriggerCount,
+        warnings: triggerWarnings,
+      },
     };
   } catch (error) {
     if (writer !== null) {

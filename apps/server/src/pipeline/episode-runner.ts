@@ -12,6 +12,7 @@ import {
   type MasterWavToMp3Result,
 } from "../audio/ffmpeg-master.ts";
 import { AsyncSemaphore } from "../audio/mixer.ts";
+import { TriggerAssetError, type TriggerWarning } from "../audio/triggers.ts";
 import { AudioFormatError, parseWavBuffer } from "../audio/wav.ts";
 import {
   GeminiContractError,
@@ -53,6 +54,8 @@ export interface EpisodeRunnerOptions {
   readonly repository: EpisodeRepository;
   readonly audioStore: AudioStore;
   readonly tempDir: string;
+  readonly triggersDir?: string;
+  readonly onTriggerWarning?: (warning: TriggerWarning) => void;
   readonly scriptPlanner: ScriptPlannerLike;
   readonly ttsClient: TtsClientLike;
   readonly ffmpegMaster?: AudioMasterLike;
@@ -93,6 +96,9 @@ export function mapPipelineErrorToCode(
   if (error instanceof AudioFormatError) {
     return `AUDIO_${error.code}`;
   }
+  if (error instanceof TriggerAssetError) {
+    return `TRIGGER_${error.code}`;
+  }
   if (error instanceof R2AudioStoreError) {
     return error.code;
   }
@@ -103,6 +109,8 @@ export class EpisodeRunner {
   private readonly repository: EpisodeRepository;
   private readonly audioStore: AudioStore;
   private readonly tempDir: string;
+  private readonly triggersDir?: string;
+  private readonly onTriggerWarning?: (warning: TriggerWarning) => void;
   private readonly scriptPlanner: ScriptPlannerLike;
   private readonly ttsClient: TtsClientLike;
   private readonly ffmpegMaster: AudioMasterLike;
@@ -115,6 +123,10 @@ export class EpisodeRunner {
     this.repository = options.repository;
     this.audioStore = options.audioStore;
     this.tempDir = path.resolve(options.tempDir);
+    this.triggersDir = options.triggersDir
+      ? path.resolve(options.triggersDir)
+      : undefined;
+    this.onTriggerWarning = options.onTriggerWarning;
     this.scriptPlanner = options.scriptPlanner;
     this.ttsClient = options.ttsClient;
     this.ffmpegMaster = options.ffmpegMaster ?? new FfmpegMaster();
@@ -144,6 +156,7 @@ export class EpisodeRunner {
       presetId: request.presetId,
       voice: request.voice,
       playbackMode: request.playbackMode,
+      triggerIntensity: request.triggerIntensity,
       customHint: request.customHint,
       durationTargetMin: request.durationTargetMin,
       expiresAt: options?.expiresAt,
@@ -234,11 +247,12 @@ export class EpisodeRunner {
       await mkdir(jobTempDir, { recursive: true });
       await this.audioStore.ensureReady();
 
-      // Stage 1: planning (Gemini 3.8 Flash script generation + deterministic pan/style lock)
+      // Stage 1: planning (Gemini 3.8 Flash script generation + deterministic pan/style/trigger lock)
       this.repository.markPlanning(record.id);
       const planned = await this.scriptPlanner.plan({
         presetId: record.presetId,
         durationTargetMin: record.durationTargetMin,
+        triggerIntensity: record.triggerIntensity,
         ...(record.customHint ? { customHint: record.customHint } : {}),
         signal: jobController.signal,
       });
@@ -297,6 +311,9 @@ export class EpisodeRunner {
             panStart: segMeta.panStart,
             panEnd: segMeta.panEnd,
             pauseAfterMs: segMeta.pauseAfterMs,
+            ...(segMeta.triggers && segMeta.triggers.length > 0
+              ? { triggers: segMeta.triggers }
+              : {}),
           };
         }
       }
@@ -305,6 +322,10 @@ export class EpisodeRunner {
         outputWavPath: binauralWavPath,
         segments: streamSegmentsFromDisk(),
         playbackMode: record.playbackMode,
+        ...(this.triggersDir ? { triggersDir: this.triggersDir } : {}),
+        ...(this.onTriggerWarning
+          ? { onTriggerWarning: this.onTriggerWarning }
+          : {}),
       });
 
       if (jobController.signal.aborted || this.shuttingDown) {

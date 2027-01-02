@@ -1,16 +1,25 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { PRESETS, PRESET_MAP } from "@yoshiyoshi/shared";
+import {
+  BINAURAL_PAN_BOUNDS,
+  MAX_TRIGGERS_PER_SEGMENT,
+  PRESETS,
+  PRESET_MAP,
+  isTriggerId,
+} from "@yoshiyoshi/shared";
 import {
   MAX_PLANNER_CUSTOM_HINT_CHARS,
   ScriptPlanner,
   ScriptPlannerError,
   TIER_SCRIPT_BUDGETS,
+  TRIGGER_INTENSITY_GAIN_RANGES,
   assignDeterministicPanTrajectory,
+  assignDeterministicTriggerCues,
   countEffectiveJapaneseChars,
   sanitizeCustomHintForPrompt,
   sanitizeSegmentText,
+  validateSegmentTriggerCues,
 } from "./index.ts";
 
 function loadFlashFixture(): unknown {
@@ -174,5 +183,132 @@ test("ScriptPlanner calls gemini-3.8-flash with LOW thinking, locks preset style
   for (const seg of trimmedPlan.segments) {
     assert.equal(seg.text.includes("<whisper>"), false);
     assert.equal(seg.text.includes("語り手"), false);
+    assert.equal(seg.triggers, undefined);
   }
+});
+
+test("ScriptPlanner schedules deterministic binaural triggers across off, subtle, and medium intensities with strict caps and validation", () => {
+  const planner = new ScriptPlanner({ apiKey: "test-flash-key" });
+  const sampleJson = JSON.stringify({
+    title: "静かな夜のささやき",
+    segments: Array.from({ length: 5 }, (_, idx) => ({
+      text: `きょうもいちにちおつかれさまでした、ゆっくりめをとじて深呼吸しましょうね、だいじょうぶですよ${idx}。`,
+      pauseAfterMs: 1400,
+    })),
+  });
+
+  // 1) "off" (default): zero trigger cues emitted, 100% preserving legacy behavior
+  const offPlan = planner.parseAndValidatePlan(
+    sampleJson,
+    PRESET_MAP.yoshiyoshi_comfort,
+    TIER_SCRIPT_BUDGETS[3],
+    "off",
+  );
+  assert.equal(offPlan.triggerIntensity, "off");
+  for (const seg of offPlan.segments) {
+    assert.equal(seg.triggers, undefined);
+  }
+
+  // 2) "subtle": sparse cues (<= 1/segment, strictly <= 2), gainDb within [-18, -11], whitelisted IDs, pan in [-0.85, +0.85]
+  const subtlePlan = planner.parseAndValidatePlan(
+    sampleJson,
+    PRESET_MAP.yoshiyoshi_comfort,
+    TIER_SCRIPT_BUDGETS[3],
+    "subtle",
+  );
+  assert.equal(subtlePlan.triggerIntensity, "subtle");
+  let subtleCueTotal = 0;
+  for (const seg of subtlePlan.segments) {
+    const cues = seg.triggers ?? [];
+    assert.ok(cues.length <= 1 && cues.length <= MAX_TRIGGERS_PER_SEGMENT);
+    subtleCueTotal += cues.length;
+    for (const cue of cues) {
+      assert.equal(isTriggerId(cue.triggerId), true);
+      assert.ok(
+        cue.panStart >= BINAURAL_PAN_BOUNDS[0] &&
+          cue.panStart <= BINAURAL_PAN_BOUNDS[1],
+      );
+      assert.ok(
+        cue.panEnd >= BINAURAL_PAN_BOUNDS[0] &&
+          cue.panEnd <= BINAURAL_PAN_BOUNDS[1],
+      );
+      assert.ok(
+        cue.gainDb >= TRIGGER_INTENSITY_GAIN_RANGES.subtle.minDb &&
+          cue.gainDb <= TRIGGER_INTENSITY_GAIN_RANGES.subtle.maxDb,
+      );
+    }
+  }
+  assert.ok(subtleCueTotal >= 2, `Expected subtle triggers scheduled, got ${subtleCueTotal}`);
+
+  // 3) "medium": richer cues (<= 2/segment), gainDb within [-12, -6], deterministic across repeated runs
+  const mediumPlanA = planner.parseAndValidatePlan(
+    sampleJson,
+    PRESET_MAP.rainy_night_talk,
+    TIER_SCRIPT_BUDGETS[3],
+    "medium",
+  );
+  const mediumPlanB = planner.parseAndValidatePlan(
+    sampleJson,
+    PRESET_MAP.rainy_night_talk,
+    TIER_SCRIPT_BUDGETS[3],
+    "medium",
+  );
+  assert.deepEqual(mediumPlanA.segments, mediumPlanB.segments);
+  let mediumCueTotal = 0;
+  let sawTwoCueSegment = false;
+  for (const seg of mediumPlanA.segments) {
+    const cues = seg.triggers ?? [];
+    assert.ok(cues.length >= 1 && cues.length <= MAX_TRIGGERS_PER_SEGMENT);
+    if (cues.length === 2) sawTwoCueSegment = true;
+    mediumCueTotal += cues.length;
+    for (const cue of cues) {
+      assert.equal(isTriggerId(cue.triggerId), true);
+      assert.ok(
+        cue.gainDb >= TRIGGER_INTENSITY_GAIN_RANGES.medium.minDb &&
+          cue.gainDb <= TRIGGER_INTENSITY_GAIN_RANGES.medium.maxDb,
+      );
+    }
+  }
+  assert.ok(mediumCueTotal > subtleCueTotal);
+  assert.equal(sawTwoCueSegment, true);
+
+  // 4) validateSegmentTriggerCues enforces whitelist, gainDb range, pan clamping, and max 2 cues/segment
+  const validatedThree = validateSegmentTriggerCues(
+    [
+      { triggerId: "soft_tapping", offsetMs: 100, panStart: -1.5, panEnd: 1.5, gainDb: -9 },
+      { triggerId: "page_turn", offsetMs: 900, panStart: 0.2, panEnd: -0.2, gainDb: -10 },
+      { triggerId: "brush_sweep", offsetMs: 1600, panStart: 0, panEnd: 0, gainDb: -9 },
+    ],
+    "medium",
+  );
+  assert.equal(validatedThree.length, MAX_TRIGGERS_PER_SEGMENT);
+  assert.equal(validatedThree[0]?.panStart, -0.85);
+  assert.equal(validatedThree[0]?.panEnd, 0.85);
+
+  assert.throws(
+    () =>
+      validateSegmentTriggerCues(
+        [{ triggerId: "evil_sound", offsetMs: 0, panStart: 0, panEnd: 0, gainDb: -14 }],
+        "subtle",
+      ),
+    (err: unknown) =>
+      err instanceof ScriptPlannerError && err.code === "INVALID_PLAN_INPUT",
+  );
+  assert.throws(
+    () =>
+      validateSegmentTriggerCues(
+        [{ triggerId: "soft_tapping", offsetMs: 0, panStart: 0, panEnd: 0, gainDb: -5 }],
+        "subtle",
+      ),
+    (err: unknown) =>
+      err instanceof ScriptPlannerError && err.code === "INVALID_PLAN_INPUT",
+  );
+
+  // Calling assignDeterministicTriggerCues directly with "off" leaves segments untouched
+  const untouched = assignDeterministicTriggerCues({
+    preset: PRESET_MAP.sleep_breathing,
+    segments: offPlan.segments,
+    triggerIntensity: "off",
+  });
+  assert.deepEqual(untouched, offPlan.segments);
 });

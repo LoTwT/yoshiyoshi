@@ -3,6 +3,7 @@ import {
   AMBIENT_TRACK_IDS,
   AUTH_MODES,
   AUTH_ROLES,
+  BINAURAL_PAN_BOUNDS,
   DEFAULT_LOCALE,
   DURATION_TIERS,
   EPISODE_STATUSES,
@@ -11,6 +12,9 @@ import {
   PLAYBACK_MODES,
   PRESET_IDS,
   SLEEP_TIMER_OPTIONS,
+  TRIGGER_GAIN_DB_BOUNDS,
+  TRIGGER_IDS,
+  TRIGGER_INTENSITIES,
   VOICE_IDS,
   type AmbientId,
   type AmbientMeta,
@@ -25,6 +29,9 @@ import {
   type PresetId,
   type PresetMeta,
   type SleepTimerMinutes,
+  type TriggerId,
+  type TriggerIntensity,
+  type TriggerMeta,
   type VoiceId,
   type VoiceMeta,
 } from "./presets.ts";
@@ -36,6 +43,7 @@ import type {
   PatchEpisodeRequest,
   PresetsResponse,
   QuotaSnapshot,
+  TriggerCue,
 } from "./types.ts";
 
 export type ValidationResult<T> =
@@ -103,6 +111,14 @@ export function isAmbientTrackId(value: unknown): value is AmbientTrackId {
 
 export function isAmbientId(value: unknown): value is AmbientId {
   return includesLiteral(AMBIENT_IDS, value);
+}
+
+export function isTriggerId(value: unknown): value is TriggerId {
+  return includesLiteral(TRIGGER_IDS, value);
+}
+
+export function isTriggerIntensity(value: unknown): value is TriggerIntensity {
+  return includesLiteral(TRIGGER_INTENSITIES, value);
 }
 
 export function isGainStep(value: unknown): value is GainStep {
@@ -194,6 +210,76 @@ export function isAmbientMeta(value: unknown): value is AmbientMeta {
     if (value.loopDurationRangeSec !== null) return false;
   }
   return true;
+}
+
+export function isTriggerMeta(value: unknown): value is TriggerMeta {
+  if (!isRecord(value)) return false;
+  if (!isTriggerId(value.id)) return false;
+  if (!isNonEmptyString(value.labelJa)) return false;
+  if (!isNonEmptyString(value.labelZh)) return false;
+  if (!isNonEmptyString(value.descriptionJa)) return false;
+  if (!isNumberPair(value.durationRangeSec) || value.durationRangeSec[0] <= 0) {
+    return false;
+  }
+  return true;
+}
+
+export function validateTriggerCue(input: unknown): ValidationResult<TriggerCue> {
+  if (!isRecord(input)) {
+    return { ok: false, error: "Trigger cue must be an object" };
+  }
+  if (!isTriggerId(input.triggerId)) {
+    return { ok: false, error: `Invalid triggerId: ${String(input.triggerId)}` };
+  }
+  if (!isFiniteNumber(input.offsetMs) || input.offsetMs < 0) {
+    return { ok: false, error: "Trigger cue offsetMs must be a non-negative finite number" };
+  }
+  const [minPan, maxPan] = BINAURAL_PAN_BOUNDS;
+  if (
+    !isFiniteNumber(input.panStart) ||
+    input.panStart < minPan ||
+    input.panStart > maxPan
+  ) {
+    return {
+      ok: false,
+      error: `Trigger cue panStart must be within [${minPan}, ${maxPan}]`,
+    };
+  }
+  if (
+    !isFiniteNumber(input.panEnd) ||
+    input.panEnd < minPan ||
+    input.panEnd > maxPan
+  ) {
+    return {
+      ok: false,
+      error: `Trigger cue panEnd must be within [${minPan}, ${maxPan}]`,
+    };
+  }
+  const [minGainDb, maxGainDb] = TRIGGER_GAIN_DB_BOUNDS;
+  if (
+    !isFiniteNumber(input.gainDb) ||
+    input.gainDb < minGainDb ||
+    input.gainDb > maxGainDb
+  ) {
+    return {
+      ok: false,
+      error: `Trigger cue gainDb must be within [${minGainDb}, ${maxGainDb}] dB`,
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      triggerId: input.triggerId,
+      offsetMs: input.offsetMs,
+      panStart: input.panStart,
+      panEnd: input.panEnd,
+      gainDb: input.gainDb,
+    },
+  };
+}
+
+export function isTriggerCue(value: unknown): value is TriggerCue {
+  return validateTriggerCue(value).ok;
 }
 
 export function gainStepToLinear(step: GainStep): number {
@@ -338,6 +424,12 @@ export function validateCreateEpisodeRequest(
   if (input.gainStep !== undefined && !isGainStep(input.gainStep)) {
     return { ok: false, error: "Invalid gainStep" };
   }
+  if (
+    input.triggerIntensity !== undefined &&
+    !isTriggerIntensity(input.triggerIntensity)
+  ) {
+    return { ok: false, error: "Invalid triggerIntensity" };
+  }
   let customHint: string | undefined;
   if (input.customHint !== undefined) {
     if (typeof input.customHint !== "string") {
@@ -366,6 +458,9 @@ export function validateCreateEpisodeRequest(
         : {}),
       ...(input.ambient !== undefined ? { ambient: input.ambient } : {}),
       ...(input.gainStep !== undefined ? { gainStep: input.gainStep } : {}),
+      ...(input.triggerIntensity !== undefined
+        ? { triggerIntensity: input.triggerIntensity }
+        : {}),
       ...(customHint !== undefined ? { customHint } : {}),
     },
   };
@@ -412,6 +507,25 @@ export function isPresetsResponse(value: unknown): value is PresetsResponse {
     value.ambients.length !== AMBIENT_IDS.length ||
     !value.ambients.every((ambient) => isAmbientMeta(ambient)) ||
     !hasUniqueIds(value.ambients)
+  ) {
+    return false;
+  }
+  if (
+    value.triggers !== undefined &&
+    (!Array.isArray(value.triggers) ||
+      value.triggers.length !== TRIGGER_IDS.length ||
+      !value.triggers.every((trigger) => isTriggerMeta(trigger)) ||
+      !hasUniqueIds(value.triggers))
+  ) {
+    return false;
+  }
+  if (
+    value.triggerIntensities !== undefined &&
+    (!Array.isArray(value.triggerIntensities) ||
+      value.triggerIntensities.length === 0 ||
+      !value.triggerIntensities.every((intensity) =>
+        isTriggerIntensity(intensity),
+      ))
   ) {
     return false;
   }

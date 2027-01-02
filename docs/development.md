@@ -36,8 +36,9 @@ pnpm install
 | `apps/app` | `@yoshiyoshi/app` | `nsh 0.10.1` 纯 TSX 客户端（macOS / Web / Android），含库（精选/我的/收藏）、哄睡工坊、沉浸播放器与设置页，统一从顶层 `"nsh"` 导入 API |
 | `apps/server` | `@yoshiyoshi/server` | 基于 Hono + Node 26 + `node:sqlite` 的服务端（含 `src/cli/invite.ts` 邀请码管理 CLI），默认仅绑定 `127.0.0.1:8787` |
 | `assets/ambient` | 资产规范 | 环境音底噪母带技术规范与 CC0 1.0 实录素材许可登记（见 `assets/ambient/LICENSES.md`） |
-| `scripts/` | 开发与运维脚本 | 兼容 macOS `/bin/bash` 3.2 的本地服务端启动脚本、确定性测试底噪生成脚本、幂等日语精选库 Seed（`scripts/seed-curated.ts`）及跨端生产打包脚本（`scripts/package-app.sh`） |
-| `data/` | 本地运行数据 | 已加入 `.gitignore`；存放本地底噪 `data/ambient/`、SQLite 数据库（`episodes` / `invite_tokens` / `usage_ledger` / `favorites`）、主音频与混音 LRU 缓存，严禁提交进 Git |
+| `assets/triggers` | 资产规范 | 双耳触发音（Triggers）单声道 24kHz WAV 技术规范与 CC0 1.0 实录素材许可登记（见 `assets/triggers/LICENSES.md`） |
+| `scripts/` | 开发与运维脚本 | 兼容 macOS `/bin/bash` 3.2 的本地服务端启动脚本、确定性测试底噪/触发音生成脚本、幂等日语精选库 Seed（`scripts/seed-curated.ts`）及跨端生产打包脚本（`scripts/package-app.sh`） |
+| `data/` | 本地运行数据 | 已加入 `.gitignore`；存放本地底噪 `data/ambient/`、触发音 `data/triggers/`、SQLite 数据库（`episodes` / `invite_tokens` / `usage_ledger` / `favorites`）、主音频与混音 LRU 缓存，严禁提交进 Git |
 
 ---
 
@@ -59,7 +60,7 @@ pnpm install
 | `YOSHI_DAILY_GLOBAL_MINUTES` | `60` | 服务端全局单日生成分钟数熔断上限（单用户并发上限 `1`、全局并发上限 `2`，邀请码默认单日 `10` 分钟） |
 | `YOSHI_TRUST_PROXY` | `0` | 仅在受信任反向代理后设为 `1`/`true`，供鉴权失败 IP 滑动窗口限流（超限返回 `429`）优先 O(1) 提取 `X-Forwarded-For` 最右端合法 IP（无 `X-Forwarded-For` 时回退 `X-Real-IP` -> Socket IP） |
 | `YOSHI_CORS_ORIGINS` | 本地回环开发源 | 逗号分隔的允许跨域源（或 `*`） |
-| `YOSHI_DATA_DIR` / `YOSHI_DB_PATH` / `YOSHI_AMBIENT_DIR` | `<repo>/data` 下对应路径 | 运行期 SQLite、音频存储与环境音目录覆盖 |
+| `YOSHI_DATA_DIR` / `YOSHI_DB_PATH` / `YOSHI_AMBIENT_DIR` / `YOSHI_TRIGGERS_DIR` | `<repo>/data` 下对应路径 | 运行期 SQLite、音频存储、环境音与触发音目录覆盖 |
 | `YOSHI_WEB_DIR` | 无（不启用） | 配置为 `nsh package --target web` 产物目录时启用 Hono 同源静态 Web 托管（精确 `application/wasm` MIME 与 WASM CSP） |
 | `YOSHI_AUDIO_STORE` | `local` | 主音频存储后端：`local`（本地磁盘）或 `r2`（Cloudflare R2 AWS SigV4 预签名 `302` 重定向，需配套 `R2_BUCKET`、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY` 及 `R2_ENDPOINT`/`R2_ACCOUNT_ID`，详见 [./release.md](./release.md)） |
 
@@ -111,7 +112,20 @@ pnpm ambient:dev
 AMBIENT_DURATION_SEC=96 bash scripts/generate-dev-ambient.sh
 ```
 
-### 4.2 日语精选库幂等 Seed (`pnpm seed:curated`)
+### 4.2 双耳触发音（Triggers）规范与开发素材生成
+
+- 正式触发音规格与 CC0 许可要求详见 [../assets/triggers/LICENSES.md](../assets/triggers/LICENSES.md)（4 款白名单：`soft_tapping`、`page_turn`、`brush_sweep`、`ear_fluff`，单声道 24kHz 16-bit PCM WAV，时长 `1.5–4.0s`，峰值 `<= -3.0 dBFS`，带柔和包络，**严禁 `.ogg`**）。
+- 本地开发与离线测试运行确定性生成脚本即可在已忽略的 `data/triggers/` 下产出 4 条柔和的 24kHz 单声道 WAV 并经 `ffprobe` 校验：
+
+```bash
+pnpm triggers:dev
+# 或直接执行：
+/bin/bash scripts/generate-dev-triggers.sh
+```
+
+- 若运行期某触发音 `.wav` 缺失，服务端 `BinauralDsp` 会安全跳过对应 cue 并记录告警，不会崩溃整集渲染。
+
+### 4.3 日语精选库幂等 Seed (`pnpm seed:curated`)
 
 - **默认离线模式（零网络请求、零 API 成本）**：利用本机 `ffmpeg` 合成 3 条立体声短演示 MP3 并幂等写入 `public_curated` 精选集（`curated_yoshiyoshi_comfort`、`curated_sleep_breathing`、`curated_rainy_night_talk`，`owner_id: null, expires_at: null`）；重复执行自动跳过已就绪精选，传入 `--force` 原地更新亦不会清空已有用户收藏：
 

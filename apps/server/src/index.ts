@@ -65,7 +65,7 @@ export function createGracefulShutdown(
           return;
         }
 
-        if (forceCloseTimeoutMs > 0) {
+        if (!settled && forceCloseTimeoutMs > 0) {
           forceTimer = setTimeout(() => {
             try {
               options.server.closeAllConnections?.();
@@ -93,6 +93,7 @@ if (import.meta.main) {
     dataDir: config.dataDir,
     dbPath: config.dbPath,
     ambientDir: config.ambientDir,
+    triggersDir: config.triggersDir,
   });
 
   if (runtime.repository.healedZombieCount > 0) {

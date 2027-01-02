@@ -14,6 +14,8 @@ import {
   PLAYBACK_MODES,
   PRESETS,
   SLEEP_TIMER_OPTIONS,
+  TRIGGERS,
+  TRIGGER_INTENSITIES,
   VOICES,
   isAmbientId,
   isAmbientTrackId,
@@ -283,6 +285,7 @@ export interface ResolvedServerConfig {
   readonly dataDir: string;
   readonly dbPath: string;
   readonly ambientDir: string;
+  readonly triggersDir: string;
   readonly webDir: string | null;
   readonly audioStoreKind: AudioStoreKind;
   readonly r2: ResolvedR2Config | null;
@@ -383,6 +386,9 @@ export function resolveServerConfig(
   const ambientDir = path.resolve(
     env.YOSHI_AMBIENT_DIR?.trim() || path.join(dataDir, "ambient"),
   );
+  const triggersDir = path.resolve(
+    env.YOSHI_TRIGGERS_DIR?.trim() || path.join(dataDir, "triggers"),
+  );
 
   const rawWebDir = env.YOSHI_WEB_DIR?.trim() ?? "";
   const webDir = rawWebDir.length > 0 ? path.resolve(rawWebDir) : null;
@@ -405,6 +411,7 @@ export function resolveServerConfig(
     dataDir,
     dbPath,
     ambientDir,
+    triggersDir,
     webDir,
     audioStoreKind,
     r2,
@@ -449,6 +456,7 @@ export interface ServerAppOptions {
   readonly dataDir?: string;
   readonly dbPath?: string;
   readonly ambientDir?: string;
+  readonly triggersDir?: string;
   readonly webDir?: string | null;
   readonly repository?: EpisodeRepository;
   readonly audioStore?: AudioStore;
@@ -647,6 +655,11 @@ export function createServerRuntime(
     : options.dataDir
       ? path.join(effectiveDataDir, "ambient")
       : config.ambientDir;
+  const effectiveTriggersDir = options.triggersDir
+    ? path.resolve(options.triggersDir)
+    : options.dataDir
+      ? path.join(effectiveDataDir, "triggers")
+      : config.triggersDir;
   const effectiveDbPath = options.dbPath
     ? options.dbPath === ":memory:"
       ? ":memory:"
@@ -720,6 +733,7 @@ export function createServerRuntime(
     repository,
     audioStore,
     tempDir: path.join(effectiveDataDir, "tmp"),
+    triggersDir: effectiveTriggersDir,
     scriptPlanner,
     ttsClient,
     ffmpegMaster: options.ffmpegMaster,
@@ -1072,6 +1086,8 @@ export function createServerRuntime(
       presets: PRESETS,
       voices: VOICES,
       ambients: AMBIENTS,
+      triggers: TRIGGERS,
+      triggerIntensities: TRIGGER_INTENSITIES,
       gainSteps: GAIN_STEPS,
       durationTiers: DURATION_TIERS,
       playbackModes: PLAYBACK_MODES,
