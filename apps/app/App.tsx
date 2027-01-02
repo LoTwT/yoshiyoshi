@@ -1,6 +1,7 @@
 import {
   AMBIENTS,
   AMBIENT_MAP,
+  BYOK_API_KEY_MAX_CHARS,
   CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS,
   CUSTOM_VOICE_PROMPT_MAX_CHARS,
   DURATION_TIERS,
@@ -20,6 +21,7 @@ import {
   isDesignedVoiceId,
   isTerminalEpisodeStatus,
   isVoiceId,
+  validateByokApiKey,
   validateCreateCustomVoiceRequest,
   validateCreateEpisodeRequest,
   validateRegenerateSegmentRequest,
@@ -270,6 +272,21 @@ function App(): JSX.Element {
   const settingsBusy = signal(false);
   const settingsFeedback = signal<string | null>(null);
   const settingsError = signal<string | null>(null);
+
+  // Pure in-memory BYOK Gemini API key state (NEVER persisted to Storage, preferences, or URL params)
+  const byokApiKey = signal("");
+  const byokKeyDraft = signal("");
+  const byokFeedback = signal<string | null>(null);
+  const byokError = signal<string | null>(null);
+
+  const clearInMemoryByokKey = (feedbackMsg: string | null = null) => {
+    batch(() => {
+      byokApiKey.set("");
+      byokKeyDraft.set("");
+      byokError.set(null);
+      byokFeedback.set(feedbackMsg);
+    });
+  };
 
   // Create (Japanese Bedtime Workshop) state
   const selectedPresetId = signal<PresetId>(
@@ -578,6 +595,7 @@ function App(): JSX.Element {
   };
 
   cleanup(() => {
+    clearInMemoryByokKey();
     voicesAuthEpoch += 1;
     abortInFlightVoiceRequests();
     resetPlayerScriptState();
@@ -720,6 +738,9 @@ function App(): JSX.Element {
         devToken: tokenOverride ?? devToken(),
       });
       authMe.set(me);
+      if (!me.authenticated || me.byokEnabled !== true) {
+        clearInMemoryByokKey();
+      }
     } catch {
       // Optional background hydration must never block Library / Create / Player.
     }
@@ -867,6 +888,21 @@ function App(): JSX.Element {
   );
 
   const trimmedHintLength = computed(() => customHint().trim().length);
+  const isByokActive = computed(() => byokApiKey().trim().length > 0);
+  const isByokBlockedByCustomVoice = computed(
+    () => isByokActive() && isDesignedVoiceId(selectedVoiceId()),
+  );
+  const privateRetentionLabel = computed(() => {
+    const me = authMe();
+    if (
+      !me ||
+      me.privateEpisodeCount === undefined ||
+      me.maxPrivateEpisodesPerUser === undefined
+    ) {
+      return null;
+    }
+    return `保存数: ${me.privateEpisodeCount} / ${me.maxPrivateEpisodesPerUser}`;
+  });
   const trimmedVoiceNameLength = computed(
     () => voiceDisplayNameInput().trim().length,
   );
@@ -1265,6 +1301,12 @@ function App(): JSX.Element {
 
   const handleSubmitCreate = async () => {
     if (submittingCreate()) return;
+    if (isByokBlockedByCustomVoice()) {
+      createError.set(
+        "BYOK モードではプリセット音声のみ利用できます。プリセット音声に切り替えるか、設定タブで API キーをクリアしてください。",
+      );
+      return;
+    }
     const check = createRequestValidation();
     if (!check.ok) {
       createError.set(`入力内容をご確認ください: ${check.error}`);
@@ -1276,8 +1318,10 @@ function App(): JSX.Element {
     createError.set(null);
 
     try {
+      const activeByok = byokApiKey().trim();
       const created = await api.createEpisode(check.value, {
         devToken: devToken(),
+        ...(activeByok.length > 0 ? { byokApiKey: activeByok } : {}),
       });
       activeGeneration.set(created);
       upsertEpisodeInLibrary(created);
@@ -1469,6 +1513,13 @@ function App(): JSX.Element {
     ) {
       return;
     }
+    const activeByok = byokApiKey().trim();
+    if (activeByok.length > 0 && isDesignedVoiceId(ep.voice)) {
+      segmentRegenError.set(
+        "このエピソードはマイボイスを使用しているため、BYOK モードでは再生成できません。設定タブで API キーをクリアしてください。",
+      );
+      return;
+    }
 
     const requestPayload = buildRegeneratePayloadForSegment(seg);
     const check = validateRegenerateSegmentRequest(requestPayload);
@@ -1495,6 +1546,7 @@ function App(): JSX.Element {
         check.value,
         {
           devToken: devToken(),
+          ...(activeByok.length > 0 ? { byokApiKey: activeByok } : {}),
           signal: controller.signal,
         },
       );
@@ -1631,6 +1683,7 @@ function App(): JSX.Element {
         stopPolling();
         activeGeneration.set(null);
       }
+      void refreshAuthMeQuietly();
       libraryNotice.set(`「${episode.title}」を削除しました。`);
     } catch (err) {
       libraryNotice.set(
@@ -1643,6 +1696,7 @@ function App(): JSX.Element {
 
   const handleValidateInviteToken = async () => {
     if (settingsBusy()) return;
+    const prevCommittedToken = devToken().trim();
     const trimmed = settingsTokenDraft().trim();
     settingsTokenDraft.set(trimmed);
     settingsBusy.set(true);
@@ -1650,6 +1704,9 @@ function App(): JSX.Element {
     settingsFeedback.set(null);
 
     try {
+      if (trimmed !== prevCommittedToken) {
+        clearInMemoryByokKey();
+      }
       clearPrivateCustomVoicesState();
       resetPlayerScriptState();
       devToken.set(trimmed);
@@ -1662,6 +1719,9 @@ function App(): JSX.Element {
       }
       const me = await api.getMe({ devToken: trimmed });
       authMe.set(me);
+      if (!me.authenticated || me.byokEnabled !== true) {
+        clearInMemoryByokKey();
+      }
       serverBadge.set("online");
       await refreshEpisodes();
       if (me.authenticated) {
@@ -1696,6 +1756,7 @@ function App(): JSX.Element {
         err instanceof YoshiApiError &&
         (err.status === 401 || err.status === 403)
       ) {
+        clearInMemoryByokKey();
         authMe.set(null);
         episodes.update((list) =>
           list.filter((ep) => ep.visibility !== "private"),
@@ -1720,6 +1781,7 @@ function App(): JSX.Element {
     settingsFeedback.set(null);
 
     try {
+      clearInMemoryByokKey();
       clearPrivateCustomVoicesState();
       resetPlayerScriptState();
       settingsTokenDraft.set("");
@@ -1755,6 +1817,39 @@ function App(): JSX.Element {
     }
   };
 
+  const handleApplyByokKey = () => {
+    const me = authMe();
+    if (me?.byokEnabled !== true) {
+      byokError.set("このサーバーでは BYOK モードが無効です。");
+      return;
+    }
+    if (me.authMode === "invite" && !me.authenticated) {
+      byokError.set(
+        "BYOK を利用するには、先に招待コードを検証・保存してください。",
+      );
+      return;
+    }
+    const check = validateByokApiKey(byokKeyDraft());
+    if (!check.ok) {
+      byokError.set(
+        "API キーの形式が不正です（16〜256文字の半角英数記号・空白不可）。",
+      );
+      return;
+    }
+    batch(() => {
+      byokApiKey.set(check.value);
+      byokKeyDraft.set("");
+      byokError.set(null);
+      byokFeedback.set(
+        "このセッションのメモリに API キーを適用しました（端末ストレージやサーバーには保存されません）。",
+      );
+    });
+  };
+
+  const handleClearByokKey = () => {
+    clearInMemoryByokKey("メモリ内の API キーをクリアしました。");
+  };
+
   const handleRefreshMe = async () => {
     if (settingsBusy()) return;
     settingsBusy.set(true);
@@ -1762,6 +1857,9 @@ function App(): JSX.Element {
     try {
       const me = await api.getMe({ devToken: devToken() });
       authMe.set(me);
+      if (!me.authenticated || me.byokEnabled !== true) {
+        clearInMemoryByokKey();
+      }
       serverBadge.set("online");
     } catch (err) {
       settingsError.set(
@@ -2427,6 +2525,36 @@ function App(): JSX.Element {
         {/* ==================== VIEW 2: CREATE (WORKSHOP) ==================== */}
         <If when={activeTab() === "create"}>
           <View testID="view-create" class="gap-4">
+            <If when={isByokActive() || privateRetentionLabel() !== null}>
+              <View class="flex-row flex-wrap items-center justify-between gap-2">
+                <If when={isByokActive()}>
+                  <View
+                    testID="create-byok-badge"
+                    class="rounded-full border border-primary/40 bg-primary/15 px-3 py-1.5"
+                  >
+                    <Text class="text-xs font-medium text-primary">
+                      自分の API キー使用中（サーバー枠消費なし）
+                    </Text>
+                  </View>
+                </If>
+                <If when={privateRetentionLabel()}>
+                  {(retention) => (
+                    <View
+                      testID="create-private-episode-count"
+                      class="rounded-full border border-border bg-card px-3 py-1.5"
+                    >
+                      <Text
+                        class="text-xs text-muted-foreground"
+                        style={{ fontVariant: ["tabular-nums"] }}
+                      >
+                        {retention()}
+                      </Text>
+                    </View>
+                  )}
+                </If>
+              </View>
+            </If>
+
             {/* Active Generation Progress Card */}
             <If when={activeGeneration()}>
               {(job) => (
@@ -3017,6 +3145,7 @@ function App(): JSX.Element {
                       settingsTokenDraft.set(e.value);
                       void persistPreferencePatch({ devToken: e.value });
                       if (nextTrimmed !== prevTrimmed) {
+                        clearInMemoryByokKey();
                         libraryNeedsAuthRefresh = true;
                         clearPrivateCustomVoicesState();
                         resetPlayerScriptState();
@@ -3033,6 +3162,43 @@ function App(): JSX.Element {
                 </If>
               </View>
             </SectionCard>
+
+            <If when={isByokBlockedByCustomVoice()}>
+              <View
+                testID="create-byok-custom-voice-warning"
+                class="rounded-xl border border-primary/40 bg-primary/10 px-4 py-3 gap-2.5"
+              >
+                <Text class="text-xs text-foreground">
+                  BYOK モードではプリセット音声のみ利用できます。マイボイスはサーバー管理枠の通常モード専用です。プリセット音声へ切り替えるか、API キーをクリアしてください。
+                </Text>
+                <View class="flex-row flex-wrap gap-2">
+                  <View
+                    role="button"
+                    testID="create-byok-switch-prebuilt-btn"
+                    onPress={() =>
+                      selectVoice(currentPresetMeta().defaultVoice)
+                    }
+                    class="rounded-xl bg-primary px-3.5 py-2"
+                    activeStyle={{ opacity: 0.85 }}
+                  >
+                    <Text class="text-xs font-semibold text-primary-foreground">
+                      プリセット音声に切替
+                    </Text>
+                  </View>
+                  <View
+                    role="button"
+                    testID="create-byok-clear-key-btn"
+                    onPress={() => handleClearByokKey()}
+                    class="rounded-xl border border-border bg-secondary px-3.5 py-2"
+                    activeStyle={{ opacity: 0.8 }}
+                  >
+                    <Text class="text-xs font-medium text-secondary-foreground">
+                      API キーをクリア
+                    </Text>
+                  </View>
+                </View>
+              </View>
+            </If>
 
             <If when={createError() && activeGeneration()?.status !== "failed"}>
               {(errMsg) => (
@@ -3052,6 +3218,7 @@ function App(): JSX.Element {
               disabled={
                 submittingCreate() ||
                 pollingActive() ||
+                isByokBlockedByCustomVoice() ||
                 !createRequestValidation().ok
               }
               onPress={() => void handleSubmitCreate()}
@@ -3517,6 +3684,16 @@ function App(): JSX.Element {
                       <Text class="text-xl font-semibold text-foreground text-center">
                         {ep().title}
                       </Text>
+                      <If when={isByokActive()}>
+                        <View
+                          testID="player-byok-badge"
+                          class="rounded-full border border-primary/40 bg-primary/15 px-3 py-1"
+                        >
+                          <Text class="text-xs font-medium text-primary">
+                            自分の API キー使用中（サーバー枠消費なし）
+                          </Text>
+                        </View>
+                      </If>
                       <If
                         when={formatTriggerIntensityBadgeJa(
                           ep().triggerIntensity,
@@ -4340,6 +4517,22 @@ function App(): JSX.Element {
                                             </Text>
                                           </If>
 
+                                          <If
+                                            when={
+                                              isByokActive() &&
+                                              isDesignedVoiceId(ep().voice)
+                                            }
+                                          >
+                                            <View
+                                              testID="player-byok-custom-voice-warning"
+                                              class="rounded-xl border border-primary/40 bg-primary/10 px-3 py-2 gap-1.5"
+                                            >
+                                              <Text class="text-xs text-foreground">
+                                                このエピソードはマイボイスを使用しているため、BYOK モードでは再生成できません。設定タブで API キーをクリアしてから再生成してください。
+                                              </Text>
+                                            </View>
+                                          </If>
+
                                           <View class="flex-row flex-wrap items-center justify-end gap-2 pt-1">
                                             <View
                                               role="button"
@@ -4366,7 +4559,10 @@ function App(): JSX.Element {
                                               testID={`segment-regenerate-submit-${seg().index}`}
                                               disabled={
                                                 regeneratingSegmentIndex() !==
-                                                  null || !editValidation().ok
+                                                  null ||
+                                                !editValidation().ok ||
+                                                (isByokActive() &&
+                                                  isDesignedVoiceId(ep().voice))
                                               }
                                               onPress={() =>
                                                 void handleSubmitSegmentRegenerate(
@@ -4380,7 +4576,9 @@ function App(): JSX.Element {
                                               <Text class="text-xs font-semibold text-primary-foreground">
                                                 {isRegeneratingThis()
                                                   ? "再生成中..."
-                                                  : "この段を再生成（1分枠）"}
+                                                  : isByokActive()
+                                                    ? "この段を再生成（自分の API キー）"
+                                                    : "この段を再生成（1分枠）"}
                                               </Text>
                                             </View>
                                           </View>
@@ -4570,6 +4768,23 @@ function App(): JSX.Element {
                       </Text>
                     </View>
 
+                    <If when={privateRetentionLabel()}>
+                      {(retention) => (
+                        <View class="flex-row items-center justify-between">
+                          <Text class="text-xs text-muted-foreground">
+                            マイ生成エピソード保有数
+                          </Text>
+                          <Text
+                            testID="settings-private-episode-count"
+                            class="text-xs font-medium text-foreground"
+                            style={{ fontVariant: ["tabular-nums"] }}
+                          >
+                            {retention()}
+                          </Text>
+                        </View>
+                      )}
+                    </If>
+
                     <If
                       when={me().quota}
                       else={
@@ -4629,6 +4844,137 @@ function App(): JSX.Element {
                 )}
               </If>
             </SectionCard>
+
+            {/* Opt-in Authenticated BYOK Card (Pure In-Memory, shown ONLY when authMe()?.byokEnabled === true) */}
+            <If when={authMe()?.byokEnabled === true}>
+              <SectionCard
+                testID="settings-byok-card"
+                title="自分の Gemini API キー（BYOK・メモリのみ）"
+                subtitle="サーバーの日次利用枠を消費せず、このセッション限定で生成・再生成を行えます"
+              >
+                <If
+                  when={
+                    authMe()?.authMode === "invite" &&
+                    authMe()?.authenticated !== true
+                  }
+                  else={
+                    <View class="gap-3">
+                      <View class="flex-row items-center justify-between gap-2">
+                        <Text class="text-xs text-muted-foreground">
+                          現在の状態
+                        </Text>
+                        <Text
+                          testID="settings-byok-status"
+                          class={`text-xs font-semibold ${
+                            isByokActive()
+                              ? "text-primary"
+                              : "text-muted-foreground"
+                          }`}
+                        >
+                          {isByokActive()
+                            ? "設定済み（メモリのみ）"
+                            : "未設定（サーバー管理枠を使用）"}
+                        </Text>
+                      </View>
+
+                      <Input
+                        testID="settings-byok-input"
+                        masked
+                        maxLength={BYOK_API_KEY_MAX_CHARS}
+                        value={byokKeyDraft()}
+                        placeholder="AIza...（このセッションのみ有効・保存されません）"
+                        onChange={(e) => {
+                          byokKeyDraft.set(e.value);
+                          byokError.set(null);
+                          byokFeedback.set(null);
+                        }}
+                        class="rounded-xl border border-border bg-input px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-foreground"
+                      />
+
+                      <View class="flex-row flex-wrap gap-2.5">
+                        <View
+                          role="button"
+                          testID="settings-byok-apply-btn"
+                          disabled={byokKeyDraft().trim().length === 0}
+                          onPress={() => handleApplyByokKey()}
+                          class="rounded-xl bg-primary px-4 py-2.5"
+                          activeStyle={{ opacity: 0.85 }}
+                          disabledStyle={{ opacity: 0.5 }}
+                        >
+                          <Text class="text-xs font-semibold text-primary-foreground">
+                            このセッションに適用
+                          </Text>
+                        </View>
+
+                        <View
+                          role="button"
+                          testID="settings-byok-clear-btn"
+                          disabled={
+                            !isByokActive() && byokKeyDraft().length === 0
+                          }
+                          onPress={() => handleClearByokKey()}
+                          class="rounded-xl border border-border bg-secondary px-4 py-2.5"
+                          activeStyle={{ opacity: 0.8 }}
+                          disabledStyle={{ opacity: 0.45 }}
+                        >
+                          <Text class="text-xs font-medium text-secondary-foreground">
+                            キーをクリア
+                          </Text>
+                        </View>
+                      </View>
+
+                      <If when={byokFeedback()}>
+                        {(msg) => (
+                          <View
+                            testID="settings-byok-feedback"
+                            class="rounded-xl border border-primary/40 bg-primary/10 px-3.5 py-2.5"
+                          >
+                            <Text class="text-xs text-primary">{msg()}</Text>
+                          </View>
+                        )}
+                      </If>
+
+                      <If when={byokError()}>
+                        {(errMsg) => (
+                          <View
+                            testID="settings-byok-error"
+                            class="rounded-xl border border-destructive/40 bg-destructive/15 px-3.5 py-2.5"
+                          >
+                            <Text class="text-xs text-destructive">
+                              {errMsg()}
+                            </Text>
+                          </View>
+                        )}
+                      </If>
+                    </View>
+                  }
+                >
+                  <View
+                    testID="settings-byok-auth-required"
+                    class="rounded-xl border border-border bg-secondary/50 px-3.5 py-2.5"
+                  >
+                    <Text class="text-xs text-muted-foreground">
+                      ご自身の API キーを利用するには、先に上のカードで招待コードを認証してください（匿名での BYOK 利用はできません）。
+                    </Text>
+                  </View>
+                </If>
+
+                <View
+                  testID="settings-byok-notices"
+                  class="rounded-xl border border-border/70 bg-secondary/40 px-3.5 py-2.5 gap-1.5"
+                >
+                  <Text class="text-xs text-muted-foreground">
+                    ・このキーは現在のセッションのメモリ内にのみ保持され、ローカルストレージやサーバーには保存されません（ページ更新・終了・招待コード変更時に即座に消去されます）。
+                  </Text>
+                  <Text class="text-xs text-muted-foreground">
+                    ・Google AI Studio の無料枠（Free Tier）キーを使用する場合、入力テキストが Google のモデル改善に利用される可能性があります。プライバシーを重視する場合は有料枠（Paid Tier）キーをご利用ください。
+                  </Text>
+                  <Text class="text-xs text-muted-foreground">
+                    ・BYOK モードではプリセット音声のみ利用可能です（マイボイスはサーバー管理枠の通常モードでご利用ください）。
+                  </Text>
+                </View>
+              </SectionCard>
+            </If>
           </View>
         </If>
       </Scroll>

@@ -88,6 +88,14 @@ export const DEFAULT_DAILY_USER_MINUTES = 10 as const;
 export const DEFAULT_DAILY_GLOBAL_MINUTES = 60 as const;
 export const PRIVATE_EPISODE_TTL_DAYS = 7 as const;
 
+export const BYOK_API_KEY_HEADER = "X-Gemini-Api-Key" as const;
+export const BYOK_API_KEY_MIN_CHARS = 16 as const;
+export const BYOK_API_KEY_MAX_CHARS = 256 as const;
+export const DEFAULT_MAX_PRIVATE_EPISODES_PER_USER = 20 as const;
+export const MAX_PRIVATE_EPISODES_PER_USER_CEILING = 500 as const;
+export const DEFAULT_BYOK_CONCURRENCY = 2 as const;
+export const MAX_BYOK_CONCURRENCY_CEILING = 8 as const;
+
 export const EPISODE_STATUSES = [
   "queued",
   "planning",

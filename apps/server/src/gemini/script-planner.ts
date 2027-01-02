@@ -103,6 +103,8 @@ export interface PlanEpisodeScriptInput {
   readonly durationTargetMin: DurationTier;
   readonly triggerIntensity?: TriggerIntensity;
   readonly customHint?: string;
+  /** Optional per-request BYOK Gemini API key override (pure in-memory, never persisted or logged). */
+  readonly apiKey?: string;
   readonly signal?: AbortSignal;
 }
 
@@ -895,7 +897,11 @@ export class ScriptPlanner {
       thinkingMode: this.thinkingMode,
     });
 
-    const jsonText = await this.executeFlashRequest(requestBody, input.signal);
+    const jsonText = await this.executeFlashRequest(
+      requestBody,
+      input.signal,
+      input.apiKey,
+    );
     return this.parseAndValidatePlan(
       jsonText,
       preset,
@@ -907,8 +913,10 @@ export class ScriptPlanner {
   private async executeFlashRequest(
     requestBody: unknown,
     callerSignal?: AbortSignal,
+    apiKeyOverride?: string,
   ): Promise<string> {
-    const apiKey = this.resolveApiKey();
+    const apiKey =
+      apiKeyOverride !== undefined ? apiKeyOverride : this.resolveApiKey();
     const headers = buildGeminiAuthHeaders(apiKey);
     const url = `${this.baseUrl}/models/${GEMINI_FLASH_MODEL}:generateContent`;
 
@@ -919,6 +927,7 @@ export class ScriptPlanner {
             callerSignal.reason instanceof Error
               ? callerSignal.reason
               : new DOMException("Operation aborted", "AbortError"),
+          redactSecret: apiKey,
         });
       }
 
@@ -956,6 +965,7 @@ export class ScriptPlanner {
         return extractScriptPlanText(parsedBody, {
           httpStatus: response.status,
           headers: response.headers,
+          redactSecret: apiKey,
         });
       } catch (rawError) {
         if (callerSignal?.aborted && !timedOutByPerRequestTimer) {
@@ -964,13 +974,14 @@ export class ScriptPlanner {
               callerSignal.reason instanceof Error
                 ? callerSignal.reason
                 : rawError,
+            redactSecret: apiKey,
           });
         }
 
-        const classified =
-          rawError instanceof GeminiContractError
-            ? rawError
-            : classifyGeminiError({ cause: rawError });
+        const classified = classifyGeminiError({
+          cause: rawError,
+          redactSecret: apiKey,
+        });
 
         if (!classified.retryable || attempt >= this.maxRetries) {
           throw classified;

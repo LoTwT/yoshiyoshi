@@ -182,6 +182,9 @@ export interface AuthMeResponse {
   readonly ownerId: string | null;
   readonly label: string | null;
   readonly quota: QuotaSnapshot | null;
+  readonly byokEnabled?: boolean;
+  readonly privateEpisodeCount?: number;
+  readonly maxPrivateEpisodesPerUser?: number;
 }
 
 export interface ApiErrorResponse {

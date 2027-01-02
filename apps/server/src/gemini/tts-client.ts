@@ -39,9 +39,12 @@ export class GeminiTtsQaError extends Error {
     readonly reasons: readonly TtsSegmentQaFailureReason[];
     readonly attempts: number;
     readonly inspection?: SegmentAudioInspection | null;
+    readonly redactSecret?: string;
     readonly cause?: unknown;
   }) {
-    super(params.message, { cause: params.cause });
+    super(redactPotentialApiKeys(params.message, params.redactSecret), {
+      cause: params.cause,
+    });
     this.name = "GeminiTtsQaError";
     this.reasons = params.reasons;
     this.attempts = params.attempts;
@@ -265,6 +268,8 @@ export interface SynthesizeSegmentInput {
   readonly style: string;
   /** Optional per-regeneration salt so re-synthesizing a segment samples a fresh seed. */
   readonly seedSalt?: string;
+  /** Optional per-request BYOK Gemini API key override; bypasses hosted ProactiveTokenBucket. */
+  readonly apiKey?: string;
   readonly signal?: AbortSignal;
 }
 
@@ -372,6 +377,7 @@ export class GeminiTtsClient {
         extracted = await this.executeTtsHttpWithRetry(
           requestBody,
           input.signal,
+          input.apiKey,
         );
       } catch (error) {
         if (
@@ -385,6 +391,7 @@ export class GeminiTtsClient {
             message: `Segment ${input.segmentIndex} truncated with finishReason=MAX_TOKENS after ${qaAttempt + 1} QA attempt(s)`,
             reasons: ["MAX_TOKENS"],
             attempts: qaAttempt + 1,
+            redactSecret: input.apiKey,
             cause: error,
           });
         }
@@ -475,8 +482,11 @@ export class GeminiTtsClient {
   private async executeTtsHttpWithRetry(
     requestBody: unknown,
     callerSignal?: AbortSignal,
+    apiKeyOverride?: string,
   ): Promise<ExtractedTtsAudio> {
-    const apiKey = this.resolveApiKey();
+    const isByok =
+      typeof apiKeyOverride === "string" && apiKeyOverride.trim().length > 0;
+    const apiKey = isByok ? apiKeyOverride.trim() : this.resolveApiKey();
     const headers = buildGeminiAuthHeaders(apiKey);
     const url = `${this.baseUrl}/models/${GEMINI_TTS_MODEL}:generateContent`;
 
@@ -487,10 +497,14 @@ export class GeminiTtsClient {
             callerSignal.reason instanceof Error
               ? callerSignal.reason
               : new DOMException("Operation aborted", "AbortError"),
+          redactSecret: apiKey,
         });
       }
 
-      const releaseSlot = await this.rateLimiter.acquireSlot(callerSignal);
+      // BYOK requests bypass the hosted 20 RPM ProactiveTokenBucket so BYOK users never throttle hosted traffic.
+      const releaseSlot = isByok
+        ? null
+        : await this.rateLimiter.acquireSlot(callerSignal);
       const timeoutController = new AbortController();
       let timedOutBySegmentTimer = false;
       const timer = setTimeout(() => {
@@ -530,6 +544,7 @@ export class GeminiTtsClient {
         return extractTtsAudioParts(parsedBody, {
           httpStatus: response.status,
           headers: response.headers,
+          redactSecret: apiKey,
         });
       } catch (rawError) {
         if (callerSignal?.aborted && !timedOutBySegmentTimer) {
@@ -538,13 +553,14 @@ export class GeminiTtsClient {
               callerSignal.reason instanceof Error
                 ? callerSignal.reason
                 : rawError,
+            redactSecret: apiKey,
           });
         }
 
-        classifiedError =
-          rawError instanceof GeminiContractError
-            ? rawError
-            : classifyGeminiError({ cause: rawError });
+        classifiedError = classifyGeminiError({
+          cause: rawError,
+          redactSecret: apiKey,
+        });
 
         if (!classifiedError.retryable || transportAttempt >= this.maxRetries) {
           throw classifiedError;
@@ -552,7 +568,7 @@ export class GeminiTtsClient {
       } finally {
         clearTimeout(timer);
         callerSignal?.removeEventListener("abort", onCallerAbort);
-        releaseSlot();
+        releaseSlot?.();
       }
 
       const delayMs = this.computeBackoffMs(

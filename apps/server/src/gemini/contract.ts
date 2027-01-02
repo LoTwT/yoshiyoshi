@@ -202,6 +202,7 @@ export interface GeminiContractErrorOptions {
   readonly retryAfterMs?: number | null;
   readonly finishReason?: string | null;
   readonly upstreamStatus?: string | null;
+  readonly redactSecret?: string;
   readonly cause?: unknown;
 }
 
@@ -215,7 +216,9 @@ export class GeminiContractError extends Error {
   readonly upstreamStatus: string | null;
 
   constructor(options: GeminiContractErrorOptions) {
-    super(redactPotentialApiKeys(options.message), { cause: options.cause });
+    super(redactPotentialApiKeys(options.message, options.redactSecret), {
+      cause: options.cause,
+    });
     this.name = "GeminiContractError";
     this.code = options.code;
     this.retryable = options.retryable;
@@ -235,6 +238,7 @@ export interface GeminiHttpContext {
   readonly httpStatus?: number;
   readonly headers?: GeminiHeadersInput;
   readonly nowMs?: number;
+  readonly redactSecret?: string;
 }
 
 export interface ExtractedTtsAudio {
@@ -589,9 +593,28 @@ export function classifyGeminiError(input: {
   readonly responseBody?: unknown;
   readonly cause?: unknown;
   readonly nowMs?: number;
+  readonly redactSecret?: string;
 }): GeminiContractError {
   if (input.cause instanceof GeminiContractError) {
-    return input.cause;
+    const existing = input.cause;
+    const redactedMessage = redactPotentialApiKeys(
+      existing.message,
+      input.redactSecret,
+    );
+    if (redactedMessage === existing.message) {
+      return existing;
+    }
+    return new GeminiContractError({
+      code: existing.code,
+      message: redactedMessage,
+      retryable: existing.retryable,
+      refundQuota: existing.refundQuota,
+      httpStatus: existing.httpStatus,
+      retryAfterMs: existing.retryAfterMs,
+      finishReason: existing.finishReason,
+      upstreamStatus: existing.upstreamStatus,
+      redactSecret: input.redactSecret,
+    });
   }
 
   const envelope = extractGoogleErrorEnvelope(input.responseBody);
@@ -602,10 +625,17 @@ export function classifyGeminiError(input: {
     input.responseBody,
     input.nowMs,
   );
-  const baseMsg =
+  const rawBaseMsg =
     envelope.message ??
     (input.cause instanceof Error ? input.cause.message : null) ??
     `Gemini request failed${httpStatus !== null ? ` with HTTP ${String(httpStatus)}` : ""}`;
+  const baseMsg = redactPotentialApiKeys(rawBaseMsg, input.redactSecret);
+  const safeCause =
+    input.redactSecret &&
+    input.cause instanceof Error &&
+    input.cause.message.includes(input.redactSecret)
+      ? undefined
+      : input.cause;
 
   if (
     httpStatus === 429 ||
@@ -619,7 +649,8 @@ export function classifyGeminiError(input: {
       httpStatus,
       retryAfterMs,
       upstreamStatus,
-      cause: input.cause,
+      redactSecret: input.redactSecret,
+      cause: safeCause,
     });
   }
 
@@ -636,7 +667,8 @@ export function classifyGeminiError(input: {
       httpStatus,
       retryAfterMs,
       upstreamStatus,
-      cause: input.cause,
+      redactSecret: input.redactSecret,
+      cause: safeCause,
     });
   }
 
@@ -653,7 +685,8 @@ export function classifyGeminiError(input: {
       httpStatus,
       retryAfterMs,
       upstreamStatus,
-      cause: input.cause,
+      redactSecret: input.redactSecret,
+      cause: safeCause,
     });
   }
 
@@ -665,7 +698,8 @@ export function classifyGeminiError(input: {
       refundQuota: true,
       httpStatus,
       upstreamStatus,
-      cause: input.cause,
+      redactSecret: input.redactSecret,
+      cause: safeCause,
     });
   }
 
@@ -677,7 +711,8 @@ export function classifyGeminiError(input: {
       refundQuota: true,
       httpStatus,
       upstreamStatus,
-      cause: input.cause,
+      redactSecret: input.redactSecret,
+      cause: safeCause,
     });
   }
 
@@ -689,7 +724,8 @@ export function classifyGeminiError(input: {
       refundQuota: true,
       httpStatus,
       upstreamStatus,
-      cause: input.cause,
+      redactSecret: input.redactSecret,
+      cause: safeCause,
     });
   }
 
@@ -701,7 +737,8 @@ export function classifyGeminiError(input: {
       refundQuota: true,
       httpStatus,
       upstreamStatus,
-      cause: input.cause,
+      redactSecret: input.redactSecret,
+      cause: safeCause,
     });
   }
 
@@ -713,7 +750,8 @@ export function classifyGeminiError(input: {
       refundQuota: true,
       httpStatus,
       upstreamStatus,
-      cause: input.cause,
+      redactSecret: input.redactSecret,
+      cause: safeCause,
     });
   }
 
@@ -739,7 +777,8 @@ export function classifyGeminiError(input: {
         retryable: true,
         refundQuota: false,
         httpStatus,
-        cause: input.cause,
+        redactSecret: input.redactSecret,
+        cause: safeCause,
       });
     }
     return new GeminiContractError({
@@ -748,7 +787,8 @@ export function classifyGeminiError(input: {
       retryable: true,
       refundQuota: false,
       httpStatus,
-      cause: input.cause,
+      redactSecret: input.redactSecret,
+      cause: safeCause,
     });
   }
 
@@ -759,7 +799,8 @@ export function classifyGeminiError(input: {
     refundQuota: true,
     httpStatus,
     upstreamStatus,
-    cause: input.cause,
+    redactSecret: input.redactSecret,
+    cause: safeCause,
   });
 }
 
@@ -968,6 +1009,7 @@ function validateAndUnwrapCandidate(
       headers: context.headers,
       responseBody,
       nowMs: context.nowMs,
+      redactSecret: context.redactSecret,
     });
   }
 
@@ -978,6 +1020,7 @@ function validateAndUnwrapCandidate(
       retryable: false,
       refundQuota: true,
       httpStatus: context?.httpStatus ?? null,
+      redactSecret: context?.redactSecret,
     });
   }
 
@@ -987,6 +1030,7 @@ function validateAndUnwrapCandidate(
       headers: context?.headers,
       responseBody,
       nowMs: context?.nowMs,
+      redactSecret: context?.redactSecret,
     });
   }
 
