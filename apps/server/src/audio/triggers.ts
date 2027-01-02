@@ -2,6 +2,7 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   BINAURAL_PAN_BOUNDS,
+  MAX_TRIGGER_OFFSET_MS,
   TRIGGER_GAIN_DB_BOUNDS,
   isTriggerId,
   type TriggerCue,
@@ -14,6 +15,10 @@ import {
 } from "./wav.ts";
 
 export const DEFAULT_SOFT_CLIP_THRESHOLD = 0.85;
+/** Hard file-size ceiling (4 MiB) enforced via `stat()` before `readFile()` to preserve bounded O(segment) heap. */
+export const MAX_TRIGGER_FILE_BYTES = 4 * 1024 * 1024;
+/** Hard decoded duration ceiling (10 seconds) for trigger clips. */
+export const MAX_TRIGGER_DURATION_SEC = 10;
 
 export type TriggerAssetErrorCode =
   | "INVALID_TRIGGER_ID"
@@ -55,6 +60,8 @@ export interface TriggerAssetLoaderLike {
 export interface FileTriggerAssetLoaderOptions {
   readonly triggersDir: string;
   readonly onWarning?: (warning: TriggerWarning) => void;
+  readonly maxFileBytes?: number;
+  readonly maxDurationSec?: number;
 }
 
 function clampToBounds(value: number, bounds: readonly [number, number]): number {
@@ -87,11 +94,12 @@ export function validateTriggerCueStrict(cue: TriggerCue): TriggerCue {
   if (
     typeof cue.offsetMs !== "number" ||
     !Number.isFinite(cue.offsetMs) ||
-    cue.offsetMs < 0
+    cue.offsetMs < 0 ||
+    cue.offsetMs > MAX_TRIGGER_OFFSET_MS
   ) {
     throw new TriggerAssetError(
       "INVALID_TRIGGER_CUE",
-      `Invalid trigger offsetMs: ${String(cue.offsetMs)} (expected finite >= 0)`,
+      `Invalid trigger offsetMs: ${String(cue.offsetMs)} (expected finite in [0, ${MAX_TRIGGER_OFFSET_MS}])`,
     );
   }
   if (
@@ -206,11 +214,15 @@ function isFsNotFoundError(error: unknown): boolean {
  */
 export class FileTriggerAssetLoader implements TriggerAssetLoaderLike {
   readonly triggersDir: string;
+  readonly maxFileBytes: number;
+  readonly maxDurationSec: number;
   private readonly onWarning: (warning: TriggerWarning) => void;
   private readonly cache = new Map<TriggerId, LoadedTriggerAsset | null>();
 
   constructor(options: FileTriggerAssetLoaderOptions) {
     this.triggersDir = path.resolve(options.triggersDir);
+    this.maxFileBytes = options.maxFileBytes ?? MAX_TRIGGER_FILE_BYTES;
+    this.maxDurationSec = options.maxDurationSec ?? MAX_TRIGGER_DURATION_SEC;
     this.onWarning =
       options.onWarning ??
       ((warning) => {
@@ -279,9 +291,24 @@ export class FileTriggerAssetLoader implements TriggerAssetLoaderLike {
       return null;
     }
 
+    if (fileStat.size > this.maxFileBytes) {
+      this.emitAndCacheCorrupt(
+        triggerId,
+        `Trigger WAV asset for '${triggerId}' exceeds max file size (${fileStat.size} > ${this.maxFileBytes} bytes); skipping cue`,
+      );
+      return null;
+    }
+
     try {
       const bytes = await readFile(fileReal);
       const parsed = parseWavBuffer(bytes);
+      if (parsed.durationSec > this.maxDurationSec) {
+        this.emitAndCacheCorrupt(
+          triggerId,
+          `Trigger WAV asset for '${triggerId}' exceeds max duration (${parsed.durationSec.toFixed(2)}s > ${this.maxDurationSec}s); skipping cue`,
+        );
+        return null;
+      }
       const samples = pcmS16LeToMonoFloat32(parsed);
       if (samples.length === 0) {
         this.emitAndCacheMissing(
@@ -300,13 +327,10 @@ export class FileTriggerAssetLoader implements TriggerAssetLoaderLike {
       return loaded;
     } catch (error) {
       if (error instanceof AudioFormatError) {
-        const warning: TriggerWarning = {
-          code: "TRIGGER_ASSET_CORRUPT",
+        this.emitAndCacheCorrupt(
           triggerId,
-          message: `Trigger WAV asset for '${triggerId}' failed WAV validation (${error.code}: ${error.message}); skipping cue`,
-        };
-        this.cache.set(triggerId, null);
-        this.onWarning(warning);
+          `Trigger WAV asset for '${triggerId}' failed WAV validation (${error.code}: ${error.message}); skipping cue`,
+        );
         return null;
       }
       throw error;
@@ -317,6 +341,15 @@ export class FileTriggerAssetLoader implements TriggerAssetLoaderLike {
     this.cache.set(triggerId, null);
     this.onWarning({
       code: "TRIGGER_ASSET_MISSING",
+      triggerId,
+      message,
+    });
+  }
+
+  private emitAndCacheCorrupt(triggerId: TriggerId, message: string): void {
+    this.cache.set(triggerId, null);
+    this.onWarning({
+      code: "TRIGGER_ASSET_CORRUPT",
       triggerId,
       message,
     });

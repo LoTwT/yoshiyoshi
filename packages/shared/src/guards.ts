@@ -9,6 +9,7 @@ import {
   EPISODE_STATUSES,
   EPISODE_VISIBILITIES,
   GAIN_STEPS,
+  MAX_TRIGGER_OFFSET_MS,
   PLAYBACK_MODES,
   PRESET_IDS,
   SLEEP_TIMER_OPTIONS,
@@ -231,8 +232,15 @@ export function validateTriggerCue(input: unknown): ValidationResult<TriggerCue>
   if (!isTriggerId(input.triggerId)) {
     return { ok: false, error: `Invalid triggerId: ${String(input.triggerId)}` };
   }
-  if (!isFiniteNumber(input.offsetMs) || input.offsetMs < 0) {
-    return { ok: false, error: "Trigger cue offsetMs must be a non-negative finite number" };
+  if (
+    !isFiniteNumber(input.offsetMs) ||
+    input.offsetMs < 0 ||
+    input.offsetMs > MAX_TRIGGER_OFFSET_MS
+  ) {
+    return {
+      ok: false,
+      error: `Trigger cue offsetMs must be within [0, ${MAX_TRIGGER_OFFSET_MS}] ms`,
+    };
   }
   const [minPan, maxPan] = BINAURAL_PAN_BOUNDS;
   if (

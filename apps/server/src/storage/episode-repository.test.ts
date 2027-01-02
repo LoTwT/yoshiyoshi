@@ -324,6 +324,32 @@ test("EpisodeRepository migrates legacy Phase 1 SQLite schema by adding owner_id
       assert.equal(detail?.segments?.[0]?.triggers?.length, 1);
       assert.equal(detail?.segments?.[0]?.triggers?.[0]?.triggerId, "ear_fluff");
 
+      // Deserializing script_json caps cues per segment at MAX_TRIGGERS_PER_SEGMENT (2)
+      migratedRepo.markSynthesizing({
+        id: triggerEp.id,
+        title: "トリガー上限テスト",
+        segments: [
+          {
+            index: 0,
+            text: "おやすみなさい。",
+            pauseAfterMs: 1200,
+            panStart: 0,
+            panEnd: 0,
+            triggers: [
+              { triggerId: "soft_tapping", offsetMs: 100, panStart: -0.5, panEnd: -0.4, gainDb: -12 },
+              { triggerId: "page_turn", offsetMs: 500, panStart: 0.4, panEnd: 0.5, gainDb: -12 },
+              { triggerId: "brush_sweep", offsetMs: 900, panStart: 0, panEnd: 0, gainDb: -12 },
+            ],
+          },
+        ],
+      });
+      const cappedDetail = migratedRepo.getEpisodeDetail(triggerEp.id);
+      assert.equal(cappedDetail?.segments?.[0]?.triggers?.length, 2);
+      assert.deepEqual(
+        cappedDetail?.segments?.[0]?.triggers?.map((t) => t.triggerId),
+        ["soft_tapping", "page_turn"],
+      );
+
       const visibleToLocalDev =
         migratedRepo.listVisibleEpisodeRecords("dev:local");
       assert.deepEqual(

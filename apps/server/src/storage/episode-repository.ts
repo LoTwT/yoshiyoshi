@@ -8,6 +8,7 @@ import {
   DEFAULT_PLAYBACK_MODE,
   DEFAULT_QUOTA_TIMEZONE,
   DEFAULT_TRIGGER_INTENSITY,
+  MAX_TRIGGERS_PER_SEGMENT,
   PRESET_MAP,
   PRIVATE_EPISODE_TTL_DAYS,
   isDurationTier,
@@ -265,9 +266,9 @@ function parseStoredSegments(
         const rec = item as Record<string, unknown>;
         let triggers: TriggerCue[] | undefined;
         if (Array.isArray(rec.triggers)) {
-          const validTriggers = rec.triggers.filter((c): c is TriggerCue =>
-            isTriggerCue(c),
-          );
+          const validTriggers = rec.triggers
+            .filter((c): c is TriggerCue => isTriggerCue(c))
+            .slice(0, MAX_TRIGGERS_PER_SEGMENT);
           if (validTriggers.length > 0) {
             triggers = validTriggers;
           }

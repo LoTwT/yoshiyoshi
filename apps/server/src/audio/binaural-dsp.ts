@@ -605,7 +605,8 @@ async function* toAsyncIterable<T>(
 
 const TRIGGER_STREAM_CHUNK_FRAMES = 16_384;
 const TRIGGER_EDGE_FADE_MS = 15;
-const MAX_TRIGGER_TAIL_FLUSH_SEC = 5;
+export const MAX_TRIGGER_TAIL_FLUSH_SEC = 5;
+const TRIGGER_TAIL_TRUNCATION_FADE_MS = 20;
 
 interface ActiveRenderedTriggerCue {
   readonly startFrame: number;
@@ -613,6 +614,7 @@ interface ActiveRenderedTriggerCue {
   readonly left: Float32Array;
   readonly right: Float32Array;
   readonly linearGain: number;
+  mixedIntoOutput: boolean;
 }
 
 /**
@@ -693,6 +695,10 @@ export async function renderBinauralEpisodeToWav(
         continue;
       }
       mixedAny = true;
+      if (!cue.mixedIntoOutput) {
+        cue.mixedIntoOutput = true;
+        renderedTriggerCount += 1;
+      }
       const dstOffset = overlapStart - windowStart;
       const srcOffset = overlapStart - cue.startFrame;
       const count = overlapEnd - overlapStart;
@@ -732,19 +738,27 @@ export async function renderBinauralEpisodeToWav(
   const writeSilenceFramesWithCues = async (
     w: StereoWavFileWriter,
     totalFrames: number,
+    fadeOutLastFrames = 0,
   ): Promise<void> => {
     if (totalFrames <= 0) {
       return;
     }
+    const windowEnd = currentOutputFrame + totalFrames;
     if (
       activeCues.length === 0 ||
-      !hasOverlappingCues(currentOutputFrame, currentOutputFrame + totalFrames)
+      !hasOverlappingCues(currentOutputFrame, windowEnd)
     ) {
       await w.appendSilenceFrames(totalFrames);
       currentOutputFrame += totalFrames;
       pruneFinishedCues();
       return;
     }
+
+    const effectiveFadeFrames = Math.min(
+      totalFrames,
+      Math.max(0, Math.round(fadeOutLastFrames)),
+    );
+    const fadeStartFrame = windowEnd - effectiveFadeFrames;
 
     const chunkSize = Math.min(TRIGGER_STREAM_CHUNK_FRAMES, totalFrames);
     const chunkLeft = new Float32Array(chunkSize);
@@ -760,9 +774,29 @@ export async function renderBinauralEpisodeToWav(
       sliceL.fill(0);
       sliceR.fill(0);
 
-      if (mixActiveCuesIntoWindow(sliceL, sliceR, currentOutputFrame, batch)) {
+      const batchStart = currentOutputFrame;
+      if (mixActiveCuesIntoWindow(sliceL, sliceR, batchStart, batch)) {
         applySoftClipStereo(sliceL, sliceR, softClipThreshold);
       }
+
+      if (effectiveFadeFrames > 0 && batchStart + batch > fadeStartFrame) {
+        const localStart = Math.max(0, fadeStartFrame - batchStart);
+        const fadeDenom = effectiveFadeFrames > 1 ? effectiveFadeFrames - 1 : 1;
+        for (let k = localStart; k < batch; k += 1) {
+          const absFrame = batchStart + k;
+          const gain =
+            effectiveFadeFrames === 1
+              ? 0
+              : 0.5 +
+                0.5 *
+                  Math.cos(
+                    (Math.PI * (absFrame - fadeStartFrame)) / fadeDenom,
+                  );
+          sliceL[k] = (sliceL[k] ?? 0) * gain;
+          sliceR[k] = (sliceR[k] ?? 0) * gain;
+        }
+      }
+
       await w.appendStereoFloat32(sliceL, sliceR);
       currentOutputFrame += batch;
       remaining -= batch;
@@ -875,8 +909,8 @@ export async function renderBinauralEpisodeToWav(
               left: renderedCue.left,
               right: renderedCue.right,
               linearGain: dbfsToLinear(cue.gainDb),
+              mixedIntoOutput: false,
             });
-            renderedTriggerCount += 1;
           }
         }
       }
@@ -934,6 +968,7 @@ export async function renderBinauralEpisodeToWav(
     });
 
     // Smoothly finish any already-started trigger cue tails extending slightly beyond finalPauseMs.
+    // When capped by MAX_TRIGGER_TAIL_FLUSH_SEC, apply a smooth 20ms cosine fade-out to zero to prevent clicks.
     if (activeCues.length > 0) {
       let maxActiveTailEnd = currentOutputFrame;
       for (const cue of activeCues) {
@@ -941,15 +976,29 @@ export async function renderBinauralEpisodeToWav(
           maxActiveTailEnd = cue.endFrame;
         }
       }
+      const rawTailFrames = Math.max(0, maxActiveTailEnd - currentOutputFrame);
       const maxFlushFrames = Math.round(
         MAX_TRIGGER_TAIL_FLUSH_SEC * writer.sampleRate,
       );
-      const tailFrames = Math.min(
-        maxFlushFrames,
-        Math.max(0, maxActiveTailEnd - currentOutputFrame),
-      );
+      const tailFrames = Math.min(maxFlushFrames, rawTailFrames);
+      const truncated = rawTailFrames > tailFrames;
       if (tailFrames > 0) {
-        await writeSilenceFramesWithCues(writer, tailFrames);
+        const truncationFadeFrames = truncated
+          ? Math.min(
+              tailFrames,
+              Math.max(
+                2,
+                Math.round(
+                  (TRIGGER_TAIL_TRUNCATION_FADE_MS / 1000) * writer.sampleRate,
+                ),
+              ),
+            )
+          : 0;
+        await writeSilenceFramesWithCues(
+          writer,
+          tailFrames,
+          truncationFadeFrames,
+        );
       }
     }
 

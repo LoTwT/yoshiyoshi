@@ -39,6 +39,7 @@ export type TriggerIntensity = (typeof TRIGGER_INTENSITIES)[number];
 export const DEFAULT_TRIGGER_INTENSITY: TriggerIntensity = "off";
 
 export const MAX_TRIGGERS_PER_SEGMENT = 2 as const;
+export const MAX_TRIGGER_OFFSET_MS = 120_000 as const;
 export const TRIGGER_GAIN_DB_BOUNDS: readonly [number, number] = [-24, -4];
 
 export const GAIN_STEPS = [0, 20, 40, 60, 80] as const;

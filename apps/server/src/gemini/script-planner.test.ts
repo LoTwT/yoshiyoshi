@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   BINAURAL_PAN_BOUNDS,
   MAX_TRIGGERS_PER_SEGMENT,
+  MAX_TRIGGER_OFFSET_MS,
   PRESETS,
   PRESET_MAP,
   isTriggerId,
@@ -303,12 +304,51 @@ test("ScriptPlanner schedules deterministic binaural triggers across off, subtle
     (err: unknown) =>
       err instanceof ScriptPlannerError && err.code === "INVALID_PLAN_INPUT",
   );
+  assert.throws(
+    () =>
+      validateSegmentTriggerCues(
+        [
+          {
+            triggerId: "soft_tapping",
+            offsetMs: MAX_TRIGGER_OFFSET_MS + 1,
+            panStart: 0,
+            panEnd: 0,
+            gainDb: -14,
+          },
+        ],
+        "subtle",
+      ),
+    (err: unknown) =>
+      err instanceof ScriptPlannerError && err.code === "INVALID_PLAN_INPUT",
+  );
 
-  // Calling assignDeterministicTriggerCues directly with "off" leaves segments untouched
-  const untouched = assignDeterministicTriggerCues({
+  // Calling assignDeterministicTriggerCues with "off" or on subtle skipped segments strips residual triggers
+  const pollutedSegments = offPlan.segments.map((seg) => ({
+    ...seg,
+    pauseAfterMs: 600,
+    triggers: [
+      {
+        triggerId: "soft_tapping" as const,
+        offsetMs: 200,
+        panStart: 0,
+        panEnd: 0,
+        gainDb: -14,
+      },
+    ],
+  }));
+  const strippedOff = assignDeterministicTriggerCues({
     preset: PRESET_MAP.sleep_breathing,
-    segments: offPlan.segments,
+    segments: pollutedSegments,
     triggerIntensity: "off",
   });
-  assert.deepEqual(untouched, offPlan.segments);
+  for (const seg of strippedOff) {
+    assert.equal(seg.triggers, undefined);
+  }
+  const subtleCleaned = assignDeterministicTriggerCues({
+    preset: PRESET_MAP.sleep_breathing,
+    segments: pollutedSegments,
+    triggerIntensity: "subtle",
+  });
+  // Segment index 1 has odd index and pauseAfterMs=600 (< 1400) -> subtle skips it and must strip residual cue
+  assert.equal(subtleCleaned[1]?.triggers, undefined);
 });

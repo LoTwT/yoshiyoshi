@@ -1,9 +1,22 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { renderBinauralEpisodeToWav } from "./binaural-dsp.ts";
+import { MAX_TRIGGER_OFFSET_MS } from "@yoshiyoshi/shared";
+import {
+  MAX_TRIGGER_TAIL_FLUSH_SEC,
+  renderBinauralEpisodeToWav,
+} from "./binaural-dsp.ts";
 import {
   FfmpegMaster,
   parseLoudnormPass1Stats,
@@ -11,6 +24,8 @@ import {
 } from "./ffmpeg-master.ts";
 import {
   FileTriggerAssetLoader,
+  MAX_TRIGGER_DURATION_SEC,
+  MAX_TRIGGER_FILE_BYTES,
   TriggerAssetError,
   resolveSafeTriggerWavPath,
   softClipSample,
@@ -492,6 +507,293 @@ test("Trigger loader degrades gracefully on missing assets, enforces path-traver
     assert.equal(softClipSample(-0.85), -0.85);
     assert.ok(softClipSample(3.0) > 0.85 && softClipSample(3.0) < 1.0);
     assert.ok(softClipSample(-3.0) < -0.85 && softClipSample(-3.0) > -1.0);
+
+    // 5) offsetMs exceeding MAX_TRIGGER_OFFSET_MS is rejected strictly
+    assert.throws(
+      () =>
+        validateTriggerCueStrict({
+          triggerId: "soft_tapping",
+          offsetMs: MAX_TRIGGER_OFFSET_MS + 1,
+          panStart: 0,
+          panEnd: 0,
+          gainDb: -12,
+        }),
+      (err: unknown) =>
+        err instanceof TriggerAssetError && err.code === "INVALID_TRIGGER_CUE",
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("FileTriggerAssetLoader enforces file size (before readFile) and duration caps, degrading with TRIGGER_ASSET_CORRUPT", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "yoshi-triggers-caps-"));
+  const triggersDir = path.join(tmpDir, "triggers");
+  const bigFilePath = path.join(triggersDir, "soft_tapping.wav");
+  const longWavPath = path.join(triggersDir, "brush_sweep.wav");
+
+  try {
+    await mkdir(triggersDir, { recursive: true });
+
+    // 1) Oversized file (> MAX_TRIGGER_FILE_BYTES) with mode 0o000:
+    //    `stat()` sees oversized bytes and skips BEFORE `readFile()` (which would throw EACCES).
+    const handle = await open(bigFilePath, "w");
+    try {
+      await handle.truncate(MAX_TRIGGER_FILE_BYTES + 4096);
+    } finally {
+      await handle.close();
+    }
+    await chmod(bigFilePath, 0o000);
+
+    // 2) Overlong WAV (> MAX_TRIGGER_DURATION_SEC = 10s, yet small ~504 KiB < 4 MiB)
+    const sampleRate = 24_000;
+    const longSamples = new Float32Array(
+      Math.round((MAX_TRIGGER_DURATION_SEC + 0.5) * sampleRate),
+    );
+    longSamples.fill(0.1);
+    await writeFile(
+      longWavPath,
+      encodeFloat32WavBuffer([longSamples], sampleRate),
+    );
+
+    const warnings: TriggerWarning[] = [];
+    const loader = new FileTriggerAssetLoader({
+      triggersDir,
+      onWarning: (w) => warnings.push(w),
+    });
+
+    const bigAsset = await loader.loadMonoTrigger("soft_tapping");
+    assert.equal(bigAsset, null);
+    // Repeated lookup hits cache without re-emitting warnings
+    assert.equal(await loader.loadMonoTrigger("soft_tapping"), null);
+
+    const longAsset = await loader.loadMonoTrigger("brush_sweep");
+    assert.equal(longAsset, null);
+    assert.equal(await loader.loadMonoTrigger("brush_sweep"), null);
+
+    assert.equal(warnings.length, 2);
+    assert.equal(warnings[0]?.code, "TRIGGER_ASSET_CORRUPT");
+    assert.equal(warnings[0]?.triggerId, "soft_tapping");
+    assert.equal(warnings[1]?.code, "TRIGGER_ASSET_CORRUPT");
+    assert.equal(warnings[1]?.triggerId, "brush_sweep");
+  } finally {
+    await chmod(bigFilePath, 0o644).catch(() => undefined);
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("renderBinauralEpisodeToWav supports cross-segment overlap, smooth truncated tail fade-out, and skips renderedCount for out-of-range cues", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "yoshi-triggers-tail-"));
+  const triggersDir = path.join(tmpDir, "triggers");
+  const crossSegWavPath = path.join(tmpDir, "cross-segment.wav");
+  const tailExtWavPath = path.join(tmpDir, "tail-extend.wav");
+  const tailTruncWavPath = path.join(tmpDir, "tail-truncate.wav");
+  const outOfRangeWavPath = path.join(tmpDir, "out-of-range.wav");
+
+  try {
+    await mkdir(triggersDir, { recursive: true });
+    const sampleRate = 24_000;
+
+    // Steady 2.2s sine trigger (for cross-segment spanning & normal tail extension)
+    const makeSteadyTone = (durationSec: number, hz = 320): Float32Array => {
+      const frames = Math.round(durationSec * sampleRate);
+      const buf = new Float32Array(frames);
+      for (let i = 0; i < frames; i += 1) {
+        buf[i] = 0.35 * Math.sin((2 * Math.PI * hz * i) / sampleRate);
+      }
+      return buf;
+    };
+
+    await writeFile(
+      path.join(triggersDir, "page_turn.wav"),
+      encodeFloat32WavBuffer([makeSteadyTone(2.2, 320)], sampleRate),
+    );
+    // Steady 7.5s trigger (< 10s loader cap, > MAX_TRIGGER_TAIL_FLUSH_SEC=5s) to exercise tail truncation fade
+    await writeFile(
+      path.join(triggersDir, "ear_fluff.wav"),
+      encodeFloat32WavBuffer([makeSteadyTone(7.5, 260)], sampleRate),
+    );
+
+    const silent1s = new Float32Array(sampleRate);
+
+    // 1) Cross-segment continuity: trigger starts at 0.6s in seg0 (1.0s), spans pause (0.5s), and continues into seg1 (1.0s) until 2.8s
+    const crossRes = await renderBinauralEpisodeToWav({
+      outputWavPath: crossSegWavPath,
+      playbackMode: "headphones",
+      trimEdgeSilence: false,
+      triggersDir,
+      segments: [
+        {
+          audio: { samples: silent1s, sampleRate },
+          panStart: 0,
+          panEnd: 0,
+          pauseAfterMs: 500,
+          triggers: [
+            {
+              triggerId: "page_turn",
+              offsetMs: 600,
+              panStart: -0.6,
+              panEnd: -0.6,
+              gainDb: -9,
+            },
+          ],
+        },
+        {
+          audio: { samples: silent1s, sampleRate },
+          panStart: 0,
+          panEnd: 0,
+          pauseAfterMs: 600,
+        },
+      ],
+    });
+    assert.equal(crossRes.triggerStats.renderedCount, 1);
+
+    const [crossL] = pcmS16LeToChannelFloat32(
+      parseWavBuffer(await readFile(crossSegWavPath)),
+    );
+    assert.ok(crossL);
+    // Active in seg0 [0.7s..0.95s], inside pause [1.05s..1.45s], and inside seg1 [1.55s..2.5s]
+    const rmsSeg0 = computeWindowRms(
+      crossL,
+      Math.round(0.7 * sampleRate),
+      Math.round(0.95 * sampleRate),
+    );
+    const rmsPause = computeWindowRms(
+      crossL,
+      Math.round(1.05 * sampleRate),
+      Math.round(1.45 * sampleRate),
+    );
+    const rmsSeg1 = computeWindowRms(
+      crossL,
+      Math.round(1.55 * sampleRate),
+      Math.round(2.5 * sampleRate),
+    );
+    assert.ok(rmsSeg0 > 0.04, `Expected active trigger inside seg0, got ${rmsSeg0}`);
+    assert.ok(rmsPause > 0.04, `Expected active trigger across pause, got ${rmsPause}`);
+    assert.ok(rmsSeg1 > 0.04, `Expected active trigger continuing into seg1, got ${rmsSeg1}`);
+
+    // Verify zero click discontinuity across seg0->pause (1.0s) and pause->seg1 (1.5s) boundaries
+    for (const boundaryFrame of [sampleRate, Math.round(1.5 * sampleRate)]) {
+      let maxBoundaryDiff2 = 0;
+      for (let i = boundaryFrame - 16; i <= boundaryFrame + 16; i += 1) {
+        const d2 = Math.abs(
+          (crossL[i] ?? 0) - 2 * (crossL[i - 1] ?? 0) + (crossL[i - 2] ?? 0),
+        );
+        maxBoundaryDiff2 = Math.max(maxBoundaryDiff2, d2);
+      }
+      assert.ok(
+        maxBoundaryDiff2 < 0.015,
+        `Expected click-free cross-segment boundary at frame ${boundaryFrame}, got maxDiff2=${maxBoundaryDiff2}`,
+      );
+    }
+
+    // 2) Normal episode-end tail flush (within MAX_TRIGGER_TAIL_FLUSH_SEC): 1.0s seg + 0.2s pause + cue starting at 0.8s (2.2s -> ends at 3.0s)
+    const extRes = await renderBinauralEpisodeToWav({
+      outputWavPath: tailExtWavPath,
+      playbackMode: "headphones",
+      trimEdgeSilence: false,
+      triggersDir,
+      segments: [
+        {
+          audio: { samples: silent1s, sampleRate },
+          panStart: 0,
+          panEnd: 0,
+          pauseAfterMs: 200,
+          triggers: [
+            {
+              triggerId: "page_turn",
+              offsetMs: 800,
+              panStart: 0,
+              panEnd: 0,
+              gainDb: -9,
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(extRes.triggerStats.renderedCount, 1);
+    assert.equal(extRes.wav.totalFrames, Math.round(3.0 * sampleRate));
+
+    // 3) Truncated tail (> MAX_TRIGGER_TAIL_FLUSH_SEC): 1.0s seg + 0.2s pause + 7.5s cue starting at 0.8s
+    //    Would end at 8.3s, but caps at 1.2s + 5.0s = 6.2s with smooth 20ms cosine fade-out to zero!
+    const truncRes = await renderBinauralEpisodeToWav({
+      outputWavPath: tailTruncWavPath,
+      playbackMode: "headphones",
+      trimEdgeSilence: false,
+      triggersDir,
+      segments: [
+        {
+          audio: { samples: silent1s, sampleRate },
+          panStart: 0,
+          panEnd: 0,
+          pauseAfterMs: 200,
+          triggers: [
+            {
+              triggerId: "ear_fluff",
+              offsetMs: 800,
+              panStart: 0,
+              panEnd: 0,
+              gainDb: -9,
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(truncRes.triggerStats.renderedCount, 1);
+    const expectedCappedFrames = Math.round(
+      (1.2 + MAX_TRIGGER_TAIL_FLUSH_SEC) * sampleRate,
+    );
+    assert.equal(truncRes.wav.totalFrames, expectedCappedFrames);
+
+    const [truncL, truncR] = pcmS16LeToChannelFloat32(
+      parseWavBuffer(await readFile(tailTruncWavPath)),
+    );
+    assert.ok(truncL && truncR);
+    // Mid-tail is actively audible, while final sample reaches exact zero smoothly (no hard step click)
+    const midTailRms = computeWindowRms(
+      truncL,
+      expectedCappedFrames - Math.round(0.2 * sampleRate),
+      expectedCappedFrames - Math.round(0.05 * sampleRate),
+    );
+    assert.ok(midTailRms > 0.03, `Expected audible tail before truncation fade, got ${midTailRms}`);
+    assert.equal(truncL[expectedCappedFrames - 1], 0);
+    assert.equal(truncR[expectedCappedFrames - 1], 0);
+    const final5msRms = computeWindowRms(
+      truncL,
+      expectedCappedFrames - Math.round(0.005 * sampleRate),
+      expectedCappedFrames,
+    );
+    assert.ok(
+      final5msRms < midTailRms * 0.25,
+      `Expected smooth 20ms cosine fade-out on truncated tail (final5msRms=${final5msRms} vs midTailRms=${midTailRms})`,
+    );
+
+    // 4) Out-of-range cue starting strictly after episode end (offsetMs=20_000 on 1.2s episode) is NOT flushed and NOT counted in renderedCount
+    const oorRes = await renderBinauralEpisodeToWav({
+      outputWavPath: outOfRangeWavPath,
+      playbackMode: "headphones",
+      trimEdgeSilence: false,
+      triggersDir,
+      segments: [
+        {
+          audio: { samples: silent1s, sampleRate },
+          panStart: 0,
+          panEnd: 0,
+          pauseAfterMs: 200,
+          triggers: [
+            {
+              triggerId: "page_turn",
+              offsetMs: 20_000,
+              panStart: 0,
+              panEnd: 0,
+              gainDb: -12,
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(oorRes.triggerStats.renderedCount, 0);
+    assert.equal(oorRes.wav.totalFrames, Math.round(1.2 * sampleRate));
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

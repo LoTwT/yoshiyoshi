@@ -5,6 +5,11 @@
 
 set -euo pipefail
 
+if [ "$#" -ne 0 ]; then
+  echo "error: generate-dev-triggers.sh does not accept positional arguments (got: $*)" >&2
+  exit 1
+fi
+
 if ! command -v ffmpeg >/dev/null 2>&1; then
   echo "error: ffmpeg is required but was not found in PATH" >&2
   exit 1
@@ -15,16 +20,17 @@ if ! command -v ffprobe >/dev/null 2>&1; then
   exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="${TRIGGERS_OUT_DIR:-$REPO_ROOT/data/triggers}"
 
-mkdir -p "$OUT_DIR"
+mkdir -p -- "$OUT_DIR"
+OUT_DIR="$(cd -- "$OUT_DIR" && pwd)"
 
 verify_trigger_wav() {
   local wav_path="$1"
   local probe_line
-  probe_line="$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels,duration -of csv=p=0 "$wav_path")"
+  probe_line="$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels,duration -of csv=p=0 -i "$wav_path")"
 
   local codec sample_rate channels duration
   IFS=',' read -r codec sample_rate channels duration <<EOF
@@ -47,7 +53,7 @@ EOF
     exit 1
   }
 
-  echo "[triggers] verified $(basename "$wav_path"): codec=$codec rate=${sample_rate}Hz ch=$channels duration=${duration}s"
+  echo "[triggers] verified $(basename -- "$wav_path"): codec=$codec rate=${sample_rate}Hz ch=$channels duration=${duration}s"
 }
 
 render_trigger_noise() {

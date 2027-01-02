@@ -10,6 +10,7 @@ import {
   GAIN_STEPS,
   MAX_EPISODE_TITLE_CHARS,
   MAX_TRIGGERS_PER_SEGMENT,
+  MAX_TRIGGER_OFFSET_MS,
   PLAYBACK_MODES,
   PRESETS,
   PRESET_IDS,
@@ -316,6 +317,7 @@ test("trigger catalog, intensity guards, and TriggerCue validation maintain back
   assert.deepEqual(TRIGGER_INTENSITIES, ["off", "subtle", "medium"]);
   assert.equal(DEFAULT_TRIGGER_INTENSITY, "off");
   assert.equal(MAX_TRIGGERS_PER_SEGMENT, 2);
+  assert.equal(MAX_TRIGGER_OFFSET_MS, 120_000);
   assert.deepEqual(TRIGGER_GAIN_DB_BOUNDS, [-24, -4]);
 
   for (const trigger of TRIGGERS) {
@@ -346,6 +348,15 @@ test("trigger catalog, intensity guards, and TriggerCue validation maintain back
   assert.equal(validateTriggerCue({ ...validCue, gainDb: -30 }).ok, false);
   assert.equal(validateTriggerCue({ ...validCue, panStart: -1.1 }).ok, false);
   assert.equal(validateTriggerCue({ ...validCue, offsetMs: -10 }).ok, false);
+  assert.equal(
+    validateTriggerCue({ ...validCue, offsetMs: MAX_TRIGGER_OFFSET_MS }).ok,
+    true,
+  );
+  assert.equal(
+    validateTriggerCue({ ...validCue, offsetMs: MAX_TRIGGER_OFFSET_MS + 1 }).ok,
+    false,
+  );
+  assert.equal(validateTriggerCue({ ...validCue, offsetMs: 1e9 }).ok, false);
 
   // CreateEpisodeRequest accepts optional triggerIntensity and rejects unknown intensities
   const withTrigger = validateCreateEpisodeRequest({

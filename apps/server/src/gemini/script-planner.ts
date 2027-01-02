@@ -2,6 +2,7 @@ import {
   BINAURAL_PAN_BOUNDS,
   DEFAULT_TRIGGER_INTENSITY,
   MAX_TRIGGERS_PER_SEGMENT,
+  MAX_TRIGGER_OFFSET_MS,
   PRESET_MAP,
   TRIGGER_GAIN_DB_BOUNDS,
   isDurationTier,
@@ -538,11 +539,12 @@ export function validateSegmentTriggerCues(
     if (
       typeof raw.offsetMs !== "number" ||
       !Number.isFinite(raw.offsetMs) ||
-      raw.offsetMs < 0
+      raw.offsetMs < 0 ||
+      raw.offsetMs > MAX_TRIGGER_OFFSET_MS
     ) {
       throw new ScriptPlannerError(
         "INVALID_PLAN_INPUT",
-        `Invalid trigger offsetMs: ${String(raw.offsetMs)}`,
+        `Invalid trigger offsetMs: ${String(raw.offsetMs)} (expected finite in [0, ${MAX_TRIGGER_OFFSET_MS}])`,
       );
     }
     if (
@@ -580,10 +582,20 @@ export function validateSegmentTriggerCues(
   return out;
 }
 
+function stripSegmentTriggers(seg: ScriptSegment): ScriptSegment {
+  return {
+    index: seg.index,
+    text: seg.text,
+    pauseAfterMs: seg.pauseAfterMs,
+    panStart: seg.panStart,
+    panEnd: seg.panEnd,
+  };
+}
+
 /**
  * Deterministically schedules whitelisted binaural trigger cues on segments based on
  * preset character and requested `triggerIntensity`:
- * - `"off"`: returns segments untouched (zero cues, 100% legacy behavior);
+ * - `"off"`: strips any residual `triggers` and returns clean segments (zero cues);
  * - `"subtle"`: sparse calm cues (`<= 1`/segment, ~`-14 dB`) anchored near pause transitions;
  * - `"medium"`: gentle layered cues (`1–2`/segment, strictly `<= 2`, ~`-9 dB`) with smooth pan sweeps.
  */
@@ -594,7 +606,7 @@ export function assignDeterministicTriggerCues(params: {
 }): ScriptSegment[] {
   const { preset, segments, triggerIntensity } = params;
   if (triggerIntensity === "off" || segments.length === 0) {
-    return [...segments];
+    return segments.map(stripSegmentTriggers);
   }
 
   const palette = PRESET_TRIGGER_PALETTES[preset.id];
@@ -700,7 +712,10 @@ export function assignDeterministicTriggerCues(params: {
     }
 
     const validated = validateSegmentTriggerCues(cues, triggerIntensity);
-    return validated.length > 0 ? { ...seg, triggers: validated } : seg;
+    const baseSegment = stripSegmentTriggers(seg);
+    return validated.length > 0
+      ? { ...baseSegment, triggers: validated }
+      : baseSegment;
   });
 }
 
