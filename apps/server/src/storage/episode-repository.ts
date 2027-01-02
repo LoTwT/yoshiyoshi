@@ -11,6 +11,7 @@ import {
   MAX_TRIGGERS_PER_SEGMENT,
   PRESET_MAP,
   PRIVATE_EPISODE_TTL_DAYS,
+  isAnyVoiceId,
   isDurationTier,
   isEpisodeStatus,
   isEpisodeVisibility,
@@ -18,7 +19,7 @@ import {
   isPresetId,
   isTriggerCue,
   isTriggerIntensity,
-  isVoiceId,
+  type AnyVoiceId,
   type DurationTier,
   type EpisodeDetail,
   type EpisodeStatus,
@@ -30,7 +31,6 @@ import {
   type ScriptSegment,
   type TriggerCue,
   type TriggerIntensity,
-  type VoiceId,
 } from "@yoshiyoshi/shared";
 
 export const ZOMBIE_ERROR_CODE = "SERVER_RESTARTED" as const;
@@ -64,7 +64,8 @@ export interface CreateEpisodeRecordInput {
   readonly visibility?: EpisodeVisibility;
   readonly title?: string;
   readonly presetId: PresetId;
-  readonly voice: VoiceId;
+  readonly voice: AnyVoiceId;
+  readonly voiceDisplayName?: string | null;
   readonly playbackMode?: PlaybackMode;
   readonly triggerIntensity?: TriggerIntensity;
   readonly customHint?: string;
@@ -79,7 +80,8 @@ export interface StoredEpisodeRecord {
   readonly visibility: EpisodeVisibility;
   readonly title: string;
   readonly presetId: PresetId;
-  readonly voice: VoiceId;
+  readonly voice: AnyVoiceId;
+  readonly voiceDisplayName: string | null;
   readonly playbackMode: PlaybackMode;
   readonly triggerIntensity: TriggerIntensity;
   readonly customHint: string | null;
@@ -116,7 +118,8 @@ export interface ReserveQuotaAndCreateEpisodeInput {
     readonly id?: string;
     readonly title?: string;
     readonly presetId: PresetId;
-    readonly voice: VoiceId;
+    readonly voice: AnyVoiceId;
+    readonly voiceDisplayName?: string | null;
     readonly playbackMode?: PlaybackMode;
     readonly triggerIntensity?: TriggerIntensity;
     readonly customHint?: string;
@@ -159,7 +162,7 @@ export interface UpsertCuratedEpisodeInput {
   readonly id: string;
   readonly title: string;
   readonly presetId: PresetId;
-  readonly voice: VoiceId;
+  readonly voice: AnyVoiceId;
   readonly playbackMode?: PlaybackMode;
   readonly triggerIntensity?: TriggerIntensity;
   readonly durationTargetMin: DurationTier;
@@ -176,6 +179,7 @@ interface RawEpisodeRow {
   readonly title: string;
   readonly preset_id: string;
   readonly voice: string;
+  readonly voice_display_name?: string | null;
   readonly playback_mode: string;
   readonly trigger_intensity?: string | null;
   readonly custom_hint: string | null;
@@ -311,6 +315,10 @@ export class EpisodeRepository {
     this.healedZombieCount = this.healZombieEpisodes();
   }
 
+  getDatabase(): DatabaseSync {
+    return this.db;
+  }
+
   private initializeSchema(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS episodes (
@@ -321,6 +329,7 @@ export class EpisodeRepository {
         title_customized INTEGER NOT NULL DEFAULT 0,
         preset_id TEXT NOT NULL,
         voice TEXT NOT NULL,
+        voice_display_name TEXT,
         playback_mode TEXT NOT NULL DEFAULT 'headphones',
         trigger_intensity TEXT NOT NULL DEFAULT 'off',
         custom_hint TEXT,
@@ -364,6 +373,11 @@ export class EpisodeRepository {
     if (!existingColumns.has("trigger_intensity")) {
       this.db.exec(
         "ALTER TABLE episodes ADD COLUMN trigger_intensity TEXT NOT NULL DEFAULT 'off';",
+      );
+    }
+    if (!existingColumns.has("voice_display_name")) {
+      this.db.exec(
+        "ALTER TABLE episodes ADD COLUMN voice_display_name TEXT;",
       );
     }
 
@@ -419,6 +433,21 @@ export class EpisodeRepository {
 
       CREATE INDEX IF NOT EXISTS idx_favorites_episode_id
         ON favorites(episode_id);
+
+      CREATE TABLE IF NOT EXISTS custom_voices (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        language TEXT NOT NULL DEFAULT 'ja-JP',
+        sample_audio_key TEXT NOT NULL,
+        sample_duration_sec REAL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_custom_voices_owner_created
+        ON custom_voices(owner_id, created_at DESC);
     `);
   }
 
@@ -832,6 +861,7 @@ export class EpisodeRepository {
       const triggerIntensity: TriggerIntensity =
         input.episode.triggerIntensity ?? DEFAULT_TRIGGER_INTENSITY;
       const customHint = input.episode.customHint?.trim() || null;
+      const voiceDisplayName = input.episode.voiceDisplayName?.trim() || null;
       const createdAtIso = now.toISOString();
       const expiresAtIso = new Date(
         now.getTime() + PRIVATE_EPISODE_TTL_DAYS * 86_400_000,
@@ -848,6 +878,7 @@ export class EpisodeRepository {
             title_customized,
             preset_id,
             voice,
+            voice_display_name,
             playback_mode,
             trigger_intensity,
             custom_hint,
@@ -861,7 +892,7 @@ export class EpisodeRepository {
             error_code,
             created_at,
             expires_at
-          ) VALUES (?, ?, 'private', ?, 0, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'queued', 0, 0, NULL, ?, ?)
+          ) VALUES (?, ?, 'private', ?, 0, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'queued', 0, 0, NULL, ?, ?)
         `,
         )
         .run(
@@ -870,6 +901,7 @@ export class EpisodeRepository {
           title,
           input.episode.presetId,
           input.episode.voice,
+          voiceDisplayName,
           playbackMode,
           triggerIntensity,
           customHint,
@@ -939,6 +971,7 @@ export class EpisodeRepository {
     const expiresAt =
       visibility === "public_curated" ? null : (input.expiresAt ?? null);
     const customHint = input.customHint?.trim() || null;
+    const voiceDisplayName = input.voiceDisplayName?.trim() || null;
 
     this.db
       .prepare(
@@ -951,6 +984,7 @@ export class EpisodeRepository {
           title_customized,
           preset_id,
           voice,
+          voice_display_name,
           playback_mode,
           trigger_intensity,
           custom_hint,
@@ -964,7 +998,7 @@ export class EpisodeRepository {
           error_code,
           created_at,
           expires_at
-        ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'queued', 0, 0, NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'queued', 0, 0, NULL, ?, ?)
       `,
       )
       .run(
@@ -974,6 +1008,7 @@ export class EpisodeRepository {
         title,
         input.presetId,
         input.voice,
+        voiceDisplayName,
         playbackMode,
         triggerIntensity,
         customHint,
@@ -1493,6 +1528,9 @@ export class EpisodeRepository {
       title: record.title,
       presetId: record.presetId,
       voice: record.voice,
+      ...(record.voiceDisplayName
+        ? { voiceDisplayName: record.voiceDisplayName }
+        : {}),
       durationTargetMin: record.durationTargetMin,
       durationActualSec: record.durationActualSec,
       triggerIntensity: record.triggerIntensity,
@@ -1532,7 +1570,12 @@ export class EpisodeRepository {
     const presetId: PresetId = isPresetId(row.preset_id)
       ? row.preset_id
       : "yoshiyoshi_comfort";
-    const voice: VoiceId = isVoiceId(row.voice) ? row.voice : "Achernar";
+    const voice: AnyVoiceId = isAnyVoiceId(row.voice) ? row.voice : "Achernar";
+    const voiceDisplayName =
+      typeof row.voice_display_name === "string" &&
+      row.voice_display_name.trim().length > 0
+        ? row.voice_display_name.trim()
+        : null;
     const playbackMode: PlaybackMode = isPlaybackMode(row.playback_mode)
       ? row.playback_mode
       : DEFAULT_PLAYBACK_MODE;
@@ -1557,6 +1600,7 @@ export class EpisodeRepository {
       title: row.title,
       presetId,
       voice,
+      voiceDisplayName,
       playbackMode,
       triggerIntensity,
       customHint: row.custom_hint,

@@ -6,14 +6,15 @@ import {
   DEFAULT_TRIGGER_INTENSITY,
   PRESETS,
   isAmbientId,
+  isAnyVoiceId,
   isDurationTier,
   isGainStep,
   isPlaybackMode,
   isPresetId,
   isSleepTimerMinutes,
   isTriggerIntensity,
-  isVoiceId,
   type AmbientId,
+  type AnyVoiceId,
   type DurationTier,
   type GainStep,
   type PlaybackMode,
@@ -38,9 +39,11 @@ export const MAX_GUEST_FAVORITES = 32;
 
 const SAFE_FAVORITE_EPISODE_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 
+export const FALLBACK_PRESET_VOICE: VoiceId = "Aoede";
+
 export interface UserPreferences {
   readonly defaultPreset: PresetId;
-  readonly defaultVoice: VoiceId;
+  readonly defaultVoice: AnyVoiceId;
   readonly defaultDurationTier: DurationTier;
   readonly defaultAmbient: AmbientId;
   readonly defaultGainStep: GainStep;
@@ -138,7 +141,7 @@ export function sanitizePreferences(raw: unknown): UserPreferences {
   const defaultPreset = isPresetId(raw.defaultPreset)
     ? raw.defaultPreset
     : DEFAULT_USER_PREFERENCES.defaultPreset;
-  const defaultVoice = isVoiceId(raw.defaultVoice)
+  const defaultVoice = isAnyVoiceId(raw.defaultVoice)
     ? raw.defaultVoice
     : DEFAULT_USER_PREFERENCES.defaultVoice;
   const defaultDurationTier = isDurationTier(raw.defaultDurationTier)

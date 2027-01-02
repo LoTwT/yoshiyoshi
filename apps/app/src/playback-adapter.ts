@@ -5,6 +5,7 @@ import {
   VOICE_MAP,
   gainStepToLinear,
   isAmbientTrackId,
+  isVoiceId,
   type AmbientId,
   type EpisodeDetail,
   type EpisodeSummary,
@@ -2049,7 +2050,9 @@ export class PlaybackAdapter {
         return;
       }
       const presetTitle = PRESET_MAP[ep.presetId]?.titleJa ?? ep.presetId;
-      const voiceLabel = VOICE_MAP[ep.voice]?.name ?? ep.voice;
+      const voiceLabel =
+        ep.voiceDisplayName ??
+        (isVoiceId(ep.voice) ? VOICE_MAP[ep.voice].name : ep.voice);
       this.hostBridge.post("yoshi.audio.mediaSession", {
         active: true,
         title: ep.title,

@@ -30,7 +30,8 @@
 | `YOSHI_DATA_DIR` | `/data` | 持久化挂载点（含 `yoshiyoshi.sqlite`、`ambient/`、`mix-cache/` 及本地 `episodes/`） |
 | `YOSHI_WEB_DIR` | `/app/web` | 启用 Hono 同源静态 Web 托管（精确返回 `.wasm` `application/wasm` 与 WASM CSP） |
 | `YOSHI_TRUST_PROXY` | 反代后设为 `1` | 启用后优先 O(1) 提取 `X-Forwarded-For` 最右端追加 IP，防止客户端伪造 `X-Real-IP` 绕过鉴权失败限流 |
-| `YOSHI_AUDIO_STORE` | `local`（默认）或 `r2` | 设为 `r2` 时主音频直传 Cloudflare R2，`/api/audio/:id` 验签后返回 `302` 预签名短链重定向 |
+| `YOSHI_AUDIO_STORE` | `local`（默认）或 `r2` | 设为 `r2` 时主音频与自定义音色试听样本（`voices/<id>/sample.mp3`）直传 Cloudflare R2，`/api/audio/:id` 与 `/api/voices/:id/sample` 验签后返回 `302` 预签名短链重定向 |
+| `YOSHI_MAX_VOICES_PER_USER` / `YOSHI_MAX_VOICES_GLOBAL` | 默认 `5` / `180` | 自定义捏声音（Voice Design Studio）单用户与全局音色上限（`YOSHI_MAX_VOICES_GLOBAL` 硬上限 `<= 195`，保护 Google 200-voice 项目配额） |
 
 ---
 

@@ -4,7 +4,10 @@ import {
   AUTH_MODES,
   AUTH_ROLES,
   BINAURAL_PAN_BOUNDS,
+  CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS,
+  CUSTOM_VOICE_PROMPT_MAX_CHARS,
   DEFAULT_LOCALE,
+  DESIGNED_VOICE_ID_PATTERN,
   DURATION_TIERS,
   EPISODE_STATUSES,
   EPISODE_VISIBILITIES,
@@ -20,8 +23,10 @@ import {
   type AmbientId,
   type AmbientMeta,
   type AmbientTrackId,
+  type AnyVoiceId,
   type AuthMode,
   type AuthRole,
+  type DesignedVoiceId,
   type DurationTier,
   type EpisodeStatus,
   type EpisodeVisibility,
@@ -38,12 +43,20 @@ import {
 } from "./presets.ts";
 import type {
   AuthMeResponse,
+  CreateCustomVoiceRequest,
+  CreateCustomVoiceResponse,
   CreateEpisodeRequest,
+  CustomVoiceLimits,
+  CustomVoiceSummary,
+  EpisodeDetail,
+  EpisodeSummary,
   HealthResponse,
+  ListCustomVoicesResponse,
   MixUrlResponse,
   PatchEpisodeRequest,
   PresetsResponse,
   QuotaSnapshot,
+  ScriptSegment,
   TriggerCue,
 } from "./types.ts";
 
@@ -104,6 +117,14 @@ export function isPresetId(value: unknown): value is PresetId {
 
 export function isVoiceId(value: unknown): value is VoiceId {
   return includesLiteral(VOICE_IDS, value);
+}
+
+export function isDesignedVoiceId(value: unknown): value is DesignedVoiceId {
+  return typeof value === "string" && DESIGNED_VOICE_ID_PATTERN.test(value);
+}
+
+export function isAnyVoiceId(value: unknown): value is AnyVoiceId {
+  return isVoiceId(value) || isDesignedVoiceId(value);
 }
 
 export function isAmbientTrackId(value: unknown): value is AmbientTrackId {
@@ -310,6 +331,239 @@ export function parseGainStepParam(
 export const MAX_CUSTOM_HINT_CHARS = 120;
 export const MAX_EPISODE_TITLE_CHARS = 80;
 
+const VOICE_DISPLAY_NAME_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const VOICE_PROMPT_DISALLOWED_CONTROL_CHARS =
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+const VOICE_LANGUAGE_TAG_PATTERN = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
+
+export function isCustomVoiceLimits(
+  value: unknown,
+): value is CustomVoiceLimits {
+  if (!isRecord(value)) return false;
+  if (
+    !isFiniteNumber(value.perUserMax) ||
+    !Number.isInteger(value.perUserMax) ||
+    value.perUserMax < 0
+  ) {
+    return false;
+  }
+  if (
+    !isFiniteNumber(value.used) ||
+    !Number.isInteger(value.used) ||
+    value.used < 0
+  ) {
+    return false;
+  }
+  if (
+    !isFiniteNumber(value.remaining) ||
+    !Number.isInteger(value.remaining) ||
+    value.remaining < 0
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isCustomVoiceSummary(
+  value: unknown,
+): value is CustomVoiceSummary {
+  if (!isRecord(value)) return false;
+  if (!isDesignedVoiceId(value.id)) return false;
+  if (
+    !isNonEmptyString(value.displayName) ||
+    value.displayName.trim().length > CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS
+  ) {
+    return false;
+  }
+  if (
+    !isNonEmptyString(value.prompt) ||
+    value.prompt.trim().length > CUSTOM_VOICE_PROMPT_MAX_CHARS
+  ) {
+    return false;
+  }
+  if (!isNonEmptyString(value.language)) return false;
+  if (!isNonEmptyString(value.sampleUrl)) return false;
+  if (
+    value.sampleDurationSec !== undefined &&
+    (!isFiniteNumber(value.sampleDurationSec) || value.sampleDurationSec < 0)
+  ) {
+    return false;
+  }
+  if (!isNonEmptyString(value.createdAt)) return false;
+  if (value.expiresAt !== undefined && !isNonEmptyString(value.expiresAt)) {
+    return false;
+  }
+  if ("ownerId" in value && value.ownerId !== undefined) {
+    return false;
+  }
+  return true;
+}
+
+export function isListCustomVoicesResponse(
+  value: unknown,
+): value is ListCustomVoicesResponse {
+  if (!isRecord(value)) return false;
+  if (
+    !Array.isArray(value.voices) ||
+    !value.voices.every((voice) => isCustomVoiceSummary(voice))
+  ) {
+    return false;
+  }
+  if (!isCustomVoiceLimits(value.limits)) return false;
+  return true;
+}
+
+export function isCreateCustomVoiceResponse(
+  value: unknown,
+): value is CreateCustomVoiceResponse {
+  if (!isRecord(value)) return false;
+  if (!isCustomVoiceSummary(value.voice)) return false;
+  if (!isCustomVoiceLimits(value.limits)) return false;
+  return true;
+}
+
+export function validateCreateCustomVoiceRequest(
+  input: unknown,
+): ValidationResult<CreateCustomVoiceRequest> {
+  if (!isRecord(input)) {
+    return { ok: false, error: "Request body must be a JSON object" };
+  }
+  if (typeof input.displayName !== "string") {
+    return { ok: false, error: "displayName must be a string" };
+  }
+  const displayName = input.displayName.trim();
+  if (displayName.length === 0) {
+    return { ok: false, error: "displayName must not be empty" };
+  }
+  if (displayName.length > CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS) {
+    return {
+      ok: false,
+      error: `displayName must be at most ${CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS} characters`,
+    };
+  }
+  if (VOICE_DISPLAY_NAME_CONTROL_CHARS.test(displayName)) {
+    return {
+      ok: false,
+      error: "displayName must not contain control characters",
+    };
+  }
+
+  if (typeof input.prompt !== "string") {
+    return { ok: false, error: "prompt must be a string" };
+  }
+  const prompt = input.prompt.trim();
+  if (prompt.length === 0) {
+    return { ok: false, error: "prompt must not be empty" };
+  }
+  if (prompt.length > CUSTOM_VOICE_PROMPT_MAX_CHARS) {
+    return {
+      ok: false,
+      error: `prompt must be at most ${CUSTOM_VOICE_PROMPT_MAX_CHARS} characters`,
+    };
+  }
+  if (VOICE_PROMPT_DISALLOWED_CONTROL_CHARS.test(prompt)) {
+    return {
+      ok: false,
+      error: "prompt must not contain disallowed control characters",
+    };
+  }
+
+  let language: string | undefined;
+  if (input.language !== undefined) {
+    if (typeof input.language !== "string") {
+      return { ok: false, error: "language must be a string" };
+    }
+    const trimmedLang = input.language.trim();
+    if (
+      trimmedLang.length === 0 ||
+      trimmedLang.length > 32 ||
+      !VOICE_LANGUAGE_TAG_PATTERN.test(trimmedLang)
+    ) {
+      return { ok: false, error: "Invalid language tag" };
+    }
+    language = trimmedLang;
+  }
+
+  return {
+    ok: true,
+    value: {
+      displayName,
+      prompt,
+      ...(language !== undefined ? { language } : {}),
+    },
+  };
+}
+
+export function isScriptSegment(value: unknown): value is ScriptSegment {
+  if (!isRecord(value)) return false;
+  if (!isFiniteNumber(value.index) || value.index < 0) return false;
+  if (typeof value.text !== "string") return false;
+  if (!isFiniteNumber(value.pauseAfterMs) || value.pauseAfterMs < 0) return false;
+  if (!isFiniteNumber(value.panStart)) return false;
+  if (!isFiniteNumber(value.panEnd)) return false;
+  if (
+    value.triggers !== undefined &&
+    (!Array.isArray(value.triggers) ||
+      !value.triggers.every((cue) => isTriggerCue(cue)))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isEpisodeSummary(value: unknown): value is EpisodeSummary {
+  if (!isRecord(value)) return false;
+  if (!isNonEmptyString(value.id)) return false;
+  if (!isEpisodeVisibility(value.visibility)) return false;
+  if (typeof value.title !== "string") return false;
+  if (!isPresetId(value.presetId)) return false;
+  if (!isAnyVoiceId(value.voice)) return false;
+  if (
+    value.voiceDisplayName !== undefined &&
+    !isNonEmptyString(value.voiceDisplayName)
+  ) {
+    return false;
+  }
+  if (!isDurationTier(value.durationTargetMin)) return false;
+  if (
+    value.durationActualSec !== null &&
+    (!isFiniteNumber(value.durationActualSec) || value.durationActualSec < 0)
+  ) {
+    return false;
+  }
+  if (
+    value.triggerIntensity !== undefined &&
+    !isTriggerIntensity(value.triggerIntensity)
+  ) {
+    return false;
+  }
+  if (!isEpisodeStatus(value.status)) return false;
+  if (!isFiniteNumber(value.progressDone) || value.progressDone < 0) return false;
+  if (!isFiniteNumber(value.progressTotal) || value.progressTotal < 0) return false;
+  if (value.errorCode !== null && typeof value.errorCode !== "string") return false;
+  if (value.audioUrl !== null && typeof value.audioUrl !== "string") return false;
+  if (value.isFavorite !== undefined && typeof value.isFavorite !== "boolean") {
+    return false;
+  }
+  if (typeof value.createdAt !== "string") return false;
+  if (value.expiresAt !== null && typeof value.expiresAt !== "string") return false;
+  return true;
+}
+
+export function isEpisodeDetail(value: unknown): value is EpisodeDetail {
+  if (!isEpisodeSummary(value)) return false;
+  const record = value as unknown as Record<string, unknown>;
+  if (record.segments !== null) {
+    if (
+      !Array.isArray(record.segments) ||
+      !record.segments.every((seg) => isScriptSegment(seg))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function validatePatchEpisodeRequest(
   input: unknown,
 ): ValidationResult<PatchEpisodeRequest> {
@@ -417,7 +671,7 @@ export function validateCreateEpisodeRequest(
   if (!isPresetId(input.presetId)) {
     return { ok: false, error: "Invalid presetId" };
   }
-  if (!isVoiceId(input.voice)) {
+  if (!isAnyVoiceId(input.voice)) {
     return { ok: false, error: "Invalid voice" };
   }
   if (!isDurationTier(input.durationTargetMin)) {

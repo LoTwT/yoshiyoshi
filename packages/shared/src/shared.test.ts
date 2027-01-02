@@ -4,10 +4,16 @@ import {
   AMBIENTS,
   AMBIENT_IDS,
   AMBIENT_MAP,
+  CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS,
+  CUSTOM_VOICE_PROMPT_MAX_CHARS,
   DEFAULT_LOCALE,
+  DEFAULT_MAX_CUSTOM_VOICES_GLOBAL,
+  DEFAULT_MAX_CUSTOM_VOICES_PER_USER,
   DEFAULT_TRIGGER_INTENSITY,
+  DESIGNED_VOICE_ID_PATTERN,
   DURATION_TIERS,
   GAIN_STEPS,
+  MAX_CUSTOM_VOICES_GLOBAL_HARD_CAP,
   MAX_EPISODE_TITLE_CHARS,
   MAX_TRIGGERS_PER_SEGMENT,
   MAX_TRIGGER_OFFSET_MS,
@@ -25,7 +31,15 @@ import {
   VOICE_IDS,
   VOICE_MAP,
   isAmbientMeta,
+  isAnyVoiceId,
   isAuthMeResponse,
+  isCreateCustomVoiceResponse,
+  isCustomVoiceLimits,
+  isCustomVoiceSummary,
+  isDesignedVoiceId,
+  isEpisodeDetail,
+  isEpisodeSummary,
+  isListCustomVoicesResponse,
   isMixUrlResponse,
   isPresetMeta,
   isPresetsResponse,
@@ -35,6 +49,7 @@ import {
   isTriggerMeta,
   isVoiceMeta,
   parseGainStepParam,
+  validateCreateCustomVoiceRequest,
   validateCreateEpisodeRequest,
   validatePatchEpisodeRequest,
   validateTriggerCue,
@@ -405,6 +420,164 @@ test("trigger catalog, intensity guards, and TriggerCue validation maintain back
       ...extendedPresets,
       triggerIntensities: ["off", "invalid"],
     }),
+    false,
+  );
+});
+
+test("custom designed voice constants, guards, and episode compatibility enforce strict bounds", () => {
+  assert.equal(CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS, 80);
+  assert.equal(CUSTOM_VOICE_PROMPT_MAX_CHARS, 500);
+  assert.equal(DEFAULT_MAX_CUSTOM_VOICES_PER_USER, 5);
+  assert.equal(DEFAULT_MAX_CUSTOM_VOICES_GLOBAL, 180);
+  assert.equal(MAX_CUSTOM_VOICES_GLOBAL_HARD_CAP, 195);
+  assert.equal(DESIGNED_VOICE_ID_PATTERN.test("voice_zwjl3eg2nahv"), true);
+
+  // isDesignedVoiceId & isAnyVoiceId
+  const maxDesignedId = `voice_${"a".repeat(122)}`;
+  const overMaxDesignedId = `voice_${"a".repeat(123)}`;
+  assert.equal(isDesignedVoiceId("voice_zwjl3eg2nahv"), true);
+  assert.equal(isDesignedVoiceId(maxDesignedId), true);
+  assert.equal(isDesignedVoiceId(overMaxDesignedId), false);
+  assert.equal(isDesignedVoiceId("voice_ab"), false);
+  assert.equal(isDesignedVoiceId("voice_../etc"), false);
+  assert.equal(isDesignedVoiceId("Aoede"), false);
+
+  assert.equal(isAnyVoiceId("Aoede"), true);
+  assert.equal(isAnyVoiceId("voice_zwjl3eg2nahv"), true);
+  assert.equal(isAnyVoiceId("random_voice"), false);
+  assert.equal(isAnyVoiceId(""), false);
+
+  // validateCreateCustomVoiceRequest boundaries
+  const validVoiceReq = validateCreateCustomVoiceRequest({
+    displayName: "  やさしい年上ボイス  ",
+    prompt: "  耳元でそっとささやく温かい声  ",
+    language: "ja-JP",
+  });
+  assert.deepEqual(validVoiceReq, {
+    ok: true,
+    value: {
+      displayName: "やさしい年上ボイス",
+      prompt: "耳元でそっとささやく温かい声",
+      language: "ja-JP",
+    },
+  });
+
+  assert.equal(
+    validateCreateCustomVoiceRequest({
+      displayName: "あ".repeat(CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS),
+      prompt: "い".repeat(CUSTOM_VOICE_PROMPT_MAX_CHARS),
+    }).ok,
+    true,
+  );
+  assert.equal(
+    validateCreateCustomVoiceRequest({
+      displayName: "あ".repeat(CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS + 1),
+      prompt: "valid prompt",
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateCreateCustomVoiceRequest({
+      displayName: "valid name",
+      prompt: "い".repeat(CUSTOM_VOICE_PROMPT_MAX_CHARS + 1),
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateCreateCustomVoiceRequest({
+      displayName: "   ",
+      prompt: "valid prompt",
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateCreateCustomVoiceRequest({
+      displayName: "name\nnewline",
+      prompt: "valid prompt",
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateCreateCustomVoiceRequest({
+      displayName: "valid",
+      prompt: "bad\u0007bell",
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateCreateCustomVoiceRequest({
+      displayName: "valid",
+      prompt: "valid",
+      language: "../evil",
+    }).ok,
+    false,
+  );
+
+  // CustomVoiceSummary, CustomVoiceLimits, List/Create responses (must reject ownerId leakage)
+  const sampleSummary = {
+    id: "voice_zwjl3eg2nahv",
+    displayName: "やさしい年上ボイス",
+    prompt: "柔らかいささやき声",
+    language: "ja-JP",
+    sampleUrl: "/api/voices/voice_zwjl3eg2nahv/sample?exp=1900000000&sig=abc",
+    sampleDurationSec: 12.5,
+    createdAt: "2027-01-02T00:00:00.000Z",
+    expiresAt: "2028-01-02T00:00:00.000Z",
+  };
+  const limits = { perUserMax: 5, used: 1, remaining: 4 };
+  assert.equal(isCustomVoiceLimits(limits), true);
+  assert.equal(isCustomVoiceSummary(sampleSummary), true);
+  assert.equal(
+    isCustomVoiceSummary({ ...sampleSummary, ownerId: "inv_secret" }),
+    false,
+  );
+  assert.equal(
+    isListCustomVoicesResponse({ voices: [sampleSummary], limits }),
+    true,
+  );
+  assert.equal(
+    isCreateCustomVoiceResponse({ voice: sampleSummary, limits }),
+    true,
+  );
+
+  // CreateEpisodeRequest / EpisodeSummary / EpisodeDetail allow both prebuilt and voice_... IDs
+  const createWithCustom = validateCreateEpisodeRequest({
+    presetId: "yoshiyoshi_comfort",
+    voice: "voice_zwjl3eg2nahv",
+    durationTargetMin: 3,
+  });
+  assert.equal(createWithCustom.ok, true);
+  const createWithInvalid = validateCreateEpisodeRequest({
+    presetId: "yoshiyoshi_comfort",
+    voice: "invalid_voice_id",
+    durationTargetMin: 3,
+  });
+  assert.equal(createWithInvalid.ok, false);
+
+  const customEpisodeSummary = {
+    id: "ep_custom_01",
+    visibility: "private",
+    title: "マイボイスおやすみ",
+    presetId: "yoshiyoshi_comfort",
+    voice: "voice_zwjl3eg2nahv",
+    voiceDisplayName: "やさしい年上ボイス",
+    durationTargetMin: 3,
+    durationActualSec: 180,
+    status: "ready",
+    progressDone: 4,
+    progressTotal: 4,
+    errorCode: null,
+    audioUrl: "/api/audio/ep_custom_01?exp=1900000000&sig=abc",
+    createdAt: "2027-01-02T00:00:00.000Z",
+    expiresAt: "2027-01-09T00:00:00.000Z",
+  };
+  assert.equal(isEpisodeSummary(customEpisodeSummary), true);
+  assert.equal(
+    isEpisodeDetail({ ...customEpisodeSummary, segments: null }),
+    true,
+  );
+  assert.equal(
+    isEpisodeSummary({ ...customEpisodeSummary, voice: "not_a_voice" }),
     false,
   );
 });

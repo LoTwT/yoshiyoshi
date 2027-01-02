@@ -38,7 +38,7 @@ pnpm install
 | `assets/ambient` | 资产规范 | 环境音底噪母带技术规范与 CC0 1.0 实录素材许可登记（见 `assets/ambient/LICENSES.md`） |
 | `assets/triggers` | 资产规范 | 双耳触发音（Triggers）单声道 24kHz WAV 技术规范与 CC0 1.0 实录素材许可登记（见 `assets/triggers/LICENSES.md`） |
 | `scripts/` | 开发与运维脚本 | 兼容 macOS `/bin/bash` 3.2 的本地服务端启动脚本、确定性测试底噪/触发音生成脚本、幂等日语精选库 Seed（`scripts/seed-curated.ts`）及跨端生产打包脚本（`scripts/package-app.sh`） |
-| `data/` | 本地运行数据 | 已加入 `.gitignore`；存放本地底噪 `data/ambient/`、触发音 `data/triggers/`、SQLite 数据库（`episodes` / `invite_tokens` / `usage_ledger` / `favorites`）、主音频与混音 LRU 缓存，严禁提交进 Git |
+| `data/` | 本地运行数据 | 已加入 `.gitignore`；存放本地底噪 `data/ambient/`、触发音 `data/triggers/`、SQLite 数据库（`episodes` / `invite_tokens` / `usage_ledger` / `favorites` / `custom_voices`）、主音频、自定义音色试听 MP3（`voices/<id>/sample.mp3`）与混音 LRU 缓存，严禁提交进 Git |
 
 ---
 
@@ -58,6 +58,8 @@ pnpm install
 | `YOSHI_DEV_TOKEN` | 无 | 仅回环 `dev` 模式下可选的本地 Bearer 开发令牌；回环下若携带有效 `invite_tokens` 邀请码则始终按该邀请码真实身份与配额运行 |
 | `YOSHI_QUOTA_TIMEZONE` | `Asia/Tokyo` | 原子日配额账本（`usage_ledger.day_bucket` `YYYY-MM-DD`）日切时区 |
 | `YOSHI_DAILY_GLOBAL_MINUTES` | `60` | 服务端全局单日生成分钟数熔断上限（单用户并发上限 `1`、全局并发上限 `2`，邀请码默认单日 `10` 分钟） |
+| `YOSHI_MAX_VOICES_PER_USER` | `5` | 自定义捏声音（Voice Design Studio）单用户自定义音色上限（正整数有界配置） |
+| `YOSHI_MAX_VOICES_GLOBAL` | `180` | 服务端全局自定义音色上限（硬上限 `<= 195`，保护 Google 项目级 `200` 自定义音色配额） |
 | `YOSHI_TRUST_PROXY` | `0` | 仅在受信任反向代理后设为 `1`/`true`，供鉴权失败 IP 滑动窗口限流（超限返回 `429`）优先 O(1) 提取 `X-Forwarded-For` 最右端合法 IP（无 `X-Forwarded-For` 时回退 `X-Real-IP` -> Socket IP） |
 | `YOSHI_CORS_ORIGINS` | 本地回环开发源 | 逗号分隔的允许跨域源（或 `*`） |
 | `YOSHI_DATA_DIR` / `YOSHI_DB_PATH` / `YOSHI_AMBIENT_DIR` / `YOSHI_TRIGGERS_DIR` | `<repo>/data` 下对应路径 | 运行期 SQLite、音频存储、环境音与触发音目录覆盖 |
@@ -66,6 +68,7 @@ pnpm install
 
 - **配额账本与不吞配额保证**：`POST /api/episodes` 在单次 SQLite `BEGIN IMMEDIATE` 事务内原子校验并发与日配额并写入 `usage_ledger (status='reserved')`；任务完成（`ready`）转为 `committed`（删除已生成剧集不会退还当日已消耗配额）；任务失败、安全拦截、优雅停机 `shutdown()` 或启动僵尸自愈（统一标记 `SERVER_RESTARTED`）均原子更新为 `refunded`。
 - **7 天私有集 TTL 与收藏豁免**：私有剧集默认 `expires_at = created_at + 7d`。后台定期清理任务 `cleanupExpiredPrivateEpisodes()` 仅清理过期且**未被所属 `owner_id` 在 `favorites` 表中收藏**的终态私有集（同步删除 SQLite 记录与 `script_json`、音频文件及混音缓存），被主人收藏的私有集与 `public_curated` 精选集永久保留。
+- **自定义捏声音（Voice Design Studio）与配额补偿**：`POST /api/voices` 使用进程内原子预占槽位 + SQLite `BEGIN IMMEDIATE` 防止在 `25–35s` 上游耗时期间并发突破 `YOSHI_MAX_VOICES_PER_USER` / `YOSHI_MAX_VOICES_GLOBAL` 上限；`sample_audio` 经 `C2PA` 剥离并转码为紧凑 96kbps CBR MP3（`<= 20s` 含平滑淡出）存入 `voices/<id>/sample.mp3`，并通过 `voice_sample` HMAC 签名提供 Range 试听；若上游创建后本地转码或落库失败，自动 best-effort 调用 `DELETE /v1beta/voices/{id}` 回收远端配额。
 
 ### 3.2 进程作用域加载 `~/.furifuri.env` 启动本地服务
 

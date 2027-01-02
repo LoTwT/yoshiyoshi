@@ -1,4 +1,10 @@
 import {
+  CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS,
+  CUSTOM_VOICE_PROMPT_MAX_CHARS,
+  isDesignedVoiceId,
+  type DesignedVoiceId,
+} from "@yoshiyoshi/shared";
+import {
   GEMINI_TTS_MODEL,
   GEMINI_V1BETA_BASE_URL,
   GeminiContractError,
@@ -9,6 +15,8 @@ import {
   type GeminiHttpContext,
   type GeminiTtsContentPart,
 } from "./contract.ts";
+
+export { isDesignedVoiceId, type DesignedVoiceId };
 
 export const VOICE_DESIGN_MODEL = GEMINI_TTS_MODEL;
 export const VOICE_DESIGN_TYPE = "prompted" as const;
@@ -23,9 +31,9 @@ export const VOICE_DESIGN_TYPE = "prompted" as const;
  */
 export const VOICE_DESIGN_LIMITS = {
   minDisplayNameChars: 1,
-  maxDisplayNameChars: 80,
+  maxDisplayNameChars: CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS,
   minPromptChars: 1,
-  maxPromptChars: 500,
+  maxPromptChars: CUSTOM_VOICE_PROMPT_MAX_CHARS,
   createTimeoutMs: 60_000,
   listTimeoutMs: 15_000,
   detailTimeoutMs: 15_000,
@@ -34,14 +42,6 @@ export const VOICE_DESIGN_LIMITS = {
   defaultListPageSize: 50,
   maxListPageSize: 100,
 } as const;
-
-/**
- * Strict pattern for custom designed voice IDs returned by `POST /v1beta/voices`
- * (empirically observed format: `voice_<12 lowercase alphanumerics>`, e.g. `voice_zwjl3eg2nahv`).
- * Max total length is capped at 128 chars (`6 + 122`) to guarantee the subset invariant
- * `isDesignedVoiceId(x) => isValidVoicePathId(x)`.
- */
-const DESIGNED_VOICE_ID_PATTERN = /^voice_[a-zA-Z0-9_-]{4,122}$/;
 
 /**
  * Strict single-segment path identifier for `/v1beta/voices/{id}` endpoints.
@@ -65,12 +65,6 @@ const MAX_WAV_PCM_BYTES = 0xffff_ffff - 36;
 // ASCII control characters (excluding \t, \n, \r for multi-line prompts).
 const DISPLAY_NAME_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const PROMPT_DISALLOWED_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
-
-export type DesignedVoiceId = `voice_${string}`;
-
-export function isDesignedVoiceId(value: unknown): value is DesignedVoiceId {
-  return typeof value === "string" && DESIGNED_VOICE_ID_PATTERN.test(value);
-}
 
 export function isValidVoicePathId(value: unknown): value is string {
   return typeof value === "string" && VOICE_PATH_ID_PATTERN.test(value);

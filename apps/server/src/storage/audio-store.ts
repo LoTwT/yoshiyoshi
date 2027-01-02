@@ -1,6 +1,6 @@
-import { copyFile, mkdir, rename, rm, stat } from "node:fs/promises";
+import { copyFile, mkdir, rename, rm, rmdir, stat } from "node:fs/promises";
 import path from "node:path";
-import type { EpisodeVisibility } from "@yoshiyoshi/shared";
+import { isDesignedVoiceId, type EpisodeVisibility } from "@yoshiyoshi/shared";
 import {
   R2AudioStore,
   R2AudioStoreError,
@@ -23,6 +23,26 @@ export {
 
 const SAFE_EPISODE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const SAFE_AUDIO_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}\.mp3$/;
+export const SAFE_VOICE_SAMPLE_KEY_PATTERN =
+  /^voices\/voice_[a-zA-Z0-9_-]{4,122}\/sample\.mp3$/;
+
+export function isSafeVoiceSampleAudioKey(audioKey: string): boolean {
+  return SAFE_VOICE_SAMPLE_KEY_PATTERN.test(audioKey);
+}
+
+export function isSafeStoredAudioKey(audioKey: string): boolean {
+  return (
+    SAFE_AUDIO_KEY_PATTERN.test(audioKey) ||
+    SAFE_VOICE_SAMPLE_KEY_PATTERN.test(audioKey)
+  );
+}
+
+export function audioKeyForVoiceSample(voiceId: string): string {
+  if (!isDesignedVoiceId(voiceId)) {
+    throw new RangeError(`Unsafe voiceId for sample audioKey: ${voiceId}`);
+  }
+  return `voices/${voiceId}/sample.mp3`;
+}
 
 export type AudioStoreKind = "local" | "r2";
 
@@ -53,6 +73,7 @@ export interface AudioStore {
   readonly kind?: AudioStoreKind;
   readonly allowedMediaOrigins?: readonly string[];
   audioKeyForEpisode(episodeId: string): string;
+  audioKeyForVoiceSample?(voiceId: string): string;
   resolveFilePath(audioKey: string): string;
   ensureReady(): Promise<void>;
   putFile?(
@@ -126,12 +147,17 @@ export class LocalAudioStore implements AudioStore {
     return `${episodeId}.mp3`;
   }
 
+  audioKeyForVoiceSample(voiceId: string): string {
+    return audioKeyForVoiceSample(voiceId);
+  }
+
   resolveFilePath(audioKey: string): string {
-    if (!SAFE_AUDIO_KEY_PATTERN.test(audioKey)) {
+    if (!isSafeStoredAudioKey(audioKey)) {
       throw new RangeError(`Unsafe audioKey: ${audioKey}`);
     }
-    const fullPath = path.join(this.baseDir, audioKey);
-    if (path.dirname(fullPath) !== this.baseDir) {
+    const fullPath = path.resolve(this.baseDir, audioKey);
+    const expectedRelative = audioKey.split("/").join(path.sep);
+    if (path.relative(this.baseDir, fullPath) !== expectedRelative) {
       throw new RangeError(`Path traversal rejected for audioKey: ${audioKey}`);
     }
     return fullPath;
@@ -152,7 +178,7 @@ export class LocalAudioStore implements AudioStore {
       return;
     }
 
-    await this.ensureReady();
+    await mkdir(path.dirname(targetPath), { recursive: true });
     try {
       await rename(resolvedSource, targetPath);
     } catch {
@@ -182,6 +208,9 @@ export class LocalAudioStore implements AudioStore {
       return false;
     }
     await rm(filePath, { force: true });
+    if (isSafeVoiceSampleAudioKey(audioKey)) {
+      await rmdir(path.dirname(filePath)).catch(() => undefined);
+    }
     return true;
   }
 }
