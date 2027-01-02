@@ -1,6 +1,7 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
+  DEFAULT_BYOK_CONCURRENCY,
   isDesignedVoiceId,
   type AnyVoiceId,
   type CreateEpisodeRequest,
@@ -67,6 +68,7 @@ export interface EpisodeRunnerOptions {
   readonly ttsClient: TtsClientLike;
   readonly ffmpegMaster?: AudioMasterLike;
   readonly maxConcurrency?: number;
+  readonly byokConcurrency?: number;
   readonly episodeTimeoutMsOverride?: number;
 }
 
@@ -129,9 +131,12 @@ export class EpisodeRunner {
   private readonly scriptPlanner: ScriptPlannerLike;
   private readonly ttsClient: TtsClientLike;
   private readonly ffmpegMaster: AudioMasterLike;
-  private readonly semaphore: AsyncSemaphore;
+  private readonly hostedSemaphore: AsyncSemaphore;
+  private readonly byokSemaphore: AsyncSemaphore;
   private readonly episodeTimeoutMsOverride?: number;
   private readonly activeJobs = new Map<string, ActiveJobEntry>();
+  /** Transient in-memory BYOK API keys keyed by episodeId; never persisted and cleared in `finally` / `shutdown()`. */
+  private readonly byokKeys = new Map<string, string>();
   private shuttingDown = false;
 
   constructor(options: EpisodeRunnerOptions) {
@@ -146,8 +151,11 @@ export class EpisodeRunner {
     this.scriptPlanner = options.scriptPlanner;
     this.ttsClient = options.ttsClient;
     this.ffmpegMaster = options.ffmpegMaster ?? new FfmpegMaster();
-    this.semaphore = new AsyncSemaphore(
+    this.hostedSemaphore = new AsyncSemaphore(
       options.maxConcurrency ?? DEFAULT_PIPELINE_CONCURRENCY,
+    );
+    this.byokSemaphore = new AsyncSemaphore(
+      options.byokConcurrency ?? DEFAULT_BYOK_CONCURRENCY,
     );
     this.episodeTimeoutMsOverride = options.episodeTimeoutMsOverride;
   }
@@ -160,11 +168,28 @@ export class EpisodeRunner {
     return this.activeJobs.size;
   }
 
+  get hostedActiveCount(): number {
+    return this.hostedSemaphore.activeCount;
+  }
+
+  get byokActiveCount(): number {
+    return this.byokSemaphore.activeCount;
+  }
+
+  get byokKeyCount(): number {
+    return this.byokKeys.size;
+  }
+
+  acquireByokSlot(signal?: AbortSignal): Promise<() => void> {
+    return this.byokSemaphore.acquire(signal);
+  }
+
   enqueue(
     request: CreateEpisodeRequest,
     options?: {
       readonly ownerId?: string | null;
       readonly expiresAt?: string | null;
+      readonly byokApiKey?: string;
     },
   ): EpisodeSummary {
     const record = this.repository.createEpisode({
@@ -177,23 +202,41 @@ export class EpisodeRunner {
       durationTargetMin: request.durationTargetMin,
       expiresAt: options?.expiresAt,
     });
-    return this.enqueueReservedEpisode(record);
+    return this.enqueueReservedEpisode(record, {
+      ...(options?.byokApiKey ? { byokApiKey: options.byokApiKey } : {}),
+    });
   }
 
   enqueueReservedEpisode(
     record: StoredEpisodeRecord,
-    summaryOptions?: { readonly isFavorite?: boolean },
+    summaryOptions?: {
+      readonly isFavorite?: boolean;
+      readonly byokApiKey?: string;
+    },
   ): EpisodeSummary {
+    const normalizedByokKey =
+      typeof summaryOptions?.byokApiKey === "string" &&
+      summaryOptions.byokApiKey.trim().length > 0
+        ? summaryOptions.byokApiKey.trim()
+        : null;
+    const isByok = normalizedByokKey !== null;
+
     if (this.shuttingDown) {
+      this.byokKeys.delete(record.id);
       this.repository.markFailed(record.id, ZOMBIE_ERROR_CODE);
       const failed = this.repository.getEpisodeRecord(record.id) ?? record;
       return this.repository.toEpisodeSummary(failed, summaryOptions);
     }
 
+    if (normalizedByokKey !== null) {
+      this.byokKeys.set(record.id, normalizedByokKey);
+    }
+
     const controller = new AbortController();
-    const promise = this.runQueuedJob(record, controller)
+    const promise = this.runQueuedJob(record, controller, isByok)
       .catch(() => undefined)
       .finally(() => {
+        this.byokKeys.delete(record.id);
         this.activeJobs.delete(record.id);
       });
 
@@ -226,6 +269,7 @@ export class EpisodeRunner {
       );
     }
     await this.waitForIdle();
+    this.byokKeys.clear();
     // Ensure any interrupted non-terminal rows and reserved ledger entries are healed & refunded.
     this.repository.healZombieEpisodes();
   }
@@ -233,6 +277,7 @@ export class EpisodeRunner {
   private async runQueuedJob(
     record: StoredEpisodeRecord,
     jobController: AbortController,
+    isByok: boolean,
   ): Promise<void> {
     const jobTempDir = path.join(this.tempDir, record.id);
     const tierBudgetMs =
@@ -251,10 +296,18 @@ export class EpisodeRunner {
     }, tierBudgetMs);
     episodeTimer.unref?.();
 
+    const poolSemaphore = isByok ? this.byokSemaphore : this.hostedSemaphore;
     let releaseSemaphore: (() => void) | null = null;
 
     try {
-      releaseSemaphore = await this.semaphore.acquire(jobController.signal);
+      releaseSemaphore = await poolSemaphore.acquire(jobController.signal);
+      let transientByokKey: string | undefined = isByok
+        ? this.byokKeys.get(record.id)
+        : undefined;
+      if (isByok) {
+        // Drop Map entry immediately once popped for execution so key is not retained in instance state.
+        this.byokKeys.delete(record.id);
+      }
 
       if (jobController.signal.aborted || this.shuttingDown) {
         throw jobController.signal.reason ?? new Error("Episode aborted");
@@ -270,6 +323,7 @@ export class EpisodeRunner {
         durationTargetMin: record.durationTargetMin,
         triggerIntensity: record.triggerIntensity,
         ...(record.customHint ? { customHint: record.customHint } : {}),
+        ...(transientByokKey ? { apiKey: transientByokKey } : {}),
         signal: jobController.signal,
       });
 
@@ -294,6 +348,7 @@ export class EpisodeRunner {
           text: seg.text,
           voice: record.voice,
           style: planned.lockedStyle,
+          ...(transientByokKey ? { apiKey: transientByokKey } : {}),
           signal: jobController.signal,
         });
 
@@ -321,6 +376,8 @@ export class EpisodeRunner {
       }
 
       // Stage 3: mastering (Streaming binaural DSP -> Stereo WAV -> 2-pass linear loudnorm 96k CBR MP3)
+      // Drop local BYOK key reference before FFmpeg mastering and upload stages.
+      transientByokKey = undefined;
       this.repository.markMastering(record.id);
 
       const binauralWavPath = path.join(jobTempDir, "binaural-stereo.wav");
@@ -402,6 +459,7 @@ export class EpisodeRunner {
       });
       this.repository.markFailed(record.id, errorCode);
     } finally {
+      this.byokKeys.delete(record.id);
       clearTimeout(episodeTimer);
       await rm(jobTempDir, { recursive: true, force: true }).catch(
         () => undefined,

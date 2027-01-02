@@ -5,17 +5,24 @@ import {
   AMBIENTS,
   AMBIENT_IDS,
   AMBIENT_MAP,
+  BYOK_API_KEY_HEADER,
+  BYOK_API_KEY_MAX_CHARS,
+  BYOK_API_KEY_MIN_CHARS,
   CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS,
   CUSTOM_VOICE_PROMPT_MAX_CHARS,
+  DEFAULT_BYOK_CONCURRENCY,
   DEFAULT_LOCALE,
   DEFAULT_MAX_CUSTOM_VOICES_GLOBAL,
   DEFAULT_MAX_CUSTOM_VOICES_PER_USER,
+  DEFAULT_MAX_PRIVATE_EPISODES_PER_USER,
   DEFAULT_TRIGGER_INTENSITY,
   DESIGNED_VOICE_ID_PATTERN,
   DURATION_TIERS,
   GAIN_STEPS,
+  MAX_BYOK_CONCURRENCY_CEILING,
   MAX_CUSTOM_VOICES_GLOBAL_HARD_CAP,
   MAX_EPISODE_TITLE_CHARS,
+  MAX_PRIVATE_EPISODES_PER_USER_CEILING,
   MAX_TRIGGERS_PER_SEGMENT,
   MAX_TRIGGER_OFFSET_MS,
   PLAYBACK_MODES,
@@ -58,6 +65,7 @@ import {
   isTriggerMeta,
   isVoiceMeta,
   parseGainStepParam,
+  validateByokApiKey,
   validateCreateCustomVoiceRequest,
   validateCreateEpisodeRequest,
   validatePatchEpisodeRequest,
@@ -801,6 +809,98 @@ test("validateRegenerateSegmentRequest, isRegenerateSegmentResponse, and Episode
       regeneratedIndex: 0,
       audioVersion: "",
     }),
+    false,
+  );
+});
+
+test("PR9 BYOK constants, validateByokApiKey, and extended AuthMeResponse preserve backward compatibility", () => {
+  assert.equal(BYOK_API_KEY_HEADER, "X-Gemini-Api-Key");
+  assert.equal(DEFAULT_MAX_PRIVATE_EPISODES_PER_USER, 20);
+  assert.equal(BYOK_API_KEY_MIN_CHARS, 16);
+  assert.equal(BYOK_API_KEY_MAX_CHARS, 256);
+  assert.equal(MAX_PRIVATE_EPISODES_PER_USER_CEILING, 500);
+  assert.equal(DEFAULT_BYOK_CONCURRENCY, 2);
+  assert.equal(MAX_BYOK_CONCURRENCY_CEILING, 8);
+
+  // validateByokApiKey enforces 16..256 visible ASCII chars without whitespace/control chars
+  assert.deepEqual(validateByokApiKey("  AIzaSyDemoKey1234567890  "), {
+    ok: true,
+    value: "AIzaSyDemoKey1234567890",
+  });
+  assert.equal(validateByokApiKey("a".repeat(16)).ok, true);
+  assert.equal(validateByokApiKey("a".repeat(256)).ok, true);
+  assert.equal(validateByokApiKey("a".repeat(15)).ok, false);
+  assert.equal(validateByokApiKey("a".repeat(257)).ok, false);
+  assert.equal(validateByokApiKey("AIzaSyBad Key1234567890").ok, false);
+  assert.equal(validateByokApiKey("AIzaSyBad\nKey1234567890").ok, false);
+  assert.equal(validateByokApiKey("AIzaSyBad\u0007Key1234567890").ok, false);
+  assert.equal(validateByokApiKey("日本語のキーは不可です1234567890").ok, false);
+  assert.equal(validateByokApiKey(1234567890123456).ok, false);
+
+  const legacyMe = {
+    authenticated: true,
+    authMode: "invite" as const,
+    role: "invite" as const,
+    ownerId: "inv_legacy",
+    label: "友人A",
+    quota: {
+      dayBucket: "2027-01-02",
+      timezone: "Asia/Tokyo",
+      dailyLimitMinutes: 10,
+      usedMinutes: 2,
+      remainingMinutes: 8,
+    },
+  };
+  // Backward compatible when optional fields are omitted
+  assert.equal(isAuthMeResponse(legacyMe), true);
+
+  // Valid when new optional fields are present
+  assert.equal(
+    isAuthMeResponse({
+      ...legacyMe,
+      byokEnabled: true,
+      privateEpisodeCount: 0,
+      maxPrivateEpisodesPerUser: 20,
+    }),
+    true,
+  );
+  assert.equal(
+    isAuthMeResponse({
+      ...legacyMe,
+      byokEnabled: false,
+      privateEpisodeCount: 5,
+      maxPrivateEpisodesPerUser: 50,
+    }),
+    true,
+  );
+
+  // Strict type checks when optional fields are present with invalid values
+  assert.equal(
+    isAuthMeResponse({ ...legacyMe, byokEnabled: "true" }),
+    false,
+  );
+  assert.equal(
+    isAuthMeResponse({ ...legacyMe, privateEpisodeCount: -1 }),
+    false,
+  );
+  assert.equal(
+    isAuthMeResponse({ ...legacyMe, privateEpisodeCount: 1.5 }),
+    false,
+  );
+  assert.equal(
+    isAuthMeResponse({ ...legacyMe, privateEpisodeCount: "2" }),
+    false,
+  );
+  assert.equal(
+    isAuthMeResponse({ ...legacyMe, maxPrivateEpisodesPerUser: 0 }),
+    false,
+  );
+  assert.equal(
+    isAuthMeResponse({ ...legacyMe, maxPrivateEpisodesPerUser: 20.5 }),
+    false,
+  );
+  assert.equal(
+    isAuthMeResponse({ ...legacyMe, maxPrivateEpisodesPerUser: "20" }),
     false,
   );
 });

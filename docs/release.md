@@ -32,6 +32,8 @@
 | `YOSHI_TRUST_PROXY` | 反代后设为 `1` | 启用后优先 O(1) 提取 `X-Forwarded-For` 最右端追加 IP，防止客户端伪造 `X-Real-IP` 绕过鉴权失败限流 |
 | `YOSHI_AUDIO_STORE` | `local`（默认）或 `r2` | 设为 `r2` 时主音频与自定义音色试听样本（`voices/<id>/sample.mp3`）直传 Cloudflare R2，`/api/audio/:id` 与 `/api/voices/:id/sample` 验签后返回 `302` 预签名短链重定向 |
 | `YOSHI_MAX_VOICES_PER_USER` / `YOSHI_MAX_VOICES_GLOBAL` | 默认 `5` / `180` | 自定义捏声音（Voice Design Studio）单用户与全局音色上限（`YOSHI_MAX_VOICES_GLOBAL` 硬上限 `<= 195`，保护 Google 200-voice 项目配额） |
+| `YOSHI_MAX_PRIVATE_EPISODES_PER_USER` | 默认 `20`（`1..500`） | 单用户私有剧集保有上限（托管与 BYOK 统一计数，达上限返回 `409 PRIVATE_EPISODE_LIMIT_EXCEEDED`） |
+| `YOSHI_ALLOW_BYOK` / `YOSHI_BYOK_CONCURRENCY` | 默认 `false` / `2`（`1..8`） | Opt-in 鉴权 BYOK 开关与独立 BYOK 并发信号量上限；生产默认关闭（`403 BYOK_DISABLED` 且 CORS 不放行 `X-Gemini-Api-Key`）；开启后严禁匿名 BYOK（`401 BYOK_AUTH_REQUIRED`）、纯内存零落盘透传、仅限预置音色，并向用户披露 Google AI Studio 免费层 Key 数据条款 |
 
 ---
 
@@ -308,3 +310,6 @@ pnpm package:android -- --api-origin https://yoshi.example.com
    - 点击「完全版 MP3 を書き出す」确认可正常下载合成后的 96kbps CBR MP3。
 5. **反代限流隔离（`YOSHI_TRUST_PROXY=1`）**：
    - 从单一客户端连续发送错误 Bearer 令牌触发 `429 TOO_MANY_AUTH_FAILURES` 时，另一网络 IP 的正常邀请码用户不受影响。
+6. **BYOK 默认关闭与单用户私有集上限验证**：
+   - 未显式开启 `YOSHI_ALLOW_BYOK=true` 时，确认 `GET /api/me` 返回 `byokEnabled: false`、预检响应 `Access-Control-Allow-Headers` 不含 `X-Gemini-Api-Key`，携带该头调用 `POST /api/episodes` 返回 `403 BYOK_DISABLED`；
+   - 若显式开启 `YOSHI_ALLOW_BYOK=true`，确认未鉴权请求携带 `X-Gemini-Api-Key` 返回 `401 BYOK_AUTH_REQUIRED`（零匿名 BYOK），且前端「設定」页完整展示内存隔离、预置音色限制及 Google AI Studio 免费层（Free Tier）数据隐私提示。

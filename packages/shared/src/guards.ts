@@ -5,6 +5,8 @@ import {
   AUTH_MODES,
   AUTH_ROLES,
   BINAURAL_PAN_BOUNDS,
+  BYOK_API_KEY_MAX_CHARS,
+  BYOK_API_KEY_MIN_CHARS,
   CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS,
   CUSTOM_VOICE_PROMPT_MAX_CHARS,
   DEFAULT_LOCALE,
@@ -802,6 +804,31 @@ export function isQuotaSnapshot(value: unknown): value is QuotaSnapshot {
   return true;
 }
 
+const BYOK_VISIBLE_ASCII_PATTERN = /^[\x21-\x7e]+$/;
+
+export function validateByokApiKey(raw: unknown): ValidationResult<string> {
+  if (typeof raw !== "string") {
+    return { ok: false, error: "API key must be a string" };
+  }
+  const trimmed = raw.trim();
+  if (
+    trimmed.length < BYOK_API_KEY_MIN_CHARS ||
+    trimmed.length > BYOK_API_KEY_MAX_CHARS
+  ) {
+    return {
+      ok: false,
+      error: `API key must be between ${BYOK_API_KEY_MIN_CHARS} and ${BYOK_API_KEY_MAX_CHARS} visible ASCII characters`,
+    };
+  }
+  if (!BYOK_VISIBLE_ASCII_PATTERN.test(trimmed)) {
+    return {
+      ok: false,
+      error: "API key must contain only visible ASCII characters without whitespace or control characters",
+    };
+  }
+  return { ok: true, value: trimmed };
+}
+
 export function isAuthMeResponse(value: unknown): value is AuthMeResponse {
   if (!isRecord(value)) return false;
   if (typeof value.authenticated !== "boolean") return false;
@@ -810,6 +837,28 @@ export function isAuthMeResponse(value: unknown): value is AuthMeResponse {
   if (value.ownerId !== null && !isNonEmptyString(value.ownerId)) return false;
   if (value.label !== null && typeof value.label !== "string") return false;
   if (value.quota !== null && !isQuotaSnapshot(value.quota)) return false;
+  if (
+    value.byokEnabled !== undefined &&
+    typeof value.byokEnabled !== "boolean"
+  ) {
+    return false;
+  }
+  if (
+    value.privateEpisodeCount !== undefined &&
+    (!isFiniteNumber(value.privateEpisodeCount) ||
+      !Number.isInteger(value.privateEpisodeCount) ||
+      value.privateEpisodeCount < 0)
+  ) {
+    return false;
+  }
+  if (
+    value.maxPrivateEpisodesPerUser !== undefined &&
+    (!isFiniteNumber(value.maxPrivateEpisodesPerUser) ||
+      !Number.isInteger(value.maxPrivateEpisodesPerUser) ||
+      value.maxPrivateEpisodesPerUser < 1)
+  ) {
+    return false;
+  }
   return true;
 }
 

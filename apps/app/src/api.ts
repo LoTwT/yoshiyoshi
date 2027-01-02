@@ -1,4 +1,5 @@
 import {
+  BYOK_API_KEY_HEADER,
   isAmbientId,
   isAmbientTrackId,
   isAnyVoiceId,
@@ -477,6 +478,14 @@ function buildAuthHeaders(devToken?: string): Record<string, string> {
   };
 }
 
+function buildByokHeaders(byokApiKey?: string): Record<string, string> {
+  const clean = byokApiKey?.trim();
+  if (!clean) return {};
+  return {
+    [BYOK_API_KEY_HEADER]: clean,
+  };
+}
+
 async function parseErrorResponse(response: Response): Promise<YoshiApiError> {
   let code: string | null = null;
   let message = `HTTP ${response.status}`;
@@ -518,7 +527,11 @@ export interface YoshiApiClient {
   listEpisodes(signal?: AbortSignal): Promise<ListEpisodesResponse>;
   createEpisode(
     input: CreateEpisodeRequest,
-    options?: { readonly devToken?: string; readonly signal?: AbortSignal },
+    options?: {
+      readonly devToken?: string;
+      readonly byokApiKey?: string;
+      readonly signal?: AbortSignal;
+    },
   ): Promise<EpisodeSummary>;
   getEpisode(id: string, signal?: AbortSignal): Promise<EpisodeDetail>;
   patchEpisode(
@@ -539,7 +552,11 @@ export interface YoshiApiClient {
     id: string,
     index: number,
     input: RegenerateSegmentRequest,
-    options?: { readonly devToken?: string; readonly signal?: AbortSignal },
+    options?: {
+      readonly devToken?: string;
+      readonly byokApiKey?: string;
+      readonly signal?: AbortSignal;
+    },
   ): Promise<RegenerateSegmentResponse>;
   listCustomVoices(options?: {
     readonly devToken?: string;
@@ -668,7 +685,11 @@ export function createApiClient(
 
     async createEpisode(
       input: CreateEpisodeRequest,
-      reqOptions?: { readonly devToken?: string; readonly signal?: AbortSignal },
+      reqOptions?: {
+        readonly devToken?: string;
+        readonly byokApiKey?: string;
+        readonly signal?: AbortSignal;
+      },
     ): Promise<EpisodeSummary> {
       const validated = validateCreateEpisodeRequest(input);
       if (!validated.ok) {
@@ -683,6 +704,7 @@ export function createApiClient(
         headers: {
           "content-type": "application/json",
           ...buildAuthHeaders(token),
+          ...buildByokHeaders(reqOptions?.byokApiKey),
         },
         body: JSON.stringify(validated.value),
         ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
@@ -860,7 +882,11 @@ export function createApiClient(
       id: string,
       index: number,
       input: RegenerateSegmentRequest,
-      reqOptions?: { readonly devToken?: string; readonly signal?: AbortSignal },
+      reqOptions?: {
+        readonly devToken?: string;
+        readonly byokApiKey?: string;
+        readonly signal?: AbortSignal;
+      },
     ): Promise<RegenerateSegmentResponse> {
       const cleanId = id.trim();
       if (!cleanId) {
@@ -890,6 +916,7 @@ export function createApiClient(
           headers: {
             "content-type": "application/json",
             ...buildAuthHeaders(token),
+            ...buildByokHeaders(reqOptions?.byokApiKey),
           },
           body: JSON.stringify(validated.value),
           ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),

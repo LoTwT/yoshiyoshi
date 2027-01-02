@@ -5,14 +5,19 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   AMBIENTS,
+  BYOK_API_KEY_HEADER,
+  DEFAULT_BYOK_CONCURRENCY,
   DEFAULT_DAILY_GLOBAL_MINUTES,
   DEFAULT_DAILY_USER_MINUTES,
   DEFAULT_LOCALE,
   DEFAULT_MAX_CUSTOM_VOICES_GLOBAL,
   DEFAULT_MAX_CUSTOM_VOICES_PER_USER,
+  DEFAULT_MAX_PRIVATE_EPISODES_PER_USER,
   DEFAULT_QUOTA_TIMEZONE,
   DURATION_TIERS,
   GAIN_STEPS,
+  MAX_BYOK_CONCURRENCY_CEILING,
+  MAX_PRIVATE_EPISODES_PER_USER_CEILING,
   PLAYBACK_MODES,
   PRESETS,
   PRESET_MAP,
@@ -25,6 +30,7 @@ import {
   isDesignedVoiceId,
   isTerminalEpisodeStatus,
   parseGainStepParam,
+  validateByokApiKey,
   validateCreateCustomVoiceRequest,
   validateCreateEpisodeRequest,
   validatePatchEpisodeRequest,
@@ -82,6 +88,7 @@ import {
   GeminiTtsQaError,
   GeminiVoiceDesignClient,
   ScriptPlanner,
+  redactPotentialApiKeys,
   type VoiceDesignClientLike,
 } from "./gemini/index.ts";
 import {
@@ -321,6 +328,9 @@ export interface ResolvedServerConfig {
   readonly defaultDailyUserMinutes: number;
   readonly maxVoicesPerUser: number;
   readonly maxVoicesGlobal: number;
+  readonly allowByok: boolean;
+  readonly maxPrivateEpisodesPerUser: number;
+  readonly byokConcurrency: number;
   readonly trustProxy: boolean;
   readonly corsOrigins: readonly string[] | "*" | null;
   readonly dataDir: string;
@@ -417,6 +427,60 @@ export function resolveServerConfig(
   }
   validateMaxVoicesConfig(maxVoicesPerUser, maxVoicesGlobal);
 
+  const rawAllowByok = env.YOSHI_ALLOW_BYOK?.trim().toLowerCase() ?? "";
+  let allowByok = false;
+  if (rawAllowByok === "" || rawAllowByok === "false" || rawAllowByok === "0") {
+    allowByok = false;
+  } else if (rawAllowByok === "true" || rawAllowByok === "1") {
+    allowByok = true;
+  } else {
+    throw new Error(
+      `Invalid YOSHI_ALLOW_BYOK: ${String(env.YOSHI_ALLOW_BYOK)} (expected 'true'|'1'|'false'|'0')`,
+    );
+  }
+
+  let maxPrivateEpisodesPerUser: number = DEFAULT_MAX_PRIVATE_EPISODES_PER_USER;
+  const rawMaxPrivate = env.YOSHI_MAX_PRIVATE_EPISODES_PER_USER?.trim();
+  if (rawMaxPrivate !== undefined && rawMaxPrivate.length > 0) {
+    if (!/^\d+$/.test(rawMaxPrivate)) {
+      throw new RangeError(
+        `Invalid YOSHI_MAX_PRIVATE_EPISODES_PER_USER: ${rawMaxPrivate} (expected integer in 1..${MAX_PRIVATE_EPISODES_PER_USER_CEILING})`,
+      );
+    }
+    const parsedMaxPrivate = Number(rawMaxPrivate);
+    if (
+      !Number.isSafeInteger(parsedMaxPrivate) ||
+      parsedMaxPrivate < 1 ||
+      parsedMaxPrivate > MAX_PRIVATE_EPISODES_PER_USER_CEILING
+    ) {
+      throw new RangeError(
+        `Invalid YOSHI_MAX_PRIVATE_EPISODES_PER_USER: ${rawMaxPrivate} (expected integer in 1..${MAX_PRIVATE_EPISODES_PER_USER_CEILING})`,
+      );
+    }
+    maxPrivateEpisodesPerUser = parsedMaxPrivate;
+  }
+
+  let byokConcurrency: number = DEFAULT_BYOK_CONCURRENCY;
+  const rawByokConcurrency = env.YOSHI_BYOK_CONCURRENCY?.trim();
+  if (rawByokConcurrency !== undefined && rawByokConcurrency.length > 0) {
+    if (!/^\d+$/.test(rawByokConcurrency)) {
+      throw new RangeError(
+        `Invalid YOSHI_BYOK_CONCURRENCY: ${rawByokConcurrency} (expected integer in 1..${MAX_BYOK_CONCURRENCY_CEILING})`,
+      );
+    }
+    const parsedByokConcurrency = Number(rawByokConcurrency);
+    if (
+      !Number.isSafeInteger(parsedByokConcurrency) ||
+      parsedByokConcurrency < 1 ||
+      parsedByokConcurrency > MAX_BYOK_CONCURRENCY_CEILING
+    ) {
+      throw new RangeError(
+        `Invalid YOSHI_BYOK_CONCURRENCY: ${rawByokConcurrency} (expected integer in 1..${MAX_BYOK_CONCURRENCY_CEILING})`,
+      );
+    }
+    byokConcurrency = parsedByokConcurrency;
+  }
+
   const rawTrustProxy = env.YOSHI_TRUST_PROXY?.trim().toLowerCase() ?? "";
   const trustProxy = rawTrustProxy === "1" || rawTrustProxy === "true";
 
@@ -462,6 +526,9 @@ export function resolveServerConfig(
     defaultDailyUserMinutes: DEFAULT_DAILY_USER_MINUTES,
     maxVoicesPerUser,
     maxVoicesGlobal,
+    allowByok,
+    maxPrivateEpisodesPerUser,
+    byokConcurrency,
     trustProxy,
     corsOrigins,
     dataDir,
@@ -526,6 +593,10 @@ export interface ServerAppOptions {
   readonly ffmpegMaster?: AudioMasterLike;
   readonly maxVoicesPerUser?: number;
   readonly maxVoicesGlobal?: number;
+  readonly allowByok?: boolean;
+  readonly maxPrivateEpisodesPerUser?: number;
+  readonly byokConcurrency?: number;
+  readonly byokUserConcurrencyLimit?: number;
   readonly maxPipelineConcurrency?: number;
   readonly userConcurrencyLimit?: number;
   readonly globalConcurrencyLimit?: number;
@@ -566,11 +637,12 @@ function jsonError(
   status: 400 | 401 | 403 | 404 | 409 | 415 | 429 | 500 | 502 | 503 | 504,
   code: string,
   message: string,
+  redactSecret?: string,
 ): Response {
   const body: ApiErrorResponse = {
     error: {
       code,
-      message,
+      message: redactPotentialApiKeys(message, redactSecret),
     },
   };
   return c.json(body, status);
@@ -780,6 +852,16 @@ export function createServerRuntime(
     ...options.authRateLimiterOptions,
   });
 
+  const effectiveAllowByok = options.allowByok ?? config.allowByok;
+  const effectiveMaxPrivateEpisodesPerUser =
+    options.maxPrivateEpisodesPerUser ?? config.maxPrivateEpisodesPerUser;
+  const effectiveByokConcurrency =
+    options.byokConcurrency ?? config.byokConcurrency;
+  const effectiveByokUserConcurrencyLimit =
+    options.byokUserConcurrencyLimit ??
+    options.userConcurrencyLimit ??
+    DEFAULT_USER_CONCURRENCY_LIMIT;
+
   const userConcurrencyLimit =
     options.userConcurrencyLimit ?? DEFAULT_USER_CONCURRENCY_LIMIT;
   const globalConcurrencyLimit =
@@ -824,6 +906,7 @@ export function createServerRuntime(
     ffmpegMaster,
     maxConcurrency:
       options.maxPipelineConcurrency ?? DEFAULT_GLOBAL_CONCURRENCY_LIMIT,
+    byokConcurrency: effectiveByokConcurrency,
     episodeTimeoutMsOverride: options.episodeTimeoutMsOverride,
   });
 
@@ -833,6 +916,28 @@ export function createServerRuntime(
     deleteRequested: boolean;
   }
   const activeRegenerations = new Map<string, ActiveRegenerationEntry>();
+  const activeByokRegensByOwner = new Map<string, number>();
+  let activeByokRegensTotal = 0;
+
+  const acquireByokRegenAccounting = (ownerId: string): (() => void) => {
+    activeByokRegensByOwner.set(
+      ownerId,
+      (activeByokRegensByOwner.get(ownerId) ?? 0) + 1,
+    );
+    activeByokRegensTotal += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      activeByokRegensTotal = Math.max(0, activeByokRegensTotal - 1);
+      const current = activeByokRegensByOwner.get(ownerId) ?? 0;
+      if (current <= 1) {
+        activeByokRegensByOwner.delete(ownerId);
+      } else {
+        activeByokRegensByOwner.set(ownerId, current - 1);
+      }
+    };
+  };
 
   let closed = false;
   let activeCleanupPromise: Promise<CleanupExpiredEpisodesResult> | null = null;
@@ -1154,6 +1259,10 @@ export function createServerRuntime(
     return voiceRepository.toCustomVoiceSummary(record, signedSample.url);
   };
 
+  const corsAllowHeaders = effectiveAllowByok
+    ? [...AUDIO_CORS_ALLOW_HEADERS, BYOK_API_KEY_HEADER]
+    : [...AUDIO_CORS_ALLOW_HEADERS];
+
   app.use(
     "/api/*",
     cors({
@@ -1167,7 +1276,7 @@ export function createServerRuntime(
         return isAllowedOrigin(reqOrigin) ? reqOrigin : null;
       },
       allowMethods: [...AUDIO_CORS_ALLOW_METHODS],
-      allowHeaders: [...AUDIO_CORS_ALLOW_HEADERS],
+      allowHeaders: corsAllowHeaders,
       exposeHeaders: [...AUDIO_CORS_EXPOSE_HEADERS],
     }),
   );
@@ -1230,6 +1339,106 @@ export function createServerRuntime(
     return c.json(body, 200);
   });
 
+  /**
+   * Enforces strict authenticated BYOK guard whenever `X-Gemini-Api-Key` header is explicitly present
+   * (including empty or whitespace-only values — never silently falls back to hosted billing):
+   * 1. `allowByok !== true` -> `403 BYOK_DISABLED`;
+   * 2. Unauthenticated caller -> `401 BYOK_AUTH_REQUIRED` (zero anonymous BYOK; preserves 429 rate-limit);
+   * 3. Malformed / empty key (not 16..256 visible ASCII chars) -> `400 INVALID_BYOK_KEY` (zero raw key echo).
+   */
+  const resolveAuthAndOptionalByok = (
+    c: Context,
+    unauthenticatedMessage: string,
+  ):
+    | {
+        readonly ok: true;
+        readonly identity: ResolvedCallerIdentity & {
+          readonly authenticated: true;
+          readonly ownerId: string;
+        };
+        readonly byokApiKey: string | null;
+      }
+    | { readonly ok: false; readonly response: Response } => {
+    const rawByokHeader = c.req.header(BYOK_API_KEY_HEADER);
+    const hasExplicitByokHeader = rawByokHeader !== undefined;
+
+    if (hasExplicitByokHeader && !effectiveAllowByok) {
+      return {
+        ok: false,
+        response: jsonError(
+          c,
+          403,
+          "BYOK_DISABLED",
+          "Bring-your-own-key (BYOK) mode is disabled on this server",
+        ),
+      };
+    }
+
+    const authOutcome = resolveCallerAuth(c);
+    if (!authOutcome.ok) {
+      if (hasExplicitByokHeader && authOutcome.response.status === 401) {
+        c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+        return {
+          ok: false,
+          response: jsonError(
+            c,
+            401,
+            "BYOK_AUTH_REQUIRED",
+            "Valid authentication is required to use BYOK mode",
+          ),
+        };
+      }
+      return authOutcome;
+    }
+
+    const { identity } = authOutcome;
+    if (!identity.authenticated || identity.ownerId === null) {
+      c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+      if (hasExplicitByokHeader) {
+        return {
+          ok: false,
+          response: jsonError(
+            c,
+            401,
+            "BYOK_AUTH_REQUIRED",
+            "Valid authentication is required to use BYOK mode",
+          ),
+        };
+      }
+      return {
+        ok: false,
+        response: jsonError(c, 401, "UNAUTHORIZED", unauthenticatedMessage),
+      };
+    }
+
+    let byokApiKey: string | null = null;
+    if (hasExplicitByokHeader) {
+      const keyCheck = validateByokApiKey(rawByokHeader);
+      if (!keyCheck.ok) {
+        return {
+          ok: false,
+          response: jsonError(
+            c,
+            400,
+            "INVALID_BYOK_KEY",
+            "Invalid X-Gemini-Api-Key header format (expected 16..256 visible ASCII characters without whitespace)",
+          ),
+        };
+      }
+      byokApiKey = keyCheck.value;
+    }
+
+    return {
+      ok: true,
+      identity: {
+        ...identity,
+        authenticated: true,
+        ownerId: identity.ownerId,
+      },
+      byokApiKey,
+    };
+  };
+
   app.get("/api/me", (c) => {
     const authOutcome = resolveCallerAuth(c);
     if (!authOutcome.ok) {
@@ -1251,6 +1460,10 @@ export function createServerRuntime(
             dailyLimitMinutes: identity.dailyLimitMinutes,
           })
         : null;
+    const privateEpisodeCount =
+      identity.authenticated && identity.ownerId !== null
+        ? repository.countPrivateEpisodesByOwner(identity.ownerId)
+        : 0;
 
     const body: AuthMeResponse = {
       authenticated: identity.authenticated,
@@ -1259,6 +1472,9 @@ export function createServerRuntime(
       ownerId: identity.ownerId,
       label: identity.label,
       quota,
+      byokEnabled: effectiveAllowByok,
+      privateEpisodeCount,
+      maxPrivateEpisodesPerUser: effectiveMaxPrivateEpisodesPerUser,
     };
     return c.json(body, 200);
   });
@@ -1295,18 +1511,22 @@ export function createServerRuntime(
       return originErr;
     }
 
-    const authOutcome = resolveCallerAuth(c);
-    if (!authOutcome.ok) {
-      return authOutcome.response;
+    const authByok = resolveAuthAndOptionalByok(
+      c,
+      "Authentication Bearer token is required to design custom voices",
+    );
+    if (!authByok.ok) {
+      return authByok.response;
     }
-    const { identity } = authOutcome;
-    if (!identity.authenticated || identity.ownerId === null) {
-      c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+    const { identity, byokApiKey } = authByok;
+
+    if (byokApiKey !== null) {
       return jsonError(
         c,
-        401,
-        "UNAUTHORIZED",
-        "Authentication Bearer token is required to design custom voices",
+        400,
+        "BYOK_NOT_SUPPORTED_FOR_VOICE_DESIGN",
+        "BYOK mode is not supported for custom voice design; custom voices belong to the server's hosted Google project",
+        byokApiKey,
       );
     }
 
@@ -1637,20 +1857,14 @@ export function createServerRuntime(
       return originErr;
     }
 
-    const authOutcome = resolveCallerAuth(c);
-    if (!authOutcome.ok) {
-      return authOutcome.response;
+    const authByok = resolveAuthAndOptionalByok(
+      c,
+      "Authentication Bearer token is required to create episodes",
+    );
+    if (!authByok.ok) {
+      return authByok.response;
     }
-    const { identity } = authOutcome;
-    if (!identity.authenticated || identity.ownerId === null) {
-      c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
-      return jsonError(
-        c,
-        401,
-        "UNAUTHORIZED",
-        "Authentication Bearer token is required to create episodes",
-      );
-    }
+    const { identity, byokApiKey } = authByok;
 
     if (!isJsonContentType(c.req.header("content-type"))) {
       return jsonError(
@@ -1658,6 +1872,7 @@ export function createServerRuntime(
         415,
         "UNSUPPORTED_MEDIA_TYPE",
         "Content-Type must be application/json",
+        byokApiKey ?? undefined,
       );
     }
 
@@ -1665,16 +1880,37 @@ export function createServerRuntime(
     try {
       rawBody = await c.req.json();
     } catch {
-      return jsonError(c, 400, "INVALID_JSON", "Request body must be valid JSON");
+      return jsonError(
+        c,
+        400,
+        "INVALID_JSON",
+        "Request body must be valid JSON",
+        byokApiKey ?? undefined,
+      );
     }
 
     const validated = validateCreateEpisodeRequest(rawBody);
     if (!validated.ok) {
-      return jsonError(c, 400, "VALIDATION_ERROR", validated.error);
+      return jsonError(
+        c,
+        400,
+        "VALIDATION_ERROR",
+        validated.error,
+        byokApiKey ?? undefined,
+      );
     }
 
     let voiceDisplayName: string | undefined;
     if (isDesignedVoiceId(validated.value.voice)) {
+      if (byokApiKey !== null) {
+        return jsonError(
+          c,
+          400,
+          "BYOK_PREBUILT_VOICES_ONLY",
+          "BYOK mode supports prebuilt voices only; custom voices belong to the server's hosted Google project",
+          byokApiKey,
+        );
+      }
       const customVoice = voiceRepository.getById(validated.value.voice);
       if (!customVoice) {
         return jsonError(
@@ -1695,6 +1931,41 @@ export function createServerRuntime(
       voiceDisplayName = customVoice.displayName;
     }
 
+    const nowDate = new Date(nowFn());
+
+    if (byokApiKey !== null) {
+      const created = repository.createByokEpisode({
+        ownerId: identity.ownerId,
+        inviteTokenId: identity.inviteTokenId,
+        maxPrivateEpisodesPerUser: effectiveMaxPrivateEpisodesPerUser,
+        byokUserConcurrencyLimit: effectiveByokUserConcurrencyLimit,
+        byokConcurrencyLimit: effectiveByokConcurrency,
+        extraUserByokActive: activeByokRegensByOwner.get(identity.ownerId) ?? 0,
+        extraGlobalByokActive: activeByokRegensTotal,
+        now: nowDate,
+        episode: validated.value,
+      });
+
+      if (!created.ok) {
+        if (created.status === 401) {
+          c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+        }
+        return jsonError(
+          c,
+          created.status,
+          created.code,
+          created.message,
+          byokApiKey,
+        );
+      }
+
+      const episode = runner.enqueueReservedEpisode(created.record, {
+        isFavorite: false,
+        byokApiKey,
+      });
+      return c.json(episode, 202);
+    }
+
     if (!hasCustomGeminiClients && !resolveGeminiKey()) {
       return jsonError(
         c,
@@ -1704,7 +1975,6 @@ export function createServerRuntime(
       );
     }
 
-    const nowDate = new Date(nowFn());
     const dayBucket = computeQuotaDayBucket(nowDate, config.quotaTimezone);
     const reserved = repository.reserveQuotaAndCreateEpisode({
       ownerId: identity.ownerId,
@@ -1716,6 +1986,7 @@ export function createServerRuntime(
       globalDailyLimitMinutes: config.dailyGlobalMinutes,
       userConcurrencyLimit,
       globalConcurrencyLimit,
+      maxPrivateEpisodesPerUser: effectiveMaxPrivateEpisodesPerUser,
       now: nowDate,
       episode: {
         ...validated.value,
@@ -1781,20 +2052,15 @@ export function createServerRuntime(
       return originErr;
     }
 
-    const authOutcome = resolveCallerAuth(c);
-    if (!authOutcome.ok) {
-      return authOutcome.response;
+    const authByok = resolveAuthAndOptionalByok(
+      c,
+      "Authentication Bearer token is required to regenerate segments",
+    );
+    if (!authByok.ok) {
+      return authByok.response;
     }
-    const { identity } = authOutcome;
-    if (!identity.authenticated || identity.ownerId === null) {
-      c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
-      return jsonError(
-        c,
-        401,
-        "UNAUTHORIZED",
-        "Authentication Bearer token is required to regenerate segments",
-      );
-    }
+    const { identity } = authByok;
+    let activeByokKey: string | null = authByok.byokApiKey;
 
     if (!isJsonContentType(c.req.header("content-type"))) {
       return jsonError(
@@ -1802,12 +2068,19 @@ export function createServerRuntime(
         415,
         "UNSUPPORTED_MEDIA_TYPE",
         "Content-Type must be application/json",
+        activeByokKey ?? undefined,
       );
     }
 
     const id = c.req.param("id") ?? "";
     if (!SAFE_EPISODE_ID_PATTERN.test(id)) {
-      return jsonError(c, 400, "INVALID_EPISODE_ID", "Invalid episode id");
+      return jsonError(
+        c,
+        400,
+        "INVALID_EPISODE_ID",
+        "Invalid episode id",
+        activeByokKey ?? undefined,
+      );
     }
 
     const rawIndex = c.req.param("index") ?? "";
@@ -1817,6 +2090,7 @@ export function createServerRuntime(
         400,
         "INVALID_SEGMENT_INDEX",
         `Segment index must be a non-negative integer: ${rawIndex}`,
+        activeByokKey ?? undefined,
       );
     }
     const segmentIndex = Number(rawIndex);
@@ -1826,6 +2100,7 @@ export function createServerRuntime(
         400,
         "INVALID_SEGMENT_INDEX",
         `Segment index out of supported range: ${rawIndex}`,
+        activeByokKey ?? undefined,
       );
     }
 
@@ -1833,17 +2108,35 @@ export function createServerRuntime(
     try {
       rawBody = await c.req.json();
     } catch {
-      return jsonError(c, 400, "INVALID_JSON", "Request body must be valid JSON");
+      return jsonError(
+        c,
+        400,
+        "INVALID_JSON",
+        "Request body must be valid JSON",
+        activeByokKey ?? undefined,
+      );
     }
 
     const validated = validateRegenerateSegmentRequest(rawBody);
     if (!validated.ok) {
-      return jsonError(c, 400, "VALIDATION_ERROR", validated.error);
+      return jsonError(
+        c,
+        400,
+        "VALIDATION_ERROR",
+        validated.error,
+        activeByokKey ?? undefined,
+      );
     }
 
     const record = repository.getEpisodeRecord(id);
     if (!record) {
-      return jsonError(c, 404, "EPISODE_NOT_FOUND", `Episode not found: ${id}`);
+      return jsonError(
+        c,
+        404,
+        "EPISODE_NOT_FOUND",
+        `Episode not found: ${id}`,
+        activeByokKey ?? undefined,
+      );
     }
 
     if (record.visibility === "public_curated") {
@@ -1852,6 +2145,7 @@ export function createServerRuntime(
         403,
         "CURATED_EPISODE_IMMUTABLE",
         "Public curated episodes cannot be edited or regenerated",
+        activeByokKey ?? undefined,
       );
     }
 
@@ -1861,6 +2155,17 @@ export function createServerRuntime(
         403,
         "FORBIDDEN",
         "You do not have permission to edit this private episode",
+        activeByokKey ?? undefined,
+      );
+    }
+
+    if (activeByokKey !== null && isDesignedVoiceId(record.voice)) {
+      return jsonError(
+        c,
+        400,
+        "BYOK_PREBUILT_VOICES_ONLY",
+        "BYOK mode supports prebuilt voices only; custom voices belong to the server's hosted Google project",
+        activeByokKey,
       );
     }
 
@@ -1874,6 +2179,7 @@ export function createServerRuntime(
         409,
         "EPISODE_NOT_READY",
         `Episode is not ready for segment regeneration (status=${record.status})`,
+        activeByokKey ?? undefined,
       );
     }
 
@@ -1887,10 +2193,11 @@ export function createServerRuntime(
         400,
         "INVALID_SEGMENT_INDEX",
         `Segment index ${segmentIndex} out of bounds (0..${Math.max(0, (record.segments?.length ?? 0) - 1)})`,
+        activeByokKey ?? undefined,
       );
     }
 
-    if (!hasCustomGeminiClients && !resolveGeminiKey()) {
+    if (activeByokKey === null && !hasCustomGeminiClients && !resolveGeminiKey()) {
       return jsonError(
         c,
         503,
@@ -1949,6 +2256,8 @@ export function createServerRuntime(
     let segmentWavReplaced = false;
     let ledgerId: string | null = null;
     let ledgerCommitted = false;
+    let releaseByokSlot: (() => void) | null = null;
+    let releaseByokRegenAccounting: (() => void) | null = null;
 
     const rollbackUncommittedWrites = async (): Promise<void> => {
       if (ledgerCommitted) {
@@ -1982,6 +2291,7 @@ export function createServerRuntime(
           404,
           "EPISODE_NOT_FOUND",
           `Episode not found: ${id}`,
+          activeByokKey ?? undefined,
         );
       }
       if (!hasAllSegments) {
@@ -1990,31 +2300,64 @@ export function createServerRuntime(
           409,
           "SEGMENT_AUDIO_UNAVAILABLE",
           "Cached per-segment WAV audio is unavailable for this episode",
+          activeByokKey ?? undefined,
         );
       }
 
-      const nowDate = new Date(nowFn());
-      const dayBucket = computeQuotaDayBucket(nowDate, config.quotaTimezone);
-      const reserved = repository.reserveSegmentRegenerationQuota({
-        episodeId: record.id,
-        ownerId: identity.ownerId,
-        inviteTokenId: identity.inviteTokenId,
-        dayBucket,
-        timezone: config.quotaTimezone,
-        userDailyLimitMinutes:
-          identity.dailyLimitMinutes ?? config.defaultDailyUserMinutes,
-        globalDailyLimitMinutes: config.dailyGlobalMinutes,
-        now: nowDate,
-      });
+      const regenSeedSalt = `regen:${record.id}:${randomUUID()}`;
 
-      if (!reserved.ok) {
-        if (reserved.status === 401) {
-          c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+      if (activeByokKey !== null) {
+        const accessCheck = repository.verifyByokSegmentRegenerationAccess({
+          episodeId: record.id,
+          ownerId: identity.ownerId,
+          inviteTokenId: identity.inviteTokenId,
+          byokUserConcurrencyLimit: effectiveByokUserConcurrencyLimit,
+          byokConcurrencyLimit: effectiveByokConcurrency,
+          extraUserByokActive:
+            activeByokRegensByOwner.get(identity.ownerId) ?? 0,
+          extraGlobalByokActive: activeByokRegensTotal,
+        });
+        if (!accessCheck.ok) {
+          if (accessCheck.status === 401) {
+            c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+          }
+          return jsonError(
+            c,
+            accessCheck.status,
+            accessCheck.code,
+            accessCheck.message,
+            activeByokKey,
+          );
         }
-        return jsonError(c, reserved.status, reserved.code, reserved.message);
-      }
+        // Reserve in-process BYOK accounting synchronously right after BEGIN IMMEDIATE verification.
+        releaseByokRegenAccounting = acquireByokRegenAccounting(
+          identity.ownerId,
+        );
+        releaseByokSlot = await runner.acquireByokSlot(regenController.signal);
+      } else {
+        const nowDate = new Date(nowFn());
+        const dayBucket = computeQuotaDayBucket(nowDate, config.quotaTimezone);
+        const reserved = repository.reserveSegmentRegenerationQuota({
+          episodeId: record.id,
+          ownerId: identity.ownerId,
+          inviteTokenId: identity.inviteTokenId,
+          dayBucket,
+          timezone: config.quotaTimezone,
+          userDailyLimitMinutes:
+            identity.dailyLimitMinutes ?? config.defaultDailyUserMinutes,
+          globalDailyLimitMinutes: config.dailyGlobalMinutes,
+          now: nowDate,
+        });
 
-      ledgerId = reserved.ledgerId;
+        if (!reserved.ok) {
+          if (reserved.status === 401) {
+            c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+          }
+          return jsonError(c, reserved.status, reserved.code, reserved.message);
+        }
+
+        ledgerId = reserved.ledgerId;
+      }
 
       const currentSegments = record.segments;
       const targetSeg = currentSegments[segmentIndex]!;
@@ -2052,7 +2395,8 @@ export function createServerRuntime(
         text: nextText,
         voice: record.voice,
         style: lockedStyle,
-        seedSalt: ledgerId,
+        seedSalt: ledgerId ?? regenSeedSalt,
+        ...(activeByokKey !== null ? { apiKey: activeByokKey } : {}),
         signal: regenController.signal,
       });
 
@@ -2194,6 +2538,7 @@ export function createServerRuntime(
         episodeId: record.id,
         ownerId: identity.ownerId,
         ledgerId,
+        inviteTokenId: identity.inviteTokenId,
         previousAudioKey,
         audioKey: nextAudioKey,
         segments: updatedSegments,
@@ -2259,12 +2604,15 @@ export function createServerRuntime(
         repository.refundUsageLedgerById(ledgerId);
       }
 
+      const redactKey = activeByokKey ?? undefined;
+
       if (regenEntry.deleteRequested || !repository.getEpisodeRecord(id)) {
         return jsonError(
           c,
           404,
           "EPISODE_NOT_FOUND",
           `Episode was deleted during segment regeneration: ${id}`,
+          redactKey,
         );
       }
 
@@ -2278,6 +2626,7 @@ export function createServerRuntime(
             404,
             "CUSTOM_VOICE_NOT_FOUND",
             `Custom voice no longer exists upstream: ${record.voice}`,
+            redactKey,
           );
         }
         const status =
@@ -2288,11 +2637,17 @@ export function createServerRuntime(
               : error.code === "TIMEOUT"
                 ? 504
                 : 502;
-        return jsonError(c, status, `GEMINI_${error.code}`, error.message);
+        return jsonError(
+          c,
+          status,
+          `GEMINI_${error.code}`,
+          error.message,
+          redactKey,
+        );
       }
 
       if (error instanceof GeminiTtsQaError) {
-        return jsonError(c, 502, error.code, error.message);
+        return jsonError(c, 502, error.code, error.message, redactKey);
       }
 
       if (error instanceof FfmpegMasterError) {
@@ -2301,19 +2656,32 @@ export function createServerRuntime(
           error.code === "SUBPROCESS_TIMEOUT" ? 504 : 500,
           `MASTER_${error.code}`,
           error.message,
+          redactKey,
         );
       }
 
       if (error instanceof AudioFormatError) {
-        return jsonError(c, 500, `AUDIO_${error.code}`, error.message);
+        return jsonError(
+          c,
+          500,
+          `AUDIO_${error.code}`,
+          error.message,
+          redactKey,
+        );
       }
 
       if (error instanceof TriggerAssetError) {
-        return jsonError(c, 500, `TRIGGER_${error.code}`, error.message);
+        return jsonError(
+          c,
+          500,
+          `TRIGGER_${error.code}`,
+          error.message,
+          redactKey,
+        );
       }
 
       if (error instanceof R2AudioStoreError) {
-        return jsonError(c, 502, error.code, error.message);
+        return jsonError(c, 502, error.code, error.message, redactKey);
       }
 
       if (regenController.signal.aborted) {
@@ -2322,6 +2690,7 @@ export function createServerRuntime(
           409,
           "SEGMENT_REGENERATION_ABORTED",
           "Segment regeneration was aborted",
+          redactKey,
         );
       }
 
@@ -2332,8 +2701,16 @@ export function createServerRuntime(
         error instanceof Error
           ? error.message
           : "Failed to regenerate segment",
+        redactKey,
       );
     } finally {
+      activeByokKey = null;
+      const slotRelease = releaseByokSlot;
+      releaseByokSlot = null;
+      slotRelease?.();
+      const accountingRelease = releaseByokRegenAccounting;
+      releaseByokRegenAccounting = null;
+      accountingRelease?.();
       if (ledgerId !== null && !ledgerCommitted) {
         repository.refundUsageLedgerById(ledgerId);
       }

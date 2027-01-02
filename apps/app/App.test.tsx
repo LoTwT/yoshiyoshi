@@ -1,5 +1,6 @@
 import {
   AMBIENTS,
+  BYOK_API_KEY_HEADER,
   DEFAULT_LOCALE,
   DURATION_TIERS,
   GAIN_STEPS,
@@ -2406,4 +2407,437 @@ test("PR7 F1: Editing settings-invite-input without clicking validate keeps draf
   expect(
     meAuthHeaders.some((h) => h.includes("yoshi_bob_unsaved_draft")),
   ).toBe(false);
+});
+
+test("PR9 BYOK: hides card when byokEnabled=false; shows auth-required/disclosures when enabled, never writes key to Storage, clears on token switch/clear, and sends header ONLY on createEpisode & regenerateSegment", async () => {
+  const byokSecret = "AIzaSyClientMemoryOnlyByokKey123456";
+
+  // 1) When byokEnabled=false, BYOK card is hidden in Settings
+  const disabledApp = await open("./App.tsx", {
+    width: 430,
+    height: 1200,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/episodes": {
+        status: 200,
+        body: { episodes: [] },
+      },
+      "GET http://127.0.0.1:8787/api/me": {
+        status: 200,
+        body: {
+          ...DEV_ME_STUB,
+          byokEnabled: false,
+          privateEpisodeCount: 2,
+          maxPrivateEpisodesPerUser: 20,
+        } satisfies AuthMeResponse,
+      },
+    }),
+  });
+  await disabledApp.press("id:nav-tab-settings");
+  await disabledApp.waitFor("id:settings-private-episode-count");
+  expect(disabledApp.shows("id:settings-byok-card")).toBe(false);
+  expect(disabledApp.texts()).toContain("保存数: 2 / 20");
+
+  // 2) When byokEnabled=true in invite mode:
+  //    - unauthenticated visitor sees auth-required notice
+  //    - authenticated user applies BYOK key in memory only, sees disclosures & badges
+  //    - Storage NEVER contains the BYOK key
+  //    - X-Gemini-Api-Key is ONLY sent on createEpisode & regenerateSegment (NEVER /api/me, /api/voices, /api/episodes GET)
+  //    - custom voice warning blocks BYOK create and quick-switch to prebuilt works
+  //    - switching / clearing invite token immediately clears in-memory BYOK key
+  const customVoice: CustomVoiceSummary = {
+    id: "voice_byokui00001",
+    displayName: "カスタム音声テスト",
+    prompt: "やさしい声",
+    language: "ja-JP",
+    sampleUrl: "/api/voices/voice_byokui00001/sample?exp=1999999999&sig=s1",
+    sampleDurationSec: 6,
+    createdAt: "2027-01-02T00:00:00.000Z",
+  };
+  const readyPrebuiltEp = makeEpisode({
+    id: "ep_byok_regen_01",
+    visibility: "private",
+    title: "BYOK 再生成テスト",
+    voice: "Achernar",
+    canRegenerateSegments: true,
+    segments: [
+      {
+        index: 0,
+        text: "おやすみなさい。",
+        pauseAfterMs: 1000,
+        panStart: 0,
+        panEnd: 0,
+      },
+    ],
+  });
+
+  const nonByokEndpointByokHeaders: Array<string | undefined> = [];
+  const createByokHeaders: Array<string | undefined> = [];
+  const regenByokHeaders: Array<string | undefined> = [];
+
+  const getHeaderCI = (
+    headers: Record<string, string>,
+    name: string,
+  ): string | undefined => {
+    const target = name.toLowerCase();
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === target) {
+        return v;
+      }
+    }
+    return undefined;
+  };
+
+  const app = await open("./App.tsx", {
+    width: 430,
+    height: 1500,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/me": (req) => {
+        nonByokEndpointByokHeaders.push(
+          getHeaderCI(req.headers, BYOK_API_KEY_HEADER),
+        );
+        const auth = getHeaderCI(req.headers, "authorization") ?? "";
+        if (auth === "Bearer yoshi_user_one") {
+          return {
+            status: 200,
+            body: {
+              authenticated: true,
+              authMode: "invite",
+              role: "invite",
+              ownerId: "inv_one",
+              label: "友人1",
+              quota: {
+                dayBucket: "2027-01-02",
+                timezone: "Asia/Tokyo",
+                dailyLimitMinutes: 10,
+                usedMinutes: 3,
+                remainingMinutes: 7,
+              },
+              byokEnabled: true,
+              privateEpisodeCount: 4,
+              maxPrivateEpisodesPerUser: 20,
+            } satisfies AuthMeResponse,
+          };
+        }
+        if (auth === "Bearer yoshi_user_two") {
+          return {
+            status: 200,
+            body: {
+              authenticated: true,
+              authMode: "invite",
+              role: "invite",
+              ownerId: "inv_two",
+              label: "友人2",
+              quota: {
+                dayBucket: "2027-01-02",
+                timezone: "Asia/Tokyo",
+                dailyLimitMinutes: 10,
+                usedMinutes: 0,
+                remainingMinutes: 10,
+              },
+              byokEnabled: true,
+              privateEpisodeCount: 1,
+              maxPrivateEpisodesPerUser: 20,
+            } satisfies AuthMeResponse,
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            authenticated: false,
+            authMode: "invite",
+            role: "visitor",
+            ownerId: null,
+            label: null,
+            quota: null,
+            byokEnabled: true,
+            privateEpisodeCount: 0,
+            maxPrivateEpisodesPerUser: 20,
+          } satisfies AuthMeResponse,
+        };
+      },
+      "GET http://127.0.0.1:8787/api/voices": (req) => {
+        nonByokEndpointByokHeaders.push(
+          getHeaderCI(req.headers, BYOK_API_KEY_HEADER),
+        );
+        const auth = getHeaderCI(req.headers, "authorization") ?? "";
+        if (!auth) {
+          return {
+            status: 401,
+            body: { error: { code: "UNAUTHORIZED", message: "auth required" } },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            voices: [customVoice],
+            limits: { perUserMax: 5, used: 1, remaining: 4 },
+          } satisfies ListCustomVoicesResponse,
+        };
+      },
+      "GET http://127.0.0.1:8787/api/episodes": (req) => {
+        nonByokEndpointByokHeaders.push(
+          getHeaderCI(req.headers, BYOK_API_KEY_HEADER),
+        );
+        const auth = getHeaderCI(req.headers, "authorization") ?? "";
+        return {
+          status: 200,
+          body: {
+            episodes: auth === "Bearer yoshi_user_one" ? [readyPrebuiltEp] : [],
+          },
+        };
+      },
+      "GET http://127.0.0.1:8787/api/episodes/ep_byok_regen_01": (req) => {
+        nonByokEndpointByokHeaders.push(
+          getHeaderCI(req.headers, BYOK_API_KEY_HEADER),
+        );
+        return { status: 200, body: readyPrebuiltEp };
+      },
+      "POST http://127.0.0.1:8787/api/episodes": (req) => {
+        createByokHeaders.push(getHeaderCI(req.headers, BYOK_API_KEY_HEADER));
+        return {
+          status: 202,
+          body: makeEpisode({
+            id: "ep_created_byok_01",
+            status: "ready",
+            voice: "Achernar",
+            title: "BYOK 生成完了",
+          }),
+        };
+      },
+      "POST http://127.0.0.1:8787/api/episodes/ep_byok_regen_01/segments/0/regenerate":
+        (req) => {
+          regenByokHeaders.push(getHeaderCI(req.headers, BYOK_API_KEY_HEADER));
+          return {
+            status: 200,
+            body: {
+              regeneratedIndex: 0,
+              audioVersion: "888",
+              episode: {
+                ...readyPrebuiltEp,
+                audioUrl:
+                  "/api/audio/ep_byok_regen_01?exp=1999999999&sig=sig_byok&v=888",
+                segments: [
+                  {
+                    index: 0,
+                    text: "BYOK で再生成されました。",
+                    pauseAfterMs: 1000,
+                    panStart: 0,
+                    panEnd: 0,
+                  },
+                ],
+              },
+            },
+          };
+        },
+    }),
+  });
+
+  // Unauthenticated visitor in invite mode sees BYOK card with auth-required notice & free-tier disclosure
+  await app.press("id:nav-tab-settings");
+  await app.waitFor("id:settings-byok-card");
+  expect(app.shows("id:settings-byok-auth-required")).toBe(true);
+  expect(
+    app.texts().some((line) => line.includes("Google AI Studio")),
+  ).toBe(true);
+
+  // Authenticate with invite code #1
+  await app.type("id:settings-invite-input", "yoshi_user_one");
+  await app.press("id:settings-validate-btn");
+  await app.waitFor("id:settings-byok-input");
+  expect(app.texts()).toContain("保存数: 4 / 20");
+
+  // Apply BYOK key in memory only
+  await app.type("id:settings-byok-input", byokSecret);
+  await app.press("id:settings-byok-apply-btn");
+  await app.waitUntil(() =>
+    app.texts().some((line) => line.includes("設定済み（メモリのみ）")),
+  );
+  // Plaintext key must NEVER be echoed in rendered text or persisted to Storage!
+  expect(app.texts().some((line) => line.includes(byokSecret))).toBe(false);
+  expect(JSON.stringify(app.storage()).includes(byokSecret)).toBe(false);
+
+  // Create view shows BYOK badge & private retention count
+  await app.press("id:nav-tab-create");
+  await app.waitFor("id:create-byok-badge");
+  expect(app.texts()).toContain("自分の API キー使用中（サーバー枠消費なし）");
+  expect(app.texts()).toContain("保存数: 4 / 20");
+
+  // Selecting custom voice while BYOK is active displays warning and disables submit
+  await app.waitFor("id:voice-option-voice_byokui00001");
+  await app.press("id:voice-option-voice_byokui00001");
+  await app.waitFor("id:create-byok-custom-voice-warning");
+  expect(app.enabled("id:create-submit-btn")).toBe(false);
+
+  // Quick-switch back to prebuilt voice re-enables submit and sends X-Gemini-Api-Key
+  await app.press("id:create-byok-switch-prebuilt-btn");
+  await app.waitUntil(() => !app.shows("id:create-byok-custom-voice-warning"));
+  expect(app.enabled("id:create-submit-btn")).toBe(true);
+
+  await app.press("id:create-submit-btn");
+  await app.waitUntil(() => createByokHeaders.length === 1);
+  expect(createByokHeaders[0]).toBe(byokSecret);
+
+  // Player view shows BYOK badge and sends X-Gemini-Api-Key on regenerateSegment
+  await app.press("id:nav-tab-library");
+  await app.waitFor("id:episode-open-ep_byok_regen_01");
+  await app.press("id:episode-open-ep_byok_regen_01");
+  await app.waitFor("id:player-byok-badge");
+  await app.press("id:player-script-toggle");
+  await app.waitFor("id:segment-edit-btn-0");
+  await app.press("id:segment-edit-btn-0");
+  await app.press("id:segment-regenerate-submit-0");
+  await app.waitUntil(() => regenByokHeaders.length === 1);
+  expect(regenByokHeaders[0]).toBe(byokSecret);
+
+  // Switching to a different invite code immediately clears the in-memory BYOK key!
+  await app.press("id:nav-tab-settings");
+  await app.waitFor("id:settings-invite-input");
+  await app.clear("id:settings-invite-input");
+  await app.type("id:settings-invite-input", "yoshi_user_two");
+  await app.press("id:settings-validate-btn");
+  await app.waitUntil(() =>
+    app.texts().some((line) => line.includes("未設定（サーバー管理枠を使用）")),
+  );
+
+  // Re-apply BYOK key, then clear invite token -> also clears in-memory BYOK key immediately
+  await app.type("id:settings-byok-input", byokSecret);
+  await app.press("id:settings-byok-apply-btn");
+  await app.waitUntil(() =>
+    app.texts().some((line) => line.includes("設定済み（メモリのみ）")),
+  );
+  await app.press("id:settings-clear-token-btn");
+  await app.waitFor("id:settings-byok-auth-required");
+
+  // Final assertions:
+  // 1) Storage NEVER contained the BYOK key across the entire session
+  expect(JSON.stringify(app.storage()).includes(byokSecret)).toBe(false);
+  // 2) GET endpoints (/api/me, /api/voices, /api/episodes, /api/episodes/:id) NEVER received X-Gemini-Api-Key
+  expect(nonByokEndpointByokHeaders.length).toBeGreaterThan(0);
+  expect(nonByokEndpointByokHeaders.every((val) => val === undefined)).toBe(
+    true,
+  );
+});
+
+test("PR9 F1 & F2: unauthenticated dev mode requires auth for BYOK card, and clearing BYOK key or switching invite aborts in-flight createEpisode without stale state contamination", async () => {
+  const byokSecret = "AIzaSyF1AbortTestByokKey1234567890";
+
+  // F2: authMode="dev" with authenticated=false (e.g. YOSHI_DEV_TOKEN enabled on loopback)
+  // MUST show settings-byok-auth-required and hide settings-byok-input!
+  const devUnauthApp = await open("./App.tsx", {
+    width: 430,
+    height: 1200,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/episodes": {
+        status: 200,
+        body: { episodes: [] },
+      },
+      "GET http://127.0.0.1:8787/api/me": {
+        status: 200,
+        body: {
+          authenticated: false,
+          authMode: "dev",
+          role: "visitor",
+          ownerId: null,
+          label: null,
+          quota: null,
+          byokEnabled: true,
+          privateEpisodeCount: 0,
+          maxPrivateEpisodesPerUser: 20,
+        } satisfies AuthMeResponse,
+      },
+    }),
+  });
+  await devUnauthApp.press("id:nav-tab-settings");
+  await devUnauthApp.waitFor("id:settings-byok-card");
+  expect(devUnauthApp.shows("id:settings-byok-auth-required")).toBe(true);
+  expect(devUnauthApp.shows("id:settings-byok-input")).toBe(false);
+
+  // F1: In-flight BYOK createEpisode is aborted and ignored if user clears BYOK key before response arrives
+  let resolveStaleCreate: ((res: StubResponse) => void) | null = null;
+  let staleCreatePolled = false;
+
+  const app = await open("./App.tsx", {
+    width: 430,
+    height: 1400,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/me": {
+        status: 200,
+        body: {
+          ...DEV_ME_STUB,
+          byokEnabled: true,
+          privateEpisodeCount: 0,
+          maxPrivateEpisodesPerUser: 20,
+        } satisfies AuthMeResponse,
+      },
+      "GET http://127.0.0.1:8787/api/episodes": {
+        status: 200,
+        body: { episodes: [] },
+      },
+      "POST http://127.0.0.1:8787/api/episodes": () =>
+        new Promise<StubResponse>((resolve) => {
+          resolveStaleCreate = resolve;
+        }),
+      "GET http://127.0.0.1:8787/api/episodes/ep_stale_byok_f1": () => {
+        staleCreatePolled = true;
+        return {
+          status: 200,
+          body: makeEpisode({
+            id: "ep_stale_byok_f1",
+            title: "汚染してはいけない古い応答",
+            status: "ready",
+          }),
+        };
+      },
+    }),
+  });
+
+  // Apply BYOK key in Settings
+  await app.press("id:nav-tab-settings");
+  await app.waitFor("id:settings-byok-input");
+  await app.type("id:settings-byok-input", byokSecret);
+  await app.press("id:settings-byok-apply-btn");
+  await app.waitUntil(() =>
+    app.texts().some((line) => line.includes("設定済み（メモリのみ）")),
+  );
+
+  // Trigger createEpisode in Workshop -> stays in flight
+  await app.press("id:nav-tab-create");
+  await app.waitFor("id:create-byok-badge");
+  await app.press("id:create-submit-btn");
+  await app.waitUntil(() => resolveStaleCreate !== null);
+  expect(app.enabled("id:create-submit-btn")).toBe(false);
+
+  // Clear BYOK key while createEpisode is still in flight
+  await app.press("id:nav-tab-settings");
+  await app.waitFor("id:settings-byok-clear-btn");
+  await app.press("id:settings-byok-clear-btn");
+  await app.waitUntil(() =>
+    app.texts().some((line) => line.includes("未設定（サーバー管理枠を使用）")),
+  );
+
+  // Late response from the aborted BYOK create arrives -> MUST NOT contaminate activeGeneration, library, or polling!
+  resolveStaleCreate!({
+    status: 202,
+    body: makeEpisode({
+      id: "ep_stale_byok_f1",
+      title: "汚染してはいけない古い応答",
+      status: "queued",
+      audioUrl: null,
+      durationActualSec: null,
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 80));
+
+  await app.press("id:nav-tab-create");
+  await app.waitFor("id:view-create");
+  expect(app.shows("id:generation-progress-card")).toBe(false);
+  expect(app.enabled("id:create-submit-btn")).toBe(true);
+  expect(app.texts().some((line) => line.includes("汚染してはいけない古い応答"))).toBe(
+    false,
+  );
+
+  await app.press("id:nav-tab-library");
+  await app.waitFor("id:view-library");
+  expect(app.shows("id:episode-card-ep_stale_byok_f1")).toBe(false);
+  expect(staleCreatePolled).toBe(false);
 });

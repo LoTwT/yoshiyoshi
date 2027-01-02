@@ -60,6 +60,9 @@ pnpm install
 | `YOSHI_DAILY_GLOBAL_MINUTES` | `60` | 服务端全局单日生成分钟数熔断上限（单用户并发上限 `1`、全局并发上限 `2`，邀请码默认单日 `10` 分钟） |
 | `YOSHI_MAX_VOICES_PER_USER` | `5` | 自定义捏声音（Voice Design Studio）单用户自定义音色上限（正整数有界配置） |
 | `YOSHI_MAX_VOICES_GLOBAL` | `180` | 服务端全局自定义音色上限（硬上限 `<= 195`，保护 Google 项目级 `200` 自定义音色配额） |
+| `YOSHI_MAX_PRIVATE_EPISODES_PER_USER` | `20` | 单用户私有剧集保有上限（正整数 `1..500`，非法值启动即 Fail-Closed）；托管与 BYOK 剧集统一计数，达上限返回 `409 PRIVATE_EPISODE_LIMIT_EXCEEDED`，删除任意私有集后立即释放名额 |
+| `YOSHI_ALLOW_BYOK` | `false` | Opt-in 鉴权 BYOK（自带 Gemini API Key 内存透传）开关（`"true"|"1"` / `"false"|"0"`，非法值启动即 Fail-Closed）；默认关闭且 CORS 不放行 `X-Gemini-Api-Key`，携带该头返回 `403 BYOK_DISABLED`（绝不静默退回托管计费） |
+| `YOSHI_BYOK_CONCURRENCY` | `2` | 独立 BYOK 并发信号量上限（正整数 `1..8`，非法值启动即 Fail-Closed），与托管池严格隔离 |
 | `YOSHI_TRUST_PROXY` | `0` | 仅在受信任反向代理后设为 `1`/`true`，供鉴权失败 IP 滑动窗口限流（超限返回 `429`）优先 O(1) 提取 `X-Forwarded-For` 最右端合法 IP（无 `X-Forwarded-For` 时回退 `X-Real-IP` -> Socket IP） |
 | `YOSHI_CORS_ORIGINS` | 本地回环开发源 | 逗号分隔的允许跨域源（或 `*`） |
 | `YOSHI_DATA_DIR` / `YOSHI_DB_PATH` / `YOSHI_AMBIENT_DIR` / `YOSHI_TRIGGERS_DIR` | `<repo>/data` 下对应路径 | 运行期 SQLite、音频存储、环境音与触发音目录覆盖 |
@@ -74,6 +77,12 @@ pnpm install
   - `POST /api/episodes/:id/segments/:index/regenerate` 支持修改 `text`（`1..320` 字，仅允许 `ALLOWED_INLINE_TAGS`，剥离标签后需含有效可发音文字/数字）、`pan`（`[-0.85, +0.85]`）、`pauseAfterMs`（`[200, 6000]` 整数）或传 `{}` 仅用新 `seed` 重新演绎；按 `1` 分钟粒度在 `usage_ledger`（独立主键 `regen:<episodeId>:<uuid>`）原子预占日配额，仅重生成目标段并复用其余缓存 WAV 完整重合成与重压制；新主音频写入版本化键（`<episodeId>_v<updatedAtMs>.mp3`），再写入段缓存并在 SQLite `BEGIN IMMEDIATE` 事务内原子切换 `audio_key` / `script_json` / `duration_actual_sec` / `updated_at` 与配额提交；任何失败或取消均回滚原段 WAV、删除未引用新音频键并退额，保证原主 MP3 与原段 WAV 全程零破坏；成功后清除 `/mix` 缓存、清理旧 `audioKey` 并在签名 `audioUrl` / `mixUrl` 附加 `v=<updatedAtMs>` 修订参数。
   - 单集进程内编辑锁拒绝并发重生成（`409 EPISODE_REGENERATING`）；若重生成在途收到 `DELETE /api/episodes/:id`，会先中止并等待重生成排空后再删除记录与文件。
 - **自定义捏声音（Voice Design Studio）与配额补偿**：`POST /api/voices` 使用进程内原子预占槽位 + SQLite `BEGIN IMMEDIATE` 防止在 `25–35s` 上游耗时期间并发突破 `YOSHI_MAX_VOICES_PER_USER` / `YOSHI_MAX_VOICES_GLOBAL` 上限；`sample_audio` 经 `C2PA` 剥离并转码为紧凑 96kbps CBR MP3（`<= 20s` 含平滑淡出）存入 `voices/<id>/sample.mp3`，并通过 `voice_sample` HMAC 签名提供 Range 试听；若上游创建后本地转码或落库失败，自动 best-effort 调用 `DELETE /v1beta/voices/{id}` 回收远端配额。
+- **Opt-in 鉴权 BYOK、独立并发池与零落盘安全边界**：
+  - 仅在 `YOSHI_ALLOW_BYOK=true` 时允许通过 `X-Gemini-Api-Key` 请求头透传用户自带 Gemini API Key（CORS 仅此时在 `Access-Control-Allow-Headers` 放行该头，绝不写入 `Access-Control-Expose-Headers`）。
+  - **严禁匿名 BYOK**：未通过有效邀请码 Bearer（或回环开发鉴权）携带 `X-Gemini-Api-Key` 时立即返回 `401 BYOK_AUTH_REQUIRED`；非法格式（非 `16..256` 可见 ASCII）返回 `400 INVALID_BYOK_KEY` 且零回显。
+  - **跨项目音色约束**：自定义音色（`voice_...`）归属于托管密钥对应的 Google 项目，因此 `POST /api/voices` 携带 BYOK Key 返回 `400 BYOK_NOT_SUPPORTED_FOR_VOICE_DESIGN`，`POST /api/episodes` 与 `POST /api/episodes/:id/segments/:index/regenerate` 选用自定义音色且携带 BYOK Key 返回 `400 BYOK_PREBUILT_VOICES_ONLY`。
+  - **纯内存透传与队列隔离**：BYOK Key 仅存于瞬态内存并在任务结束/失败/取消/`shutdown()` 时立即清除，严禁写入 SQLite、日志或错误响应（所有上游错误路径擦除 `AIza...` 与当前请求 Key 字面值）；BYOK 跳过 `usage_ledger` 日配额与托管 `ProactiveTokenBucket` 20 RPM 令牌桶，使用独立 `YOSHI_BYOK_CONCURRENCY` 信号量（并施加单用户并发上限）与托管池严格隔离，同时统一受单用户私有剧集保有上限（`YOSHI_MAX_PRIVATE_EPISODES_PER_USER`）约束。
+  - **Google AI Studio 免费层数据提示**：若用户使用 Google AI Studio 免费层（Free Tier）API Key，输入文本可能被 Google 用于模型改进；对隐私敏感的用户应使用付费层（Paid Tier）Key。客户端在「設定」页 BYOK 卡片中以日语显式披露上述条款。
 
 ### 3.2 进程作用域加载 `~/.furifuri.env` 启动本地服务
 
@@ -154,7 +163,7 @@ GEMINI_API_KEY="..." pnpm seed:curated -- --live --force
 1. **顶层模块导入硬约束**：
    - 客户端业务代码必须**统一从顶层 `"nsh"` 导入** `{ AudioPlayer, Storage, openUrl, host, signal, computed, mount, View, Text }` 等核心 API（原生输入框 `<Input>` 来自 `"nsh/base"`）。
    - NSH 0.10.1 **不存在** `nsh/audio` 或 `nsh/storage` 子路径；仅测试文件 `*.test.tsx` 使用 `nsh/test`。
-   - `Storage` 仅持久化轻量偏好、邀请码 Bearer Token 与未登录访客的精选集收藏 ID（硬性守卫 `< 4 KiB`，不引入 BYOK，不存音频或台本）。
+   - `Storage` 仅持久化轻量偏好、邀请码 Bearer Token 与未登录访客的精选集收藏 ID（硬性守卫 `< 4 KiB`，不存音频或台本；当服务端启用 Opt-in BYOK 时，用户自带 Gemini API Key **仅存于内存 `signal`**，严禁写入 `Storage`、URL 参数或偏好对象，页面刷新、退出或切换/清除邀请码时立即清空）。
 2. **共享包零重依赖**：
    - `@yoshiyoshi/shared` 面向客户端主入口保持零第三方运行时依赖，避免大型校验库膨胀 QuickJS 字节码或触发原型链兼容问题；服务端专用库仅留在 `apps/server`。
 3. **薄 `web.host` 音频宿主桥与 `capabilities.host` 授权约定**：

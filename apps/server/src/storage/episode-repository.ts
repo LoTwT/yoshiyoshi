@@ -3,8 +3,10 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  DEFAULT_BYOK_CONCURRENCY,
   DEFAULT_DAILY_GLOBAL_MINUTES,
   DEFAULT_DAILY_USER_MINUTES,
+  DEFAULT_MAX_PRIVATE_EPISODES_PER_USER,
   DEFAULT_PLAYBACK_MODE,
   DEFAULT_QUOTA_TIMEZONE,
   DEFAULT_TRIGGER_INTENSITY,
@@ -134,7 +136,8 @@ export type ReserveSegmentRegenerationQuotaResult =
 export interface CommitRegeneratedEpisodeInput {
   readonly episodeId: string;
   readonly ownerId: string;
-  readonly ledgerId: string;
+  readonly ledgerId: string | null;
+  readonly inviteTokenId?: string | null;
   readonly previousAudioKey: string;
   readonly audioKey: string;
   readonly segments: readonly ScriptSegment[];
@@ -143,6 +146,22 @@ export interface CommitRegeneratedEpisodeInput {
   readonly shouldAbort?: () => boolean;
   readonly now?: Date;
 }
+
+export type VerifyByokSegmentRegenerationResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly status: 401 | 403 | 404 | 409 | 429;
+      readonly code:
+        | "INVITE_TOKEN_REVOKED"
+        | "EPISODE_NOT_FOUND"
+        | "CURATED_EPISODE_IMMUTABLE"
+        | "FORBIDDEN"
+        | "EPISODE_NOT_READY"
+        | "BYOK_USER_CONCURRENCY_LIMIT"
+        | "BYOK_CONCURRENCY_LIMIT";
+      readonly message: string;
+    };
 
 export type CommitRegeneratedEpisodeResult =
   | {
@@ -157,6 +176,7 @@ export type CommitRegeneratedEpisodeResult =
 
 export type QuotaReservationFailureCode =
   | "INVITE_TOKEN_REVOKED"
+  | "PRIVATE_EPISODE_LIMIT_EXCEEDED"
   | "USER_CONCURRENCY_LIMIT"
   | "GLOBAL_CONCURRENCY_LIMIT"
   | "DAILY_QUOTA_EXCEEDED"
@@ -171,6 +191,7 @@ export interface ReserveQuotaAndCreateEpisodeInput {
   readonly globalDailyLimitMinutes?: number;
   readonly userConcurrencyLimit?: number;
   readonly globalConcurrencyLimit?: number;
+  readonly maxPrivateEpisodesPerUser?: number;
   readonly now?: Date;
   readonly episode: {
     readonly id?: string;
@@ -194,8 +215,49 @@ export type ReserveQuotaAndCreateEpisodeResult =
     }
   | {
       readonly ok: false;
-      readonly status: 401 | 429;
+      readonly status: 401 | 409 | 429;
       readonly code: QuotaReservationFailureCode;
+      readonly message: string;
+    };
+
+export type ByokEpisodeCreationFailureCode =
+  | "INVITE_TOKEN_REVOKED"
+  | "PRIVATE_EPISODE_LIMIT_EXCEEDED"
+  | "BYOK_USER_CONCURRENCY_LIMIT"
+  | "BYOK_CONCURRENCY_LIMIT";
+
+export interface CreateByokEpisodeInput {
+  readonly ownerId: string;
+  readonly inviteTokenId?: string | null;
+  readonly maxPrivateEpisodesPerUser?: number;
+  readonly byokUserConcurrencyLimit?: number;
+  readonly byokConcurrencyLimit?: number;
+  /** In-flight in-process BYOK operations (e.g. segment regenerations) counted alongside active DB BYOK episodes. */
+  readonly extraUserByokActive?: number;
+  readonly extraGlobalByokActive?: number;
+  readonly now?: Date;
+  readonly episode: {
+    readonly id?: string;
+    readonly title?: string;
+    readonly presetId: PresetId;
+    readonly voice: AnyVoiceId;
+    readonly voiceDisplayName?: string | null;
+    readonly playbackMode?: PlaybackMode;
+    readonly triggerIntensity?: TriggerIntensity;
+    readonly customHint?: string;
+    readonly durationTargetMin: DurationTier;
+  };
+}
+
+export type CreateByokEpisodeResult =
+  | {
+      readonly ok: true;
+      readonly record: StoredEpisodeRecord;
+    }
+  | {
+      readonly ok: false;
+      readonly status: 401 | 409 | 429;
+      readonly code: ByokEpisodeCreationFailureCode;
       readonly message: string;
     };
 
@@ -983,22 +1045,174 @@ export class EpisodeRepository {
     });
   }
 
+  countPrivateEpisodesByOwner(ownerId: string): number {
+    const row = this.db
+      .prepare(
+        `
+        SELECT COUNT(*) AS cnt
+        FROM episodes
+        WHERE owner_id = ?
+          AND visibility = 'private'
+      `,
+      )
+      .get(ownerId) as { readonly cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  verifyByokSegmentRegenerationAccess(input: {
+    readonly episodeId: string;
+    readonly ownerId: string;
+    readonly inviteTokenId?: string | null;
+    readonly byokUserConcurrencyLimit?: number;
+    readonly byokConcurrencyLimit?: number;
+    readonly extraUserByokActive?: number;
+    readonly extraGlobalByokActive?: number;
+  }): VerifyByokSegmentRegenerationResult {
+    const byokUserConcurrencyLimit =
+      input.byokUserConcurrencyLimit ?? DEFAULT_USER_CONCURRENCY_LIMIT;
+    const byokConcurrencyLimit =
+      input.byokConcurrencyLimit ?? DEFAULT_BYOK_CONCURRENCY;
+    const extraUserByokActive = Math.max(0, input.extraUserByokActive ?? 0);
+    const extraGlobalByokActive = Math.max(0, input.extraGlobalByokActive ?? 0);
+
+    return this.runImmediateTransaction(() => {
+      if (input.inviteTokenId) {
+        const invRow = this.db
+          .prepare("SELECT disabled FROM invite_tokens WHERE id = ?")
+          .get(input.inviteTokenId) as { readonly disabled: number } | undefined;
+        if (!invRow || invRow.disabled !== 0) {
+          return {
+            ok: false,
+            status: 401,
+            code: "INVITE_TOKEN_REVOKED",
+            message: "Invite token is invalid or has been revoked",
+          } as const;
+        }
+      }
+
+      const existing = this.getEpisodeRecord(input.episodeId);
+      if (!existing) {
+        return {
+          ok: false,
+          status: 404,
+          code: "EPISODE_NOT_FOUND",
+          message: `Episode not found: ${input.episodeId}`,
+        } as const;
+      }
+      if (existing.visibility === "public_curated") {
+        return {
+          ok: false,
+          status: 403,
+          code: "CURATED_EPISODE_IMMUTABLE",
+          message: "Public curated episodes cannot be edited or regenerated",
+        } as const;
+      }
+      if (existing.ownerId !== input.ownerId) {
+        return {
+          ok: false,
+          status: 403,
+          code: "FORBIDDEN",
+          message: "You do not have permission to edit this private episode",
+        } as const;
+      }
+      if (existing.status !== "ready" || !existing.audioKey) {
+        return {
+          ok: false,
+          status: 409,
+          code: "EPISODE_NOT_READY",
+          message: `Episode is not ready for segment regeneration (status=${existing.status})`,
+        } as const;
+      }
+
+      const userByokActiveRow = this.db
+        .prepare(
+          `
+          SELECT COUNT(*) AS cnt
+          FROM episodes e
+          WHERE e.owner_id = ?
+            AND e.status NOT IN ('ready', 'failed')
+            AND NOT EXISTS (
+              SELECT 1
+              FROM usage_ledger u
+              WHERE u.episode_id = e.id
+            )
+        `,
+        )
+        .get(input.ownerId) as { readonly cnt?: number } | undefined;
+      if (
+        Number(userByokActiveRow?.cnt ?? 0) + extraUserByokActive >=
+        byokUserConcurrencyLimit
+      ) {
+        return {
+          ok: false,
+          status: 429,
+          code: "BYOK_USER_CONCURRENCY_LIMIT",
+          message: `You already have an active BYOK task in progress (per-user BYOK concurrency limit: ${byokUserConcurrencyLimit})`,
+        } as const;
+      }
+
+      const globalByokActiveRow = this.db
+        .prepare(
+          `
+          SELECT COUNT(*) AS cnt
+          FROM episodes e
+          WHERE e.status NOT IN ('ready', 'failed')
+            AND NOT EXISTS (
+              SELECT 1
+              FROM usage_ledger u
+              WHERE u.episode_id = e.id
+            )
+        `,
+        )
+        .get() as { readonly cnt?: number } | undefined;
+      if (
+        Number(globalByokActiveRow?.cnt ?? 0) + extraGlobalByokActive >=
+        byokConcurrencyLimit
+      ) {
+        return {
+          ok: false,
+          status: 429,
+          code: "BYOK_CONCURRENCY_LIMIT",
+          message: `BYOK generation pool is busy (concurrency limit: ${byokConcurrencyLimit})`,
+        } as const;
+      }
+
+      return { ok: true } as const;
+    });
+  }
+
   commitRegeneratedEpisode(
     input: CommitRegeneratedEpisodeInput,
   ): CommitRegeneratedEpisodeResult {
     const fallbackNowMs = (input.now ?? new Date()).getTime();
     return this.runImmediateTransaction(() => {
+      const refundLedgerIfPresent = (): void => {
+        if (input.ledgerId !== null) {
+          this.db
+            .prepare(
+              `
+              UPDATE usage_ledger
+              SET status = 'refunded'
+              WHERE id = ? AND status = 'reserved'
+            `,
+            )
+            .run(input.ledgerId);
+        }
+      };
+
       if (input.shouldAbort?.()) {
-        this.db
-          .prepare(
-            `
-            UPDATE usage_ledger
-            SET status = 'refunded'
-            WHERE id = ? AND status = 'reserved'
-          `,
-          )
-          .run(input.ledgerId);
+        refundLedgerIfPresent();
         return { ok: false, reason: "ABORTED" } as const;
+      }
+
+      if (input.inviteTokenId) {
+        const invRow = this.db
+          .prepare("SELECT disabled FROM invite_tokens WHERE id = ?")
+          .get(input.inviteTokenId) as { readonly disabled: number } | undefined;
+        if (!invRow || invRow.disabled !== 0) {
+          refundLedgerIfPresent();
+          return { ok: false, reason: "ABORTED" } as const;
+        }
       }
 
       const existing = this.getEpisodeRecord(input.episodeId);
@@ -1008,28 +1222,12 @@ export class EpisodeRepository {
         existing.ownerId !== input.ownerId ||
         existing.status !== "ready"
       ) {
-        this.db
-          .prepare(
-            `
-            UPDATE usage_ledger
-            SET status = 'refunded'
-            WHERE id = ? AND status = 'reserved'
-          `,
-          )
-          .run(input.ledgerId);
+        refundLedgerIfPresent();
         return { ok: false, reason: "NOT_FOUND" } as const;
       }
 
       if (existing.audioKey !== input.previousAudioKey) {
-        this.db
-          .prepare(
-            `
-            UPDATE usage_ledger
-            SET status = 'refunded'
-            WHERE id = ? AND status = 'reserved'
-          `,
-          )
-          .run(input.ledgerId);
+        refundLedgerIfPresent();
         return { ok: false, reason: "CONFLICT" } as const;
       }
 
@@ -1064,15 +1262,17 @@ export class EpisodeRepository {
           input.previousAudioKey,
         );
 
-      this.db
-        .prepare(
-          `
-          UPDATE usage_ledger
-          SET status = 'committed'
-          WHERE id = ? AND status = 'reserved'
-        `,
-        )
-        .run(input.ledgerId);
+      if (input.ledgerId !== null) {
+        this.db
+          .prepare(
+            `
+            UPDATE usage_ledger
+            SET status = 'committed'
+            WHERE id = ? AND status = 'reserved'
+          `,
+          )
+          .run(input.ledgerId);
+      }
 
       const updated = this.getEpisodeRecord(input.episodeId);
       if (!updated) {
@@ -1092,10 +1292,11 @@ export class EpisodeRepository {
   /**
    * Single `BEGIN IMMEDIATE` transaction atomically enforcing:
    * 1. Active invite token status (if authenticated via invite token);
-   * 2. Per-user active generation concurrency limit (default 1);
-   * 3. Global active generation concurrency limit (default 2);
-   * 4. Per-user daily minutes quota (from `invite_tokens.daily_minutes_limit`, default 10);
-   * 5. Global daily minutes circuit breaker (`YOSHI_DAILY_GLOBAL_MINUTES`, default 60);
+   * 2. Per-user private episode retention ceiling (`YOSHI_MAX_PRIVATE_EPISODES_PER_USER`, default 20);
+   * 3. Per-user active hosted generation concurrency limit (default 1, isolated from BYOK);
+   * 4. Global active hosted generation concurrency limit (default 2, isolated from BYOK);
+   * 5. Per-user daily minutes quota (from `invite_tokens.daily_minutes_limit`, default 10);
+   * 6. Global daily minutes circuit breaker (`YOSHI_DAILY_GLOBAL_MINUTES`, default 60);
    * and atomically writing `episodes` (`owner_id`, `visibility='private'`, `expires_at=now+7d`)
    * plus `usage_ledger` (`status='reserved'`).
    */
@@ -1107,6 +1308,8 @@ export class EpisodeRepository {
       input.userConcurrencyLimit ?? DEFAULT_USER_CONCURRENCY_LIMIT;
     const globalConcurrencyLimit =
       input.globalConcurrencyLimit ?? DEFAULT_GLOBAL_CONCURRENCY_LIMIT;
+    const maxPrivateEpisodesPerUser =
+      input.maxPrivateEpisodesPerUser ?? DEFAULT_MAX_PRIVATE_EPISODES_PER_USER;
     const globalDailyLimitMinutes =
       input.globalDailyLimitMinutes ?? DEFAULT_DAILY_GLOBAL_MINUTES;
     const timezone = input.timezone ?? DEFAULT_QUOTA_TIMEZONE;
@@ -1134,13 +1337,29 @@ export class EpisodeRepository {
         userDailyLimit = invRow.daily_minutes_limit;
       }
 
+      const privateCount = this.countPrivateEpisodesByOwner(input.ownerId);
+      if (privateCount >= maxPrivateEpisodesPerUser) {
+        return {
+          ok: false,
+          status: 409,
+          code: "PRIVATE_EPISODE_LIMIT_EXCEEDED",
+          message: `Private episode limit reached (${privateCount}/${maxPrivateEpisodesPerUser}); delete an existing private episode to create a new one`,
+        } as const;
+      }
+
       const userActiveRow = this.db
         .prepare(
           `
           SELECT COUNT(*) AS cnt
-          FROM episodes
-          WHERE owner_id = ?
-            AND status NOT IN ('ready', 'failed')
+          FROM episodes e
+          WHERE e.owner_id = ?
+            AND e.status NOT IN ('ready', 'failed')
+            AND EXISTS (
+              SELECT 1
+              FROM usage_ledger u
+              WHERE u.episode_id = e.id
+                AND u.status = 'reserved'
+            )
         `,
         )
         .get(input.ownerId) as { readonly cnt?: number } | undefined;
@@ -1157,8 +1376,14 @@ export class EpisodeRepository {
         .prepare(
           `
           SELECT COUNT(*) AS cnt
-          FROM episodes
-          WHERE status NOT IN ('ready', 'failed')
+          FROM episodes e
+          WHERE e.status NOT IN ('ready', 'failed')
+            AND EXISTS (
+              SELECT 1
+              FROM usage_ledger u
+              WHERE u.episode_id = e.id
+                AND u.status = 'reserved'
+            )
         `,
         )
         .get() as { readonly cnt?: number } | undefined;
@@ -1315,6 +1540,171 @@ export class EpisodeRepository {
           usedMinutes: nextUsed,
           remainingMinutes: Math.max(0, userDailyLimit - nextUsed),
         },
+      } as const;
+    });
+  }
+
+  /**
+   * Single `BEGIN IMMEDIATE` transaction for authenticated BYOK episode creation:
+   * - Skips hosted `usage_ledger` daily minutes quota and global fuse;
+   * - Enforces active invite token status, per-user private episode retention cap,
+   *   and isolated BYOK per-user / global active concurrency limits;
+   * - Never writes any API key to SQLite.
+   */
+  createByokEpisode(input: CreateByokEpisodeInput): CreateByokEpisodeResult {
+    const now = input.now ?? new Date();
+    const maxPrivateEpisodesPerUser =
+      input.maxPrivateEpisodesPerUser ?? DEFAULT_MAX_PRIVATE_EPISODES_PER_USER;
+    const byokUserConcurrencyLimit =
+      input.byokUserConcurrencyLimit ?? DEFAULT_USER_CONCURRENCY_LIMIT;
+    const byokConcurrencyLimit =
+      input.byokConcurrencyLimit ?? DEFAULT_BYOK_CONCURRENCY;
+    const extraUserByokActive = Math.max(0, input.extraUserByokActive ?? 0);
+    const extraGlobalByokActive = Math.max(0, input.extraGlobalByokActive ?? 0);
+
+    return this.runImmediateTransaction(() => {
+      if (input.inviteTokenId) {
+        const invRow = this.db
+          .prepare("SELECT disabled FROM invite_tokens WHERE id = ?")
+          .get(input.inviteTokenId) as { readonly disabled: number } | undefined;
+        if (!invRow || invRow.disabled !== 0) {
+          return {
+            ok: false,
+            status: 401,
+            code: "INVITE_TOKEN_REVOKED",
+            message: "Invite token is invalid or has been revoked",
+          } as const;
+        }
+      }
+
+      const privateCount = this.countPrivateEpisodesByOwner(input.ownerId);
+      if (privateCount >= maxPrivateEpisodesPerUser) {
+        return {
+          ok: false,
+          status: 409,
+          code: "PRIVATE_EPISODE_LIMIT_EXCEEDED",
+          message: `Private episode limit reached (${privateCount}/${maxPrivateEpisodesPerUser}); delete an existing private episode to create a new one`,
+        } as const;
+      }
+
+      const userByokActiveRow = this.db
+        .prepare(
+          `
+          SELECT COUNT(*) AS cnt
+          FROM episodes e
+          WHERE e.owner_id = ?
+            AND e.status NOT IN ('ready', 'failed')
+            AND NOT EXISTS (
+              SELECT 1
+              FROM usage_ledger u
+              WHERE u.episode_id = e.id
+            )
+        `,
+        )
+        .get(input.ownerId) as { readonly cnt?: number } | undefined;
+      if (
+        Number(userByokActiveRow?.cnt ?? 0) + extraUserByokActive >=
+        byokUserConcurrencyLimit
+      ) {
+        return {
+          ok: false,
+          status: 429,
+          code: "BYOK_USER_CONCURRENCY_LIMIT",
+          message: `You already have a BYOK task in progress (per-user BYOK concurrency limit: ${byokUserConcurrencyLimit})`,
+        } as const;
+      }
+
+      const globalByokActiveRow = this.db
+        .prepare(
+          `
+          SELECT COUNT(*) AS cnt
+          FROM episodes e
+          WHERE e.status NOT IN ('ready', 'failed')
+            AND NOT EXISTS (
+              SELECT 1
+              FROM usage_ledger u
+              WHERE u.episode_id = e.id
+            )
+        `,
+        )
+        .get() as { readonly cnt?: number } | undefined;
+      if (
+        Number(globalByokActiveRow?.cnt ?? 0) + extraGlobalByokActive >=
+        byokConcurrencyLimit
+      ) {
+        return {
+          ok: false,
+          status: 429,
+          code: "BYOK_CONCURRENCY_LIMIT",
+          message: `BYOK generation pool is busy (concurrency limit: ${byokConcurrencyLimit})`,
+        } as const;
+      }
+
+      const episodeId = input.episode.id ?? generateEpisodeId();
+      const preset = PRESET_MAP[input.episode.presetId];
+      const title = input.episode.title?.trim() || preset.titleJa;
+      const playbackMode: PlaybackMode =
+        input.episode.playbackMode ?? DEFAULT_PLAYBACK_MODE;
+      const triggerIntensity: TriggerIntensity =
+        input.episode.triggerIntensity ?? DEFAULT_TRIGGER_INTENSITY;
+      const customHint = input.episode.customHint?.trim() || null;
+      const voiceDisplayName = input.episode.voiceDisplayName?.trim() || null;
+      const createdAtIso = now.toISOString();
+      const expiresAtIso = new Date(
+        now.getTime() + PRIVATE_EPISODE_TTL_DAYS * 86_400_000,
+      ).toISOString();
+
+      this.db
+        .prepare(
+          `
+          INSERT INTO episodes (
+            id,
+            owner_id,
+            visibility,
+            title,
+            title_customized,
+            preset_id,
+            voice,
+            voice_display_name,
+            playback_mode,
+            trigger_intensity,
+            custom_hint,
+            duration_target_min,
+            duration_actual_sec,
+            script_json,
+            audio_key,
+            status,
+            progress_done,
+            progress_total,
+            error_code,
+            created_at,
+            expires_at
+          ) VALUES (?, ?, 'private', ?, 0, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'queued', 0, 0, NULL, ?, ?)
+        `,
+        )
+        .run(
+          episodeId,
+          input.ownerId,
+          title,
+          input.episode.presetId,
+          input.episode.voice,
+          voiceDisplayName,
+          playbackMode,
+          triggerIntensity,
+          customHint,
+          input.episode.durationTargetMin,
+          createdAtIso,
+          expiresAtIso,
+        );
+
+      const record = this.getEpisodeRecord(episodeId);
+      if (!record) {
+        throw new Error(`Failed to read back BYOK episode ${episodeId}`);
+      }
+
+      return {
+        ok: true,
+        record,
       } as const;
     });
   }
