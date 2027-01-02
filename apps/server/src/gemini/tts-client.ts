@@ -58,11 +58,13 @@ export function deriveEpisodeTtsSeed(
   episodeId: string,
   voice: AnyVoiceId,
   qaRetryAttempt = 0,
+  seedSalt?: string,
 ): number {
+  const baseKey = seedSalt
+    ? `${episodeId}:${voice}:${seedSalt}`
+    : `${episodeId}:${voice}`;
   const key =
-    qaRetryAttempt > 0
-      ? `${episodeId}:${voice}:qa_retry_${qaRetryAttempt}`
-      : `${episodeId}:${voice}`;
+    qaRetryAttempt > 0 ? `${baseKey}:qa_retry_${qaRetryAttempt}` : baseKey;
   const bytes = Buffer.from(key, "utf8");
   let hash = 0x811c9dc5;
   for (let i = 0; i < bytes.byteLength; i += 1) {
@@ -261,6 +263,8 @@ export interface SynthesizeSegmentInput {
   readonly text: string;
   readonly voice: AnyVoiceId;
   readonly style: string;
+  /** Optional per-regeneration salt so re-synthesizing a segment samples a fresh seed. */
+  readonly seedSalt?: string;
   readonly signal?: AbortSignal;
 }
 
@@ -345,6 +349,7 @@ export class GeminiTtsClient {
         input.episodeId,
         input.voice,
         qaAttempt,
+        input.seedSalt,
       );
       const requestBody = isDesignedVoiceId(input.voice)
         ? buildCustomVoiceTtsRequestBody({

@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -94,8 +94,61 @@ export interface StoredEpisodeRecord {
   readonly progressTotal: number;
   readonly errorCode: string | null;
   readonly createdAt: string;
+  readonly updatedAt: string;
   readonly expiresAt: string | null;
 }
+
+export type SegmentRegenerationReservationFailureCode =
+  | "INVITE_TOKEN_REVOKED"
+  | "EPISODE_NOT_FOUND"
+  | "CURATED_EPISODE_IMMUTABLE"
+  | "FORBIDDEN"
+  | "EPISODE_NOT_READY"
+  | "DAILY_QUOTA_EXCEEDED"
+  | "GLOBAL_DAILY_QUOTA_EXCEEDED";
+
+export interface ReserveSegmentRegenerationQuotaInput {
+  readonly episodeId: string;
+  readonly ownerId: string;
+  readonly inviteTokenId?: string | null;
+  readonly dayBucket: string;
+  readonly timezone?: string;
+  readonly userDailyLimitMinutes?: number;
+  readonly globalDailyLimitMinutes?: number;
+  readonly now?: Date;
+}
+
+export type ReserveSegmentRegenerationQuotaResult =
+  | {
+      readonly ok: true;
+      readonly ledgerId: string;
+      readonly quota: QuotaSnapshot;
+    }
+  | {
+      readonly ok: false;
+      readonly status: 401 | 403 | 404 | 409 | 429;
+      readonly code: SegmentRegenerationReservationFailureCode;
+      readonly message: string;
+    };
+
+export interface CommitRegeneratedEpisodeInput {
+  readonly episodeId: string;
+  readonly ownerId: string;
+  readonly ledgerId: string;
+  readonly segments: readonly ScriptSegment[];
+  readonly durationActualSec: number;
+  readonly now?: Date;
+}
+
+export type CommitRegeneratedEpisodeResult =
+  | {
+      readonly ok: true;
+      readonly record: StoredEpisodeRecord;
+      readonly audioVersion: string;
+    }
+  | {
+      readonly ok: false;
+    };
 
 export type QuotaReservationFailureCode =
   | "INVITE_TOKEN_REVOKED"
@@ -192,6 +245,7 @@ interface RawEpisodeRow {
   readonly progress_total: number;
   readonly error_code: string | null;
   readonly created_at: string;
+  readonly updated_at?: string | null;
   readonly expires_at: string | null;
   readonly is_favorite?: number;
 }
@@ -232,6 +286,10 @@ export function generateUsageLedgerId(): string {
   const ts = Date.now().toString(36);
   const rand = randomBytes(6).toString("hex");
   return `led_${ts}_${rand}`;
+}
+
+export function generateRegenerationLedgerId(episodeId: string): string {
+  return `regen:${episodeId}:${randomUUID()}`;
 }
 
 /**
@@ -342,6 +400,7 @@ export class EpisodeRepository {
         progress_total INTEGER NOT NULL DEFAULT 0,
         error_code TEXT,
         created_at TEXT NOT NULL,
+        updated_at TEXT,
         expires_at TEXT
       );
     `);
@@ -379,6 +438,9 @@ export class EpisodeRepository {
       this.db.exec(
         "ALTER TABLE episodes ADD COLUMN voice_display_name TEXT;",
       );
+    }
+    if (!existingColumns.has("updated_at")) {
+      this.db.exec("ALTER TABLE episodes ADD COLUMN updated_at TEXT;");
     }
 
     this.db.exec(`
@@ -706,9 +768,30 @@ export class EpisodeRepository {
     const row = this.db
       .prepare("SELECT * FROM usage_ledger WHERE episode_id = ?")
       .get(episodeId) as unknown as RawUsageLedgerRow | undefined;
-    if (!row) {
-      return null;
-    }
+    return row ? this.mapUsageLedgerRow(row) : null;
+  }
+
+  getUsageLedgerById(id: string): UsageLedgerRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM usage_ledger WHERE id = ?")
+      .get(id) as unknown as RawUsageLedgerRow | undefined;
+    return row ? this.mapUsageLedgerRow(row) : null;
+  }
+
+  listUsageLedgerForEpisode(episodeId: string): UsageLedgerRecord[] {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT * FROM usage_ledger
+        WHERE episode_id = ? OR episode_id LIKE ?
+        ORDER BY created_at ASC, rowid ASC
+      `,
+      )
+      .all(episodeId, `regen:${episodeId}:%`) as unknown as RawUsageLedgerRow[];
+    return rows.map((row) => this.mapUsageLedgerRow(row));
+  }
+
+  private mapUsageLedgerRow(row: RawUsageLedgerRow): UsageLedgerRecord {
     const status: UsageLedgerStatus =
       row.status === "committed" || row.status === "refunded"
         ? row.status
@@ -722,6 +805,249 @@ export class EpisodeRepository {
       status,
       createdAt: row.created_at,
     };
+  }
+
+  /**
+   * Single `BEGIN IMMEDIATE` transaction atomically reserving 1 minute of quota
+   * for single-segment regeneration under a unique ledger key `regen:<episodeId>:<uuid>`.
+   */
+  reserveSegmentRegenerationQuota(
+    input: ReserveSegmentRegenerationQuotaInput,
+  ): ReserveSegmentRegenerationQuotaResult {
+    const now = input.now ?? new Date();
+    const globalDailyLimitMinutes =
+      input.globalDailyLimitMinutes ?? DEFAULT_DAILY_GLOBAL_MINUTES;
+    const timezone = input.timezone ?? DEFAULT_QUOTA_TIMEZONE;
+
+    return this.runImmediateTransaction(() => {
+      let userDailyLimit =
+        input.userDailyLimitMinutes ?? DEFAULT_DAILY_USER_MINUTES;
+
+      if (input.inviteTokenId) {
+        const invRow = this.db
+          .prepare(
+            "SELECT daily_minutes_limit, disabled FROM invite_tokens WHERE id = ?",
+          )
+          .get(input.inviteTokenId) as
+          | { readonly daily_minutes_limit: number; readonly disabled: number }
+          | undefined;
+        if (!invRow || invRow.disabled !== 0) {
+          return {
+            ok: false,
+            status: 401,
+            code: "INVITE_TOKEN_REVOKED",
+            message: "Invite token is invalid or has been revoked",
+          } as const;
+        }
+        userDailyLimit = invRow.daily_minutes_limit;
+      }
+
+      const existing = this.getEpisodeRecord(input.episodeId);
+      if (!existing) {
+        return {
+          ok: false,
+          status: 404,
+          code: "EPISODE_NOT_FOUND",
+          message: `Episode not found: ${input.episodeId}`,
+        } as const;
+      }
+      if (existing.visibility === "public_curated") {
+        return {
+          ok: false,
+          status: 403,
+          code: "CURATED_EPISODE_IMMUTABLE",
+          message: "Public curated episodes cannot be edited or regenerated",
+        } as const;
+      }
+      if (existing.ownerId !== input.ownerId) {
+        return {
+          ok: false,
+          status: 403,
+          code: "FORBIDDEN",
+          message: "You do not have permission to edit this private episode",
+        } as const;
+      }
+      if (existing.status !== "ready" || !existing.audioKey) {
+        return {
+          ok: false,
+          status: 409,
+          code: "EPISODE_NOT_READY",
+          message: `Episode is not ready for segment regeneration (status=${existing.status})`,
+        } as const;
+      }
+
+      const minutesToCharge = 1;
+
+      const userUsedRow = this.db
+        .prepare(
+          `
+          SELECT COALESCE(SUM(minutes_charged), 0) AS used
+          FROM usage_ledger
+          WHERE owner_id = ?
+            AND day_bucket = ?
+            AND status IN ('reserved', 'committed')
+        `,
+        )
+        .get(input.ownerId, input.dayBucket) as
+        | { readonly used?: number }
+        | undefined;
+      const userUsed = Number(userUsedRow?.used ?? 0);
+      if (userUsed + minutesToCharge > userDailyLimit) {
+        const remaining = Math.max(0, userDailyLimit - userUsed);
+        return {
+          ok: false,
+          status: 429,
+          code: "DAILY_QUOTA_EXCEEDED",
+          message: `Daily quota exceeded for ${input.dayBucket}: requested ${minutesToCharge} min, remaining ${remaining}/${userDailyLimit} min`,
+        } as const;
+      }
+
+      const globalUsedRow = this.db
+        .prepare(
+          `
+          SELECT COALESCE(SUM(minutes_charged), 0) AS used
+          FROM usage_ledger
+          WHERE day_bucket = ?
+            AND status IN ('reserved', 'committed')
+        `,
+        )
+        .get(input.dayBucket) as { readonly used?: number } | undefined;
+      const globalUsed = Number(globalUsedRow?.used ?? 0);
+      if (globalUsed + minutesToCharge > globalDailyLimitMinutes) {
+        return {
+          ok: false,
+          status: 429,
+          code: "GLOBAL_DAILY_QUOTA_EXCEEDED",
+          message: `Server daily generation budget reached for ${input.dayBucket} (limit: ${globalDailyLimitMinutes} min)`,
+        } as const;
+      }
+
+      const ledgerId = generateRegenerationLedgerId(input.episodeId);
+      const createdAtIso = now.toISOString();
+
+      this.db
+        .prepare(
+          `
+          INSERT INTO usage_ledger (
+            id,
+            owner_id,
+            day_bucket,
+            minutes_charged,
+            episode_id,
+            status,
+            created_at
+          ) VALUES (?, ?, ?, ?, ?, 'reserved', ?)
+        `,
+        )
+        .run(
+          ledgerId,
+          input.ownerId,
+          input.dayBucket,
+          minutesToCharge,
+          ledgerId,
+          createdAtIso,
+        );
+
+      const nextUsed = userUsed + minutesToCharge;
+      return {
+        ok: true,
+        ledgerId,
+        quota: {
+          dayBucket: input.dayBucket,
+          timezone,
+          dailyLimitMinutes: userDailyLimit,
+          usedMinutes: nextUsed,
+          remainingMinutes: Math.max(0, userDailyLimit - nextUsed),
+        },
+      } as const;
+    });
+  }
+
+  refundUsageLedgerById(ledgerId: string): boolean {
+    return this.runImmediateTransaction(() => {
+      const res = this.db
+        .prepare(
+          `
+          UPDATE usage_ledger
+          SET status = 'refunded'
+          WHERE id = ? AND status = 'reserved'
+        `,
+        )
+        .run(ledgerId);
+      return Number(res.changes) > 0;
+    });
+  }
+
+  commitRegeneratedEpisode(
+    input: CommitRegeneratedEpisodeInput,
+  ): CommitRegeneratedEpisodeResult {
+    const nowMs = (input.now ?? new Date()).getTime();
+    return this.runImmediateTransaction(() => {
+      const existing = this.getEpisodeRecord(input.episodeId);
+      if (
+        !existing ||
+        existing.visibility !== "private" ||
+        existing.ownerId !== input.ownerId ||
+        existing.status !== "ready"
+      ) {
+        this.db
+          .prepare(
+            `
+            UPDATE usage_ledger
+            SET status = 'refunded'
+            WHERE id = ? AND status = 'reserved'
+          `,
+          )
+          .run(input.ledgerId);
+        return { ok: false } as const;
+      }
+
+      const prevUpdatedMs = Date.parse(existing.updatedAt);
+      const nextUpdatedMs = Number.isFinite(prevUpdatedMs)
+        ? Math.max(nowMs, prevUpdatedMs + 1)
+        : nowMs;
+      const nextUpdatedIso = new Date(nextUpdatedMs).toISOString();
+
+      this.db
+        .prepare(
+          `
+          UPDATE episodes
+          SET script_json = ?,
+              duration_actual_sec = ?,
+              updated_at = ?
+          WHERE id = ? AND status = 'ready'
+        `,
+        )
+        .run(
+          JSON.stringify(input.segments),
+          Number(input.durationActualSec.toFixed(2)),
+          nextUpdatedIso,
+          input.episodeId,
+        );
+
+      this.db
+        .prepare(
+          `
+          UPDATE usage_ledger
+          SET status = 'committed'
+          WHERE id = ? AND status = 'reserved'
+        `,
+        )
+        .run(input.ledgerId);
+
+      const updated = this.getEpisodeRecord(input.episodeId);
+      if (!updated) {
+        throw new Error(
+          `Failed to read back regenerated episode ${input.episodeId}`,
+        );
+      }
+
+      return {
+        ok: true,
+        record: updated,
+        audioVersion: String(nextUpdatedMs),
+      } as const;
+    });
   }
 
   /**
@@ -1555,11 +1881,15 @@ export class EpisodeRepository {
     options?: {
       readonly isFavorite?: boolean;
       readonly audioUrlOverride?: string | null;
+      readonly canRegenerateSegments?: boolean;
     },
   ): EpisodeDetail {
     return {
       ...this.toEpisodeSummary(record, options),
       segments: record.segments,
+      ...(options?.canRegenerateSegments !== undefined
+        ? { canRegenerateSegments: options.canRegenerateSegments }
+        : {}),
     };
   }
 
@@ -1613,6 +1943,10 @@ export class EpisodeRepository {
       progressTotal: row.progress_total,
       errorCode: row.error_code,
       createdAt: row.created_at,
+      updatedAt:
+        typeof row.updated_at === "string" && row.updated_at.trim().length > 0
+          ? row.updated_at
+          : row.created_at,
       expiresAt: row.expires_at,
     };
   }

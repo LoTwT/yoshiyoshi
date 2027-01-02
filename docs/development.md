@@ -32,13 +32,13 @@ pnpm install
 
 | 路径 | 包名 / 角色 | 说明 |
 |---|---|---|
-| `packages/shared` | `@yoshiyoshi/shared` | 零运行时第三方依赖的共享契约：4 款日语预设（含服务端锁定 `style` 与停顿边界）、4 款首发音色、底噪与离散 `gainStep` 枚举、鉴权/配额/混音签名 API 类型及面向 QuickJS 客户端的轻量运行时判别函数 |
+| `packages/shared` | `@yoshiyoshi/shared` | 零运行时第三方依赖的共享契约：6 款日语预设（含 2 款角色扮演预设 `rainy_cafe_roleplay` / `sleep_clinic_roleplay`、服务端锁定 `style` 与停顿边界）、4 款首发音色、底噪与离散 `gainStep` 枚举、允许行内标签白名单（`ALLOWED_INLINE_TAGS`）、单段重生成契约、鉴权/配额/混音签名 API 类型及面向 QuickJS 客户端的轻量运行时判别函数 |
 | `apps/app` | `@yoshiyoshi/app` | `nsh 0.10.1` 纯 TSX 客户端（macOS / Web / Android），含库（精选/我的/收藏）、哄睡工坊、沉浸播放器与设置页，统一从顶层 `"nsh"` 导入 API |
 | `apps/server` | `@yoshiyoshi/server` | 基于 Hono + Node 26 + `node:sqlite` 的服务端（含 `src/cli/invite.ts` 邀请码管理 CLI），默认仅绑定 `127.0.0.1:8787` |
 | `assets/ambient` | 资产规范 | 环境音底噪母带技术规范与 CC0 1.0 实录素材许可登记（见 `assets/ambient/LICENSES.md`） |
 | `assets/triggers` | 资产规范 | 双耳触发音（Triggers）单声道 24kHz WAV 技术规范与 CC0 1.0 实录素材许可登记（见 `assets/triggers/LICENSES.md`） |
 | `scripts/` | 开发与运维脚本 | 兼容 macOS `/bin/bash` 3.2 的本地服务端启动脚本、确定性测试底噪/触发音生成脚本、幂等日语精选库 Seed（`scripts/seed-curated.ts`）及跨端生产打包脚本（`scripts/package-app.sh`） |
-| `data/` | 本地运行数据 | 已加入 `.gitignore`；存放本地底噪 `data/ambient/`、触发音 `data/triggers/`、SQLite 数据库（`episodes` / `invite_tokens` / `usage_ledger` / `favorites` / `custom_voices`）、主音频、自定义音色试听 MP3（`voices/<id>/sample.mp3`）与混音 LRU 缓存，严禁提交进 Git |
+| `data/` | 本地运行数据 | 已加入 `.gitignore`；存放本地底噪 `data/ambient/`、触发音 `data/triggers/`、SQLite 数据库（`episodes` / `invite_tokens` / `usage_ledger` / `favorites` / `custom_voices`）、主音频、分段纯净 24kHz 单声道 WAV 缓存（`data/segments/<episodeId>/seg-000.wav`…）、自定义音色试听 MP3（`voices/<id>/sample.mp3`）与混音 LRU 缓存，严禁提交进 Git |
 
 ---
 
@@ -67,7 +67,12 @@ pnpm install
 | `YOSHI_AUDIO_STORE` | `local` | 主音频存储后端：`local`（本地磁盘）或 `r2`（Cloudflare R2 AWS SigV4 预签名 `302` 重定向，需配套 `R2_BUCKET`、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY` 及 `R2_ENDPOINT`/`R2_ACCOUNT_ID`，详见 [./release.md](./release.md)） |
 
 - **配额账本与不吞配额保证**：`POST /api/episodes` 在单次 SQLite `BEGIN IMMEDIATE` 事务内原子校验并发与日配额并写入 `usage_ledger (status='reserved')`；任务完成（`ready`）转为 `committed`（删除已生成剧集不会退还当日已消耗配额）；任务失败、安全拦截、优雅停机 `shutdown()` 或启动僵尸自愈（统一标记 `SERVER_RESTARTED`）均原子更新为 `refunded`。
-- **7 天私有集 TTL 与收藏豁免**：私有剧集默认 `expires_at = created_at + 7d`。后台定期清理任务 `cleanupExpiredPrivateEpisodes()` 仅清理过期且**未被所属 `owner_id` 在 `favorites` 表中收藏**的终态私有集（同步删除 SQLite 记录与 `script_json`、音频文件及混音缓存），被主人收藏的私有集与 `public_curated` 精选集永久保留。
+- **7 天私有集 TTL 与收藏豁免**：私有剧集默认 `expires_at = created_at + 7d`。后台定期清理任务 `cleanupExpiredPrivateEpisodes()` 仅清理过期且**未被所属 `owner_id` 在 `favorites` 表中收藏**的终态私有集（同步删除 SQLite 记录与 `script_json`、音频文件、`segments/<episodeId>/` 分段缓存及混音缓存），被主人收藏的私有集与 `public_curated` 精选集永久保留。
+- **分段 WAV 缓存与单段重生成（`POST /api/episodes/:id/segments/:index/regenerate`）**：
+  - 剧集生成通过单段质检后会将纯净 24kHz 单声道 WAV 原子落盘至 `data/segments/<episodeId>/seg-000.wav`…；生成失败、`DELETE /api/episodes/:id` 或 7 天 TTL 清理均会同步清理对应目录，避免孤儿文件。
+  - 私有 `ready` 剧集在所有者名下且磁盘存在全部段落 WAV 时，`GET /api/episodes/:id` 返回 `canRegenerateSegments: true`（`public_curated` 与无缓存旧剧集返回 `false`）。
+  - `POST /api/episodes/:id/segments/:index/regenerate` 支持修改 `text`（`1..320` 字，仅允许 `ALLOWED_INLINE_TAGS`）、`pan`（`[-0.85, +0.85]`）、`pauseAfterMs`（`[200, 6000]` 整数）或传 `{}` 仅用新 `seed` 重新演绎；按 `1` 分钟粒度在 `usage_ledger`（独立主键 `regen:<episodeId>:<uuid>`）原子预占日配额，仅重生成目标段并复用其余缓存 WAV 完整重合成与重压制；任何失败/取消均自动退额且不破坏原段 WAV 与原主 MP3；成功后清除 `/mix` 缓存并在签名 `audioUrl` / `mixUrl` 附加 `v=<updatedAtMs>` 修订参数。
+  - 单集进程内编辑锁拒绝并发重生成（`409 EPISODE_REGENERATING`）；若重生成在途收到 `DELETE /api/episodes/:id`，会先中止并等待重生成排空后再删除记录与文件。
 - **自定义捏声音（Voice Design Studio）与配额补偿**：`POST /api/voices` 使用进程内原子预占槽位 + SQLite `BEGIN IMMEDIATE` 防止在 `25–35s` 上游耗时期间并发突破 `YOSHI_MAX_VOICES_PER_USER` / `YOSHI_MAX_VOICES_GLOBAL` 上限；`sample_audio` 经 `C2PA` 剥离并转码为紧凑 96kbps CBR MP3（`<= 20s` 含平滑淡出）存入 `voices/<id>/sample.mp3`，并通过 `voice_sample` HMAC 签名提供 Range 试听；若上游创建后本地转码或落库失败，自动 best-effort 调用 `DELETE /v1beta/voices/{id}` 回收远端配额。
 
 ### 3.2 进程作用域加载 `~/.furifuri.env` 启动本地服务

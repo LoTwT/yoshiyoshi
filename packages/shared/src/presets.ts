@@ -5,6 +5,8 @@ export const PRESET_IDS = [
   "sleep_breathing",
   "rainy_night_talk",
   "goodnight_counting",
+  "rainy_cafe_roleplay",
+  "sleep_clinic_roleplay",
 ] as const;
 export type PresetId = (typeof PRESET_IDS)[number];
 
@@ -99,6 +101,27 @@ export type EpisodeStatus = (typeof EPISODE_STATUSES)[number];
 export const BINAURAL_PAN_BOUNDS: readonly [number, number] = [-0.85, 0.85];
 export const CROSS_EAR_PAN_DELTA_THRESHOLD = 0.6;
 export const CROSS_EAR_MIN_PAUSE_MS = 1500;
+
+/**
+ * Empirically validated point-in-time non-verbal inline tags for `gemini-3.8-flash-tts`.
+ * `<whisper>` and unknown `<...>` tags are strictly forbidden.
+ */
+export const ALLOWED_INLINE_TAGS = [
+  "<short pause>",
+  "<breath>",
+  "<sigh>",
+] as const;
+export type AllowedInlineTag = (typeof ALLOWED_INLINE_TAGS)[number];
+
+export const REGENERATE_SEGMENT_TEXT_MIN_CHARS = 1 as const;
+export const REGENERATE_SEGMENT_TEXT_MAX_CHARS = 320 as const;
+export const REGENERATE_SEGMENT_PAUSE_MIN_MS = 200 as const;
+export const REGENERATE_SEGMENT_PAUSE_MAX_MS = 6000 as const;
+
+export const SEGMENT_EDIT_PAN_OPTIONS = [-0.75, -0.35, 0, 0.35, 0.75] as const;
+export const SEGMENT_EDIT_PAUSE_OPTIONS_MS = [
+  500, 1000, 1500, 2500, 4000,
+] as const;
 
 export interface PresetMeta {
   readonly id: PresetId;
@@ -198,6 +221,38 @@ export const PRESETS: readonly PresetMeta[] = [
       "Close-mic drowsy Japanese whisper ASMR, rhythmic slow bedtime counting, progressively softer and sleepier delivery",
     pauseMinMs: 400,
     pauseMaxMs: 2500,
+    panBounds: BINAURAL_PAN_BOUNDS,
+    crossEarPanDeltaThreshold: CROSS_EAR_PAN_DELTA_THRESHOLD,
+    crossEarMinPauseMs: CROSS_EAR_MIN_PAUSE_MS,
+  },
+  {
+    id: "rainy_cafe_roleplay",
+    titleJa: "雨の夜カフェ",
+    labelZh: "雨夜咖啡馆角色扮演",
+    descriptionJa:
+      "深夜の雨音が響く小さなカフェで、やさしい店主が温かい飲み物を添えながら耳元で寄り添うゆったりとしたひととき。",
+    defaultVoice: "Aoede",
+    defaultAmbient: "rain",
+    lockedStyle:
+      "Close-mic warm Japanese whisper ASMR roleplay, gentle late-night cafe host murmur, cozy reassuring unhurried pace, soft breathy endings, comforting midnight hospitality",
+    pauseMinMs: 400,
+    pauseMaxMs: 2500,
+    panBounds: BINAURAL_PAN_BOUNDS,
+    crossEarPanDeltaThreshold: CROSS_EAR_PAN_DELTA_THRESHOLD,
+    crossEarMinPauseMs: CROSS_EAR_MIN_PAUSE_MS,
+  },
+  {
+    id: "sleep_clinic_roleplay",
+    titleJa: "眠りのカウンセリング",
+    labelZh: "助眠诊所角色扮演",
+    descriptionJa:
+      "穏やかな眠りのクリニックで、やさしいカウンセラーが深い呼吸と肩・首の力をほぐしながら眠りへ導くささやき。",
+    defaultVoice: "Despina",
+    defaultAmbient: "night_breeze",
+    lockedStyle:
+      "Close-mic calm Japanese whisper ASMR roleplay, reassuring gentle sleep-clinic counselor voice, slow steady breathing and shoulder-relaxation guidance, soft unhurried hush",
+    pauseMinMs: 400,
+    pauseMaxMs: 4000,
     panBounds: BINAURAL_PAN_BOUNDS,
     crossEarPanDeltaThreshold: CROSS_EAR_PAN_DELTA_THRESHOLD,
     crossEarMinPauseMs: CROSS_EAR_MIN_PAUSE_MS,

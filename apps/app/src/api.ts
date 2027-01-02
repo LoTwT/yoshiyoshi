@@ -13,11 +13,13 @@ import {
   isMixUrlResponse,
   isPresetId,
   isPresetsResponse,
+  isRegenerateSegmentResponse,
   isTriggerCue,
   isTriggerIntensity,
   validateCreateCustomVoiceRequest,
   validateCreateEpisodeRequest,
   validatePatchEpisodeRequest,
+  validateRegenerateSegmentRequest,
   type AmbientTrackId,
   type AuthMeResponse,
   type CreateCustomVoiceRequest,
@@ -35,6 +37,8 @@ import {
   type MixUrlResponse,
   type PatchEpisodeRequest,
   type PresetsResponse,
+  type RegenerateSegmentRequest,
+  type RegenerateSegmentResponse,
   type ScriptSegment,
   type TriggerIntensity,
 } from "@yoshiyoshi/shared";
@@ -354,9 +358,19 @@ export function parseEpisodeDetail(value: unknown): EpisodeDetail | null {
     segments = candidate.segments;
   }
 
+  if (
+    candidate.canRegenerateSegments !== undefined &&
+    typeof candidate.canRegenerateSegments !== "boolean"
+  ) {
+    return null;
+  }
+
   return {
     ...summary,
     segments,
+    ...(candidate.canRegenerateSegments !== undefined
+      ? { canRegenerateSegments: candidate.canRegenerateSegments }
+      : {}),
   };
 }
 
@@ -521,6 +535,12 @@ export interface YoshiApiClient {
     id: string,
     options?: { readonly devToken?: string; readonly signal?: AbortSignal },
   ): Promise<void>;
+  regenerateSegment(
+    id: string,
+    index: number,
+    input: RegenerateSegmentRequest,
+    options?: { readonly devToken?: string; readonly signal?: AbortSignal },
+  ): Promise<RegenerateSegmentResponse>;
   listCustomVoices(options?: {
     readonly devToken?: string;
     readonly signal?: AbortSignal;
@@ -836,6 +856,65 @@ export function createApiClient(
       }
     },
 
+    async regenerateSegment(
+      id: string,
+      index: number,
+      input: RegenerateSegmentRequest,
+      reqOptions?: { readonly devToken?: string; readonly signal?: AbortSignal },
+    ): Promise<RegenerateSegmentResponse> {
+      const cleanId = id.trim();
+      if (!cleanId) {
+        throw new YoshiApiError({
+          kind: "validation",
+          message: "episodeId is required",
+        });
+      }
+      if (!Number.isInteger(index) || index < 0) {
+        throw new YoshiApiError({
+          kind: "validation",
+          message: "segment index must be a non-negative integer",
+        });
+      }
+      const validated = validateRegenerateSegmentRequest(input);
+      if (!validated.ok) {
+        throw new YoshiApiError({
+          kind: "validation",
+          message: validated.error,
+        });
+      }
+      const token = reqOptions?.devToken ?? options.getDevToken?.();
+      const payload = await requestJson(
+        `/api/episodes/${encodeURIComponent(cleanId)}/segments/${index}/regenerate`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...buildAuthHeaders(token),
+          },
+          body: JSON.stringify(validated.value),
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+        },
+      );
+      if (!isRegenerateSegmentResponse(payload)) {
+        throw new YoshiApiError({
+          kind: "contract",
+          message: "セグメント再生成応答の形式が不正です",
+        });
+      }
+      const parsedEpisode = parseEpisodeDetail(payload.episode);
+      if (!parsedEpisode) {
+        throw new YoshiApiError({
+          kind: "contract",
+          message: "セグメント再生成後のエピソード詳細が不正です",
+        });
+      }
+      return {
+        episode: parsedEpisode,
+        regeneratedIndex: payload.regeneratedIndex,
+        audioVersion: payload.audioVersion,
+      };
+    },
+
     async listCustomVoices(reqOptions?: {
       readonly devToken?: string;
       readonly signal?: AbortSignal;
@@ -977,4 +1056,20 @@ export function formatTriggerIntensityBadgeJa(
     default:
       return null;
   }
+}
+
+export function formatSegmentPanLabelJa(
+  panStart: number,
+  panEnd: number,
+): string {
+  const avg = (panStart + panEnd) / 2;
+  const rounded = Math.round(avg * 100) / 100;
+  const normalized = Object.is(rounded, -0) ? 0 : rounded;
+  const dir = normalized < -0.15 ? "左" : normalized > 0.15 ? "右" : "中央";
+  const sign = normalized > 0 ? "+" : "";
+  return `${dir} (${sign}${normalized.toFixed(2)})`;
+}
+
+export function formatSegmentPauseSecJa(pauseAfterMs: number): string {
+  return `${(pauseAfterMs / 1000).toFixed(1)}秒`;
 }

@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { mkdir, rm, stat } from "node:fs/promises";
+import { copyFile, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { BlockList, isIP } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +15,7 @@ import {
   GAIN_STEPS,
   PLAYBACK_MODES,
   PRESETS,
+  PRESET_MAP,
   SLEEP_TIMER_OPTIONS,
   TRIGGERS,
   TRIGGER_INTENSITIES,
@@ -27,6 +28,7 @@ import {
   validateCreateCustomVoiceRequest,
   validateCreateEpisodeRequest,
   validatePatchEpisodeRequest,
+  validateRegenerateSegmentRequest,
   type AmbientId,
   type AmbientTrackId,
   type ApiErrorResponse,
@@ -44,14 +46,23 @@ import {
   type ListEpisodesResponse,
   type MixUrlResponse,
   type PresetsResponse,
+  type RegenerateSegmentResponse,
+  type ScriptSegment,
 } from "@yoshiyoshi/shared";
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
+import {
+  renderBinauralEpisodeToWav,
+  type BinauralEpisodeSegmentInput,
+} from "./audio/binaural-dsp.ts";
+import { FfmpegMaster, FfmpegMasterError } from "./audio/ffmpeg-master.ts";
 import { AudioMixer, AudioMixerError } from "./audio/mixer.ts";
+import { TriggerAssetError } from "./audio/triggers.ts";
 import {
   transcodeVoiceSampleWavToMp3,
   type VoiceSampleTranscoder,
 } from "./audio/voice-sample.ts";
+import { AudioFormatError, parseWavBuffer } from "./audio/wav.ts";
 import {
   MIN_SIGNING_SECRET_CHARS,
   MediaUrlSigner,
@@ -68,6 +79,7 @@ import { createCachedFfmpegProbe } from "./ffmpeg.ts";
 import {
   GeminiContractError,
   GeminiTtsClient,
+  GeminiTtsQaError,
   GeminiVoiceDesignClient,
   ScriptPlanner,
   type VoiceDesignClientLike,
@@ -84,6 +96,7 @@ import {
   type TtsClientLike,
 } from "./pipeline/episode-runner.ts";
 import {
+  R2AudioStoreError,
   audioKeyForVoiceSample,
   createAudioStore,
   resolveAudioStoreKind,
@@ -98,6 +111,7 @@ import {
   EpisodeRepository,
   type StoredEpisodeRecord,
 } from "./storage/episode-repository.ts";
+import { MAX_SEGMENT_INDEX, SegmentStore } from "./storage/segment-store.ts";
 import {
   VoiceRepository,
   validateMaxVoicesConfig,
@@ -109,6 +123,7 @@ const DEFAULT_REPO_DATA_DIR = path.resolve(
 );
 
 const SAFE_EPISODE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const STRICT_SEGMENT_INDEX_PATTERN = /^(?:0|[1-9]\d*)$/;
 const DEFAULT_DEV_ORIGIN_PATTERN =
   /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|10\.0\.2\.2)(?::\d{1,5})?$/i;
 
@@ -501,6 +516,7 @@ export interface ServerAppOptions {
   readonly repository?: EpisodeRepository;
   readonly voiceRepository?: VoiceRepository;
   readonly audioStore?: AudioStore;
+  readonly segmentStore?: SegmentStore;
   readonly mixer?: AudioMixer;
   readonly scriptPlanner?: ScriptPlannerLike;
   readonly ttsClient?: TtsClientLike;
@@ -525,6 +541,7 @@ export interface ServerRuntime {
   readonly repository: EpisodeRepository;
   readonly voiceRepository: VoiceRepository;
   readonly audioStore: AudioStore;
+  readonly segmentStore: SegmentStore;
   readonly mixer: AudioMixer;
   readonly runner: EpisodeRunner;
   readonly signer: MediaUrlSigner;
@@ -734,6 +751,9 @@ export function createServerRuntime(
       r2: config.r2,
       now: nowFn,
     });
+  const segmentStore =
+    options.segmentStore ??
+    new SegmentStore(path.join(effectiveDataDir, "segments"));
   const effectiveWebDir =
     options.webDir !== undefined
       ? options.webDir && options.webDir.trim().length > 0
@@ -789,18 +809,29 @@ export function createServerRuntime(
   const voiceSampleTranscoder: VoiceSampleTranscoder =
     options.voiceSampleTranscoder ?? transcodeVoiceSampleWavToMp3;
 
+  const ffmpegMaster: AudioMasterLike =
+    options.ffmpegMaster ?? new FfmpegMaster();
+
   const runner = new EpisodeRunner({
     repository,
     audioStore,
+    segmentStore,
     tempDir: path.join(effectiveDataDir, "tmp"),
     triggersDir: effectiveTriggersDir,
     scriptPlanner,
     ttsClient,
-    ffmpegMaster: options.ffmpegMaster,
+    ffmpegMaster,
     maxConcurrency:
       options.maxPipelineConcurrency ?? DEFAULT_GLOBAL_CONCURRENCY_LIMIT,
     episodeTimeoutMsOverride: options.episodeTimeoutMsOverride,
   });
+
+  interface ActiveRegenerationEntry {
+    readonly controller: AbortController;
+    readonly promise: Promise<void>;
+    deleteRequested: boolean;
+  }
+  const activeRegenerations = new Map<string, ActiveRegenerationEntry>();
 
   let closed = false;
   let activeCleanupPromise: Promise<CleanupExpiredEpisodesResult> | null = null;
@@ -817,7 +848,11 @@ export function createServerRuntime(
     const deletedIds: string[] = [];
 
     for (const candidate of candidates) {
-      if (closed || runner.isEpisodeActive(candidate.id)) {
+      if (
+        closed ||
+        runner.isEpisodeActive(candidate.id) ||
+        activeRegenerations.has(candidate.id)
+      ) {
         continue;
       }
       const deleted = repository.deleteExpiredUnfavoritedPrivateEpisode(
@@ -831,6 +866,7 @@ export function createServerRuntime(
       if (deleted.audioKey) {
         await audioStore.delete(deleted.audioKey).catch(() => false);
       }
+      await segmentStore.deleteEpisodeSegments(deleted.id).catch(() => false);
       await mixer.invalidateEpisode(deleted.id).catch(() => 0);
     }
 
@@ -1045,6 +1081,11 @@ export function createServerRuntime(
     };
   };
 
+  const getEpisodeAudioVersion = (record: StoredEpisodeRecord): string => {
+    const parsedMs = Date.parse(record.updatedAt);
+    return Number.isFinite(parsedMs) ? String(parsedMs) : "0";
+  };
+
   const resolveSignedAudioUrlForRecord = (
     record: StoredEpisodeRecord,
   ): string | null => {
@@ -1059,6 +1100,7 @@ export function createServerRuntime(
       audioKey: record.audioKey,
       durationSec: record.durationActualSec,
       durationTargetMin: record.durationTargetMin,
+      version: getEpisodeAudioVersion(record),
     }).url;
   };
 
@@ -1074,11 +1116,31 @@ export function createServerRuntime(
   const formatEpisodeDetail = (
     record: StoredEpisodeRecord,
     isFavorite: boolean,
+    canRegenerateSegments?: boolean,
   ): EpisodeDetail =>
     repository.toEpisodeDetail(record, {
       isFavorite,
       audioUrlOverride: resolveSignedAudioUrlForRecord(record),
+      ...(canRegenerateSegments !== undefined ? { canRegenerateSegments } : {}),
     });
+
+  const computeCanRegenerateSegments = async (
+    record: StoredEpisodeRecord,
+    identity: ResolvedCallerIdentity,
+  ): Promise<boolean> => {
+    if (
+      record.status !== "ready" ||
+      record.visibility !== "private" ||
+      !identity.authenticated ||
+      identity.ownerId === null ||
+      record.ownerId !== identity.ownerId ||
+      !record.segments ||
+      record.segments.length === 0
+    ) {
+      return false;
+    }
+    return segmentStore.hasAllSegments(record.id, record.segments.length);
+  };
 
   const formatCustomVoiceSummary = (
     record: StoredCustomVoiceRecord,
@@ -1673,7 +1735,7 @@ export function createServerRuntime(
     return c.json(episode, 202);
   });
 
-  app.get("/api/episodes/:id", (c) => {
+  app.get("/api/episodes/:id", async (c) => {
     const authOutcome = resolveCallerAuth(c);
     if (!authOutcome.ok) {
       return authOutcome.response;
@@ -1702,7 +1764,491 @@ export function createServerRuntime(
     }
 
     const isFavorite = repository.isEpisodeFavorited(identity.ownerId, id);
-    return c.json(formatEpisodeDetail(record, isFavorite), 200);
+    const canRegenerateSegments = await computeCanRegenerateSegments(
+      record,
+      identity,
+    );
+    return c.json(
+      formatEpisodeDetail(record, isFavorite, canRegenerateSegments),
+      200,
+    );
+  });
+
+  app.post("/api/episodes/:id/segments/:index/regenerate", async (c) => {
+    const originErr = enforceWriteOrigin(c);
+    if (originErr !== null) {
+      return originErr;
+    }
+
+    const authOutcome = resolveCallerAuth(c);
+    if (!authOutcome.ok) {
+      return authOutcome.response;
+    }
+    const { identity } = authOutcome;
+    if (!identity.authenticated || identity.ownerId === null) {
+      c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+      return jsonError(
+        c,
+        401,
+        "UNAUTHORIZED",
+        "Authentication Bearer token is required to regenerate segments",
+      );
+    }
+
+    if (!isJsonContentType(c.req.header("content-type"))) {
+      return jsonError(
+        c,
+        415,
+        "UNSUPPORTED_MEDIA_TYPE",
+        "Content-Type must be application/json",
+      );
+    }
+
+    const id = c.req.param("id") ?? "";
+    if (!SAFE_EPISODE_ID_PATTERN.test(id)) {
+      return jsonError(c, 400, "INVALID_EPISODE_ID", "Invalid episode id");
+    }
+
+    const rawIndex = c.req.param("index") ?? "";
+    if (!STRICT_SEGMENT_INDEX_PATTERN.test(rawIndex)) {
+      return jsonError(
+        c,
+        400,
+        "INVALID_SEGMENT_INDEX",
+        `Segment index must be a non-negative integer: ${rawIndex}`,
+      );
+    }
+    const segmentIndex = Number(rawIndex);
+    if (!Number.isSafeInteger(segmentIndex) || segmentIndex > MAX_SEGMENT_INDEX) {
+      return jsonError(
+        c,
+        400,
+        "INVALID_SEGMENT_INDEX",
+        `Segment index out of supported range: ${rawIndex}`,
+      );
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return jsonError(c, 400, "INVALID_JSON", "Request body must be valid JSON");
+    }
+
+    const validated = validateRegenerateSegmentRequest(rawBody);
+    if (!validated.ok) {
+      return jsonError(c, 400, "VALIDATION_ERROR", validated.error);
+    }
+
+    const record = repository.getEpisodeRecord(id);
+    if (!record) {
+      return jsonError(c, 404, "EPISODE_NOT_FOUND", `Episode not found: ${id}`);
+    }
+
+    if (record.visibility === "public_curated") {
+      return jsonError(
+        c,
+        403,
+        "CURATED_EPISODE_IMMUTABLE",
+        "Public curated episodes cannot be edited or regenerated",
+      );
+    }
+
+    if (record.ownerId !== identity.ownerId) {
+      return jsonError(
+        c,
+        403,
+        "FORBIDDEN",
+        "You do not have permission to edit this private episode",
+      );
+    }
+
+    if (
+      record.status !== "ready" ||
+      !record.audioKey ||
+      runner.isEpisodeActive(id)
+    ) {
+      return jsonError(
+        c,
+        409,
+        "EPISODE_NOT_READY",
+        `Episode is not ready for segment regeneration (status=${record.status})`,
+      );
+    }
+
+    if (
+      !record.segments ||
+      record.segments.length === 0 ||
+      segmentIndex >= record.segments.length
+    ) {
+      return jsonError(
+        c,
+        400,
+        "INVALID_SEGMENT_INDEX",
+        `Segment index ${segmentIndex} out of bounds (0..${Math.max(0, (record.segments?.length ?? 0) - 1)})`,
+      );
+    }
+
+    if (!hasCustomGeminiClients && !resolveGeminiKey()) {
+      return jsonError(
+        c,
+        503,
+        "GEMINI_API_KEY_MISSING",
+        "Server GEMINI_API_KEY is not configured",
+      );
+    }
+
+    if (activeRegenerations.has(id)) {
+      return jsonError(
+        c,
+        409,
+        "EPISODE_REGENERATING",
+        "A segment regeneration is already in progress for this episode",
+      );
+    }
+
+    const regenController = new AbortController();
+    let resolveRegenDone!: () => void;
+    const regenDonePromise = new Promise<void>((resolve) => {
+      resolveRegenDone = resolve;
+    });
+    const regenEntry: ActiveRegenerationEntry = {
+      controller: regenController,
+      promise: regenDonePromise,
+      deleteRequested: false,
+    };
+    activeRegenerations.set(id, regenEntry);
+
+    const onClientAbort = (): void => {
+      regenController.abort(
+        c.req.raw.signal.reason ??
+          new DOMException("Client disconnected", "AbortError"),
+      );
+    };
+    c.req.raw.signal.addEventListener("abort", onClientAbort, { once: true });
+
+    const regenTempDir = path.join(
+      effectiveDataDir,
+      "tmp",
+      `regen-${record.id}-${randomUUID()}`,
+    );
+    let ledgerId: string | null = null;
+    let ledgerCommitted = false;
+
+    try {
+      const hasAllSegments = await segmentStore.hasAllSegments(
+        record.id,
+        record.segments.length,
+      );
+      if (regenEntry.deleteRequested || !repository.getEpisodeRecord(id)) {
+        return jsonError(
+          c,
+          404,
+          "EPISODE_NOT_FOUND",
+          `Episode not found: ${id}`,
+        );
+      }
+      if (!hasAllSegments) {
+        return jsonError(
+          c,
+          409,
+          "SEGMENT_AUDIO_UNAVAILABLE",
+          "Cached per-segment WAV audio is unavailable for this episode",
+        );
+      }
+
+      const nowDate = new Date(nowFn());
+      const dayBucket = computeQuotaDayBucket(nowDate, config.quotaTimezone);
+      const reserved = repository.reserveSegmentRegenerationQuota({
+        episodeId: record.id,
+        ownerId: identity.ownerId,
+        inviteTokenId: identity.inviteTokenId,
+        dayBucket,
+        timezone: config.quotaTimezone,
+        userDailyLimitMinutes:
+          identity.dailyLimitMinutes ?? config.defaultDailyUserMinutes,
+        globalDailyLimitMinutes: config.dailyGlobalMinutes,
+        now: nowDate,
+      });
+
+      if (!reserved.ok) {
+        if (reserved.status === 401) {
+          c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+        }
+        return jsonError(c, reserved.status, reserved.code, reserved.message);
+      }
+
+      ledgerId = reserved.ledgerId;
+
+      const currentSegments = record.segments;
+      const targetSeg = currentSegments[segmentIndex]!;
+      const nextText = validated.value.text ?? targetSeg.text;
+      const nextPanStart =
+        validated.value.pan !== undefined
+          ? validated.value.pan
+          : targetSeg.panStart;
+      const nextPanEnd =
+        validated.value.pan !== undefined
+          ? validated.value.pan
+          : targetSeg.panEnd;
+      const nextPauseAfterMs =
+        validated.value.pauseAfterMs ?? targetSeg.pauseAfterMs;
+
+      const updatedSegments: ScriptSegment[] = currentSegments.map((seg, i) =>
+        i === segmentIndex
+          ? {
+              index: seg.index,
+              text: nextText,
+              pauseAfterMs: nextPauseAfterMs,
+              panStart: nextPanStart,
+              panEnd: nextPanEnd,
+              ...(seg.triggers && seg.triggers.length > 0
+                ? { triggers: seg.triggers }
+                : {}),
+            }
+          : seg,
+      );
+
+      const lockedStyle = PRESET_MAP[record.presetId].lockedStyle;
+      const synthesized = await ttsClient.synthesizeSegment({
+        episodeId: record.id,
+        segmentIndex,
+        text: nextText,
+        voice: record.voice,
+        style: lockedStyle,
+        seedSalt: ledgerId,
+        signal: regenController.signal,
+      });
+
+      if (
+        regenEntry.deleteRequested ||
+        regenController.signal.aborted ||
+        closed ||
+        !repository.getEpisodeRecord(id)
+      ) {
+        throw new DOMException("Regeneration aborted", "AbortError");
+      }
+
+      await mkdir(regenTempDir, { recursive: true });
+      await audioStore.ensureReady();
+
+      // Stage new segment WAV in temporary directory first (original cached WAV remains untouched until full commit).
+      const tempNewSegWavPath = path.join(regenTempDir, "seg-new.wav");
+      await writeFile(tempNewSegWavPath, synthesized.extracted.wavBuffer);
+
+      const episodeId = record.id;
+      const binauralWavPath = path.join(regenTempDir, "binaural-stereo.wav");
+      async function* streamUpdatedSegments(): AsyncIterable<BinauralEpisodeSegmentInput> {
+        for (let i = 0; i < updatedSegments.length; i += 1) {
+          if (regenEntry.deleteRequested || regenController.signal.aborted) {
+            throw new DOMException("Regeneration aborted", "AbortError");
+          }
+          const segMeta = updatedSegments[i]!;
+          const wavBytes =
+            i === segmentIndex
+              ? synthesized.extracted.wavBuffer
+              : await segmentStore.readSegmentWav(episodeId, i);
+          const parsedPcm = parseWavBuffer(wavBytes);
+          yield {
+            audio: parsedPcm,
+            panStart: segMeta.panStart,
+            panEnd: segMeta.panEnd,
+            pauseAfterMs: segMeta.pauseAfterMs,
+            ...(segMeta.triggers && segMeta.triggers.length > 0
+              ? { triggers: segMeta.triggers }
+              : {}),
+          };
+        }
+      }
+
+      const binauralResult = await renderBinauralEpisodeToWav({
+        outputWavPath: binauralWavPath,
+        segments: streamUpdatedSegments(),
+        playbackMode: record.playbackMode,
+        triggersDir: effectiveTriggersDir,
+      });
+
+      if (
+        regenEntry.deleteRequested ||
+        regenController.signal.aborted ||
+        closed ||
+        !repository.getEpisodeRecord(id)
+      ) {
+        throw new DOMException("Regeneration aborted", "AbortError");
+      }
+
+      // Master to a temporary MP3 first so any mastering failure leaves the original main MP3 intact.
+      const tempMasteredMp3Path = path.join(regenTempDir, "mastered.mp3");
+      await ffmpegMaster.masterWavToMp3({
+        inputWavPath: binauralWavPath,
+        outputMp3Path: tempMasteredMp3Path,
+        signal: regenController.signal,
+      });
+
+      if (
+        regenEntry.deleteRequested ||
+        regenController.signal.aborted ||
+        closed ||
+        !repository.getEpisodeRecord(id)
+      ) {
+        throw new DOMException("Regeneration aborted", "AbortError");
+      }
+
+      const audioKey = record.audioKey;
+      if (typeof audioStore.putFile === "function") {
+        await audioStore.putFile(audioKey, tempMasteredMp3Path, {
+          contentType: "audio/mpeg",
+          signal: regenController.signal,
+        });
+      } else {
+        const targetPath = audioStore.resolveFilePath(audioKey);
+        await mkdir(path.dirname(targetPath), { recursive: true });
+        try {
+          await rename(tempMasteredMp3Path, targetPath);
+        } catch {
+          await copyFile(tempMasteredMp3Path, targetPath);
+        }
+      }
+
+      if (
+        regenEntry.deleteRequested ||
+        regenController.signal.aborted ||
+        closed ||
+        !repository.getEpisodeRecord(id)
+      ) {
+        throw new DOMException("Regeneration aborted", "AbortError");
+      }
+
+      const committed = repository.commitRegeneratedEpisode({
+        episodeId: record.id,
+        ownerId: identity.ownerId,
+        ledgerId,
+        segments: updatedSegments,
+        durationActualSec: binauralResult.wav.durationSec,
+        now: new Date(nowFn()),
+      });
+
+      if (!committed.ok) {
+        return jsonError(
+          c,
+          404,
+          "EPISODE_NOT_FOUND",
+          `Episode not found: ${id}`,
+        );
+      }
+      ledgerCommitted = true;
+
+      // Atomically replace cached segment WAV only after AudioStore publish and DB commit succeed.
+      await segmentStore.writeSegmentWav(
+        record.id,
+        segmentIndex,
+        synthesized.extracted.wavBuffer,
+      );
+
+      await mixer.invalidateEpisode(record.id).catch(() => 0);
+
+      const isFavorite = repository.isEpisodeFavorited(
+        identity.ownerId,
+        record.id,
+      );
+      const responseBody: RegenerateSegmentResponse = {
+        episode: formatEpisodeDetail(committed.record, isFavorite, true),
+        regeneratedIndex: segmentIndex,
+        audioVersion: committed.audioVersion,
+      };
+      return c.json(responseBody, 200);
+    } catch (error) {
+      if (ledgerId !== null && !ledgerCommitted) {
+        repository.refundUsageLedgerById(ledgerId);
+      }
+
+      if (regenEntry.deleteRequested || !repository.getEpisodeRecord(id)) {
+        return jsonError(
+          c,
+          404,
+          "EPISODE_NOT_FOUND",
+          `Episode was deleted during segment regeneration: ${id}`,
+        );
+      }
+
+      if (error instanceof GeminiContractError) {
+        if (
+          (error.code === "NOT_FOUND" || error.httpStatus === 404) &&
+          isDesignedVoiceId(record.voice)
+        ) {
+          return jsonError(
+            c,
+            404,
+            "CUSTOM_VOICE_NOT_FOUND",
+            `Custom voice no longer exists upstream: ${record.voice}`,
+          );
+        }
+        const status =
+          error.code === "BAD_REQUEST" || error.code === "SAFETY_BLOCKED"
+            ? 400
+            : error.code === "RATE_LIMITED"
+              ? 429
+              : error.code === "TIMEOUT"
+                ? 504
+                : 502;
+        return jsonError(c, status, `GEMINI_${error.code}`, error.message);
+      }
+
+      if (error instanceof GeminiTtsQaError) {
+        return jsonError(c, 502, error.code, error.message);
+      }
+
+      if (error instanceof FfmpegMasterError) {
+        return jsonError(
+          c,
+          error.code === "SUBPROCESS_TIMEOUT" ? 504 : 500,
+          `MASTER_${error.code}`,
+          error.message,
+        );
+      }
+
+      if (error instanceof AudioFormatError) {
+        return jsonError(c, 500, `AUDIO_${error.code}`, error.message);
+      }
+
+      if (error instanceof TriggerAssetError) {
+        return jsonError(c, 500, `TRIGGER_${error.code}`, error.message);
+      }
+
+      if (error instanceof R2AudioStoreError) {
+        return jsonError(c, 502, error.code, error.message);
+      }
+
+      if (regenController.signal.aborted) {
+        return jsonError(
+          c,
+          409,
+          "SEGMENT_REGENERATION_ABORTED",
+          "Segment regeneration was aborted",
+        );
+      }
+
+      return jsonError(
+        c,
+        500,
+        "SEGMENT_REGENERATE_FAILED",
+        error instanceof Error
+          ? error.message
+          : "Failed to regenerate segment",
+      );
+    } finally {
+      if (ledgerId !== null && !ledgerCommitted) {
+        repository.refundUsageLedgerById(ledgerId);
+      }
+      c.req.raw.signal.removeEventListener("abort", onClientAbort);
+      await rm(regenTempDir, { recursive: true, force: true }).catch(
+        () => undefined,
+      );
+      if (activeRegenerations.get(id) === regenEntry) {
+        activeRegenerations.delete(id);
+      }
+      resolveRegenDone();
+    }
   });
 
   app.patch("/api/episodes/:id", async (c) => {
@@ -1829,10 +2375,20 @@ export function createServerRuntime(
       );
     }
 
+    const inFlightRegen = activeRegenerations.get(id);
+    if (inFlightRegen !== undefined) {
+      inFlightRegen.deleteRequested = true;
+      inFlightRegen.controller.abort(
+        new DOMException("Episode deleted", "AbortError"),
+      );
+      await inFlightRegen.promise;
+    }
+
     repository.deleteEpisode(id);
     if (existing.audioKey) {
       await audioStore.delete(existing.audioKey).catch(() => false);
     }
+    await segmentStore.deleteEpisodeSegments(id).catch(() => false);
     await mixer.invalidateEpisode(id).catch(() => 0);
 
     return c.json({ ok: true, id }, 200);
@@ -1972,6 +2528,7 @@ export function createServerRuntime(
       download: parsedMix.download,
       durationSec: record.durationActualSec,
       durationTargetMin: record.durationTargetMin,
+      version: getEpisodeAudioVersion(record),
     });
 
     const body: MixUrlResponse = {
@@ -2325,6 +2882,7 @@ export function createServerRuntime(
     repository,
     voiceRepository,
     audioStore,
+    segmentStore,
     mixer,
     runner,
     signer,
@@ -2334,6 +2892,16 @@ export function createServerRuntime(
       if (ttlTimer !== null) {
         clearInterval(ttlTimer);
         ttlTimer = null;
+      }
+      for (const entry of activeRegenerations.values()) {
+        entry.controller.abort(
+          new DOMException("Server shutting down", "AbortError"),
+        );
+      }
+      if (activeRegenerations.size > 0) {
+        await Promise.allSettled(
+          Array.from(activeRegenerations.values(), (entry) => entry.promise),
+        );
       }
       if (activeCleanupPromise !== null) {
         await activeCleanupPromise.catch(() => undefined);

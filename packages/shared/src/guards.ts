@@ -1,4 +1,5 @@
 import {
+  ALLOWED_INLINE_TAGS,
   AMBIENT_IDS,
   AMBIENT_TRACK_IDS,
   AUTH_MODES,
@@ -15,11 +16,16 @@ import {
   MAX_TRIGGER_OFFSET_MS,
   PLAYBACK_MODES,
   PRESET_IDS,
+  REGENERATE_SEGMENT_PAUSE_MAX_MS,
+  REGENERATE_SEGMENT_PAUSE_MIN_MS,
+  REGENERATE_SEGMENT_TEXT_MAX_CHARS,
+  REGENERATE_SEGMENT_TEXT_MIN_CHARS,
   SLEEP_TIMER_OPTIONS,
   TRIGGER_GAIN_DB_BOUNDS,
   TRIGGER_IDS,
   TRIGGER_INTENSITIES,
   VOICE_IDS,
+  type AllowedInlineTag,
   type AmbientId,
   type AmbientMeta,
   type AmbientTrackId,
@@ -56,6 +62,8 @@ import type {
   PatchEpisodeRequest,
   PresetsResponse,
   QuotaSnapshot,
+  RegenerateSegmentRequest,
+  RegenerateSegmentResponse,
   ScriptSegment,
   TriggerCue,
 } from "./types.ts";
@@ -173,6 +181,10 @@ export function isAuthRole(value: unknown): value is AuthRole {
 
 export function isEpisodeStatus(value: unknown): value is EpisodeStatus {
   return includesLiteral(EPISODE_STATUSES, value);
+}
+
+export function isAllowedInlineTag(value: unknown): value is AllowedInlineTag {
+  return includesLiteral(ALLOWED_INLINE_TAGS, value);
 }
 
 export function isTerminalEpisodeStatus(status: EpisodeStatus): boolean {
@@ -561,6 +573,150 @@ export function isEpisodeDetail(value: unknown): value is EpisodeDetail {
       return false;
     }
   }
+  if (
+    record.canRegenerateSegments !== undefined &&
+    typeof record.canRegenerateSegments !== "boolean"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+const SEGMENT_TEXT_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+export function validateRegenerateSegmentRequest(
+  input: unknown,
+): ValidationResult<RegenerateSegmentRequest> {
+  if (!isRecord(input)) {
+    return { ok: false, error: "Request body must be a JSON object" };
+  }
+
+  let text: string | undefined;
+  if (input.text !== undefined) {
+    if (typeof input.text !== "string") {
+      return { ok: false, error: "text must be a string" };
+    }
+    const trimmed = input.text.trim();
+    if (trimmed.length < REGENERATE_SEGMENT_TEXT_MIN_CHARS) {
+      return { ok: false, error: "text must not be empty" };
+    }
+    if (trimmed.length > REGENERATE_SEGMENT_TEXT_MAX_CHARS) {
+      return {
+        ok: false,
+        error: `text must be at most ${REGENERATE_SEGMENT_TEXT_MAX_CHARS} characters`,
+      };
+    }
+    if (SEGMENT_TEXT_CONTROL_CHARS.test(trimmed)) {
+      return {
+        ok: false,
+        error: "text must not contain control characters",
+      };
+    }
+    if (/[＜＞]/.test(trimmed)) {
+      return {
+        ok: false,
+        error: "text must not contain full-width angle brackets",
+      };
+    }
+
+    let idx = 0;
+    let spoken = "";
+    while (idx < trimmed.length) {
+      const ch = trimmed[idx]!;
+      if (ch === ">") {
+        return {
+          ok: false,
+          error: "text contains an unmatched '>' character",
+        };
+      }
+      if (ch === "<") {
+        const closeIdx = trimmed.indexOf(">", idx + 1);
+        if (closeIdx === -1) {
+          return {
+            ok: false,
+            error: "text contains an unclosed '<' tag",
+          };
+        }
+        const tag = trimmed.slice(idx, closeIdx + 1);
+        if (tag.indexOf("<", 1) !== -1) {
+          return {
+            ok: false,
+            error: "text contains malformed '<' tags",
+          };
+        }
+        if (!isAllowedInlineTag(tag)) {
+          return {
+            ok: false,
+            error: `Disallowed inline tag: ${tag} (allowed: ${ALLOWED_INLINE_TAGS.join(", ")})`,
+          };
+        }
+        idx = closeIdx + 1;
+        continue;
+      }
+      spoken += ch;
+      idx += 1;
+    }
+
+    if (spoken.trim().length === 0) {
+      return {
+        ok: false,
+        error: "text must contain spoken content outside inline tags",
+      };
+    }
+    text = trimmed;
+  }
+
+  let pan: number | undefined;
+  if (input.pan !== undefined) {
+    const [minPan, maxPan] = BINAURAL_PAN_BOUNDS;
+    if (!isFiniteNumber(input.pan) || input.pan < minPan || input.pan > maxPan) {
+      return {
+        ok: false,
+        error: `pan must be a finite number within [${minPan}, ${maxPan}]`,
+      };
+    }
+    pan = Object.is(input.pan, -0) ? 0 : input.pan;
+  }
+
+  let pauseAfterMs: number | undefined;
+  if (input.pauseAfterMs !== undefined) {
+    if (
+      !isFiniteNumber(input.pauseAfterMs) ||
+      !Number.isInteger(input.pauseAfterMs) ||
+      input.pauseAfterMs < REGENERATE_SEGMENT_PAUSE_MIN_MS ||
+      input.pauseAfterMs > REGENERATE_SEGMENT_PAUSE_MAX_MS
+    ) {
+      return {
+        ok: false,
+        error: `pauseAfterMs must be an integer within [${REGENERATE_SEGMENT_PAUSE_MIN_MS}, ${REGENERATE_SEGMENT_PAUSE_MAX_MS}]`,
+      };
+    }
+    pauseAfterMs = input.pauseAfterMs;
+  }
+
+  return {
+    ok: true,
+    value: {
+      ...(text !== undefined ? { text } : {}),
+      ...(pan !== undefined ? { pan } : {}),
+      ...(pauseAfterMs !== undefined ? { pauseAfterMs } : {}),
+    },
+  };
+}
+
+export function isRegenerateSegmentResponse(
+  value: unknown,
+): value is RegenerateSegmentResponse {
+  if (!isRecord(value)) return false;
+  if (!isEpisodeDetail(value.episode)) return false;
+  if (
+    !isFiniteNumber(value.regeneratedIndex) ||
+    !Number.isInteger(value.regeneratedIndex) ||
+    value.regeneratedIndex < 0
+  ) {
+    return false;
+  }
+  if (!isNonEmptyString(value.audioVersion)) return false;
   return true;
 }
 

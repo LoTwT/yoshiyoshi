@@ -139,6 +139,17 @@ export const PRESET_TRIGGER_PALETTES: Readonly<
   sleep_breathing: ["brush_sweep", "ear_fluff"],
   rainy_night_talk: ["page_turn", "soft_tapping", "brush_sweep"],
   goodnight_counting: ["soft_tapping", "page_turn", "ear_fluff"],
+  rainy_cafe_roleplay: ["page_turn", "soft_tapping"],
+  sleep_clinic_roleplay: ["brush_sweep", "soft_tapping"],
+};
+
+export const PRESET_ROLEPLAY_GUIDANCE: Readonly<
+  Partial<Record<PresetId, string>>
+> = {
+  rainy_cafe_roleplay:
+    "ロールプレイ設定: 深夜の雨音が響く小さなカフェの優しい店主として、来店した聴き手を静かに迎え、温かい飲み物を差し出し、雨音を聴きながらゆっくり心をほどく一人称のささやき会話にしてください。動作説明やト書きは書かず、自然な話し言葉のみで描写すること。",
+  sleep_clinic_roleplay:
+    "ロールプレイ設定: 静かな眠りのカウンセリングルームの穏やかなカウンセラーとして、肩や首の緊張をゆっくりほぐし、深い呼吸を一緒に数えながら安心して眠りへ入れるよう寄り添う一人称のささやき誘導にしてください。医療診断や薬の言及は避け、リラクゼーションのみを丁寧に案内すること。",
 };
 
 export interface ScriptPlannerOptions {
@@ -396,6 +407,18 @@ function computeWaypointAnchor(
       // Alternating left/right pendulum progressively narrowing toward center sleep.
       const sign = segmentIndex % 2 === 0 ? -1 : 1;
       return sign * 0.65 * bedtimeDamping;
+    }
+    case "rainy_cafe_roleplay": {
+      // Cozy late-night cafe counter positioning drifting gently across left/right ears.
+      const anchors = [-0.15, -0.58, -0.35, 0.25, 0.62, 0.3, -0.25, 0.0];
+      const raw = anchors[segmentIndex % anchors.length] ?? 0;
+      return raw * bedtimeDamping;
+    }
+    case "sleep_clinic_roleplay": {
+      // Calm symmetrical shoulder & breathing guidance settling smoothly to center.
+      const anchors = [0.0, -0.48, 0.48, -0.38, 0.38, -0.25, 0.25, 0.0];
+      const raw = anchors[segmentIndex % anchors.length] ?? 0;
+      return raw * bedtimeDamping;
     }
   }
 }
@@ -757,6 +780,11 @@ function buildPlannerUserPrompt(params: {
     `合計日本語文字数目安: ${minChars}〜${maxChars}文字前後（1セグメントあたり${perSegMin}〜${perSegMax}文字程度）`,
     `各セグメント後の無音ポーズ pauseAfterMs: ${preset.pauseMinMs}〜${preset.pauseMaxMs}ミリ秒（終盤ほどゆっくり長めに設定）`,
   ];
+
+  const roleplayGuidance = PRESET_ROLEPLAY_GUIDANCE[preset.id];
+  if (roleplayGuidance !== undefined) {
+    lines.push(roleplayGuidance);
+  }
 
   if (sanitizedHint !== null) {
     lines.push(

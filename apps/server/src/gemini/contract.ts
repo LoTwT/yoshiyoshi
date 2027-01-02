@@ -1,8 +1,13 @@
 import {
+  ALLOWED_INLINE_TAGS,
+  isAllowedInlineTag,
   isVoiceId,
+  type AllowedInlineTag,
   type DurationTier,
   type VoiceId,
 } from "@yoshiyoshi/shared";
+
+export { ALLOWED_INLINE_TAGS, isAllowedInlineTag, type AllowedInlineTag };
 
 export const GEMINI_V1BETA_BASE_URL =
   "https://generativelanguage.googleapis.com/v1beta" as const;
@@ -11,31 +16,6 @@ export const GEMINI_FLASH_MODEL = "gemini-3.8-flash" as const;
 
 export const PROTOBUF_INT32_MIN = -2_147_483_648 as const;
 export const PROTOBUF_INT32_MAX = 2_147_483_647 as const;
-
-/**
- * Empirically validated point-in-time non-verbal inline tags for `gemini-3.8-flash-tts`.
- *
- * `<whisper>` is intentionally excluded: sustained whisper delivery is governed by
- * server-locked `speechMetadata.style`, whereas inline `<whisper>...</whisper>` tags
- * caused +3.4 to +5.4 dB mid-utterance loudness shifts after `</whisper>` and
- * boundary syllable elision during v1beta Japanese probe verification.
- */
-export const ALLOWED_INLINE_TAGS = [
-  "<short pause>",
-  "<breath>",
-  "<sigh>",
-] as const;
-
-export type AllowedInlineTag = (typeof ALLOWED_INLINE_TAGS)[number];
-
-export function isAllowedInlineTag(value: string): value is AllowedInlineTag {
-  for (let i = 0; i < ALLOWED_INLINE_TAGS.length; i += 1) {
-    if (ALLOWED_INLINE_TAGS[i] === value) {
-      return true;
-    }
-  }
-  return false;
-}
 
 export const TTS_AUDIO_FORMAT = {
   mimeType: "audio/wav",

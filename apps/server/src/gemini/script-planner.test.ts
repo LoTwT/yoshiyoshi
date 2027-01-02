@@ -11,6 +11,8 @@ import {
 } from "@yoshiyoshi/shared";
 import {
   MAX_PLANNER_CUSTOM_HINT_CHARS,
+  PRESET_ROLEPLAY_GUIDANCE,
+  PRESET_TRIGGER_PALETTES,
   ScriptPlanner,
   ScriptPlannerError,
   TIER_SCRIPT_BUDGETS,
@@ -351,4 +353,92 @@ test("ScriptPlanner schedules deterministic binaural triggers across off, subtle
   });
   // Segment index 1 has odd index and pauseAfterMs=600 (< 1400) -> subtle skips it and must strip residual cue
   assert.equal(subtleCleaned[1]?.triggers, undefined);
+});
+
+test("ScriptPlanner supports rainy_cafe_roleplay and sleep_clinic_roleplay with Japanese roleplay guidance, locked styles, and deterministic trigger palettes", async () => {
+  assert.deepEqual(PRESET_TRIGGER_PALETTES.rainy_cafe_roleplay, [
+    "page_turn",
+    "soft_tapping",
+  ]);
+  assert.deepEqual(PRESET_TRIGGER_PALETTES.sleep_clinic_roleplay, [
+    "brush_sweep",
+    "soft_tapping",
+  ]);
+  assert.ok(PRESET_ROLEPLAY_GUIDANCE.rainy_cafe_roleplay?.includes("カフェ"));
+  assert.ok(
+    PRESET_ROLEPLAY_GUIDANCE.sleep_clinic_roleplay?.includes("カウンセリング"),
+  );
+
+  for (const presetId of [
+    "rainy_cafe_roleplay",
+    "sleep_clinic_roleplay",
+  ] as const) {
+    let capturedPromptText = "";
+    const planner = new ScriptPlanner({
+      apiKey: "test-roleplay-key",
+      fetchFn: async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as {
+          contents: Array<{ parts: Array<{ text: string }> }>;
+        };
+        capturedPromptText = body.contents[0]?.parts[0]?.text ?? "";
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  role: "model",
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        title: PRESET_MAP[presetId].titleJa,
+                        segments: [
+                          {
+                            text: "こんばんは。今夜もゆっくり休めるように、ここでそっと寄り添いますね。",
+                            pauseAfterMs: 1000,
+                          },
+                          {
+                            text: "<breath> 深く息を吸って、肩の力をすっと抜いていきましょうね。",
+                            pauseAfterMs: 1400,
+                          },
+                          {
+                            text: "このまま穏やかな眠りに包まれますように。<short pause> おやすみなさい。",
+                            pauseAfterMs: 2200,
+                          },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+                finishReason: "STOP",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const planned = await planner.plan({
+      presetId,
+      durationTargetMin: 1,
+      triggerIntensity: "medium",
+    });
+
+    assert.equal(planned.presetId, presetId);
+    assert.equal(planned.lockedStyle, PRESET_MAP[presetId].lockedStyle);
+    assert.ok(capturedPromptText.includes(PRESET_MAP[presetId].titleJa));
+    assert.ok(capturedPromptText.includes("ロールプレイ設定:"));
+
+    const allowedPalette = new Set(PRESET_TRIGGER_PALETTES[presetId]);
+    let cueCount = 0;
+    for (const seg of planned.segments) {
+      assert.ok(seg.panStart >= -0.85 && seg.panStart <= 0.85);
+      assert.ok(seg.panEnd >= -0.85 && seg.panEnd <= 0.85);
+      for (const cue of seg.triggers ?? []) {
+        cueCount += 1;
+        assert.equal(allowedPalette.has(cue.triggerId), true);
+      }
+    }
+    assert.ok(cueCount >= 2, `Expected trigger cues for ${presetId}`);
+  }
 });

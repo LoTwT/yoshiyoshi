@@ -19,7 +19,11 @@ import {
   type PresetsResponse,
 } from "@yoshiyoshi/shared";
 import { expect, open, test, type StubRequest, type StubResponse } from "nsh/test";
-import { PREFERENCES_STORAGE_KEY } from "./src/preferences";
+import {
+  MAX_PREFERENCES_BYTES,
+  PREFERENCES_STORAGE_KEY,
+  utf8ByteLength,
+} from "./src/preferences";
 
 const HEALTH_STUB: HealthResponse = {
   ok: true,
@@ -1720,4 +1724,539 @@ test("R3: voice preview auto-renews expired 403 sampleUrl once and renders persi
   expect(
     app.texts().some((line) => line.includes("Persistent stream failure")),
   ).toBe(true);
+});
+
+test("PR7: Create view presents all 6 presets (including rainy_cafe_roleplay and sleep_clinic_roleplay) and submits selected roleplay preset", async () => {
+  const createdPayloads: Array<Record<string, unknown>> = [];
+
+  const app = await open("./App.tsx", {
+    width: 760,
+    height: 1700,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/episodes": {
+        status: 200,
+        body: { episodes: [] },
+      },
+      "POST http://127.0.0.1:8787/api/episodes": (req) => {
+        const parsed = JSON.parse(String(req.body ?? "{}")) as Record<
+          string,
+          unknown
+        >;
+        createdPayloads.push(parsed);
+        return {
+          status: 202,
+          body: makeEpisode({
+            id: "ep_roleplay_01",
+            title: "眠りのカウンセリング",
+            presetId: String(parsed.presetId ?? "sleep_clinic_roleplay") as EpisodeSummary["presetId"],
+            voice: String(parsed.voice ?? "Despina") as EpisodeSummary["voice"],
+            durationTargetMin: Number(parsed.durationTargetMin ?? 3) as EpisodeSummary["durationTargetMin"],
+            status: "ready",
+            progressDone: 3,
+            progressTotal: 3,
+          }),
+        };
+      },
+    }),
+  });
+
+  await app.press("id:nav-tab-create");
+  await app.waitFor("id:preset-option-rainy_cafe_roleplay");
+  expect(app.shows("id:preset-option-yoshiyoshi_comfort")).toBe(true);
+  expect(app.shows("id:preset-option-sleep_breathing")).toBe(true);
+  expect(app.shows("id:preset-option-rainy_night_talk")).toBe(true);
+  expect(app.shows("id:preset-option-goodnight_counting")).toBe(true);
+  expect(app.shows("id:preset-option-rainy_cafe_roleplay")).toBe(true);
+  expect(app.shows("id:preset-option-sleep_clinic_roleplay")).toBe(true);
+  expect(app.texts()).toContain("雨の夜カフェ");
+  expect(app.texts()).toContain("眠りのカウンセリング");
+
+  // Select rainy_cafe_roleplay -> defaults to Aoede + rain
+  await app.press("id:preset-option-rainy_cafe_roleplay");
+  await app.press("id:preset-option-sleep_clinic_roleplay");
+  await app.press("id:create-submit-btn");
+
+  await app.waitUntil(() => createdPayloads.length === 1);
+  expect(createdPayloads[0]?.presetId).toBe("sleep_clinic_roleplay");
+  expect(createdPayloads[0]?.voice).toBe("Despina");
+  expect(createdPayloads[0]?.ambient).toBe("night_breeze");
+});
+
+test("PR7: Player script viewer supports read-only mode, inline segment editing, player audio reload with updated version, quota refresh, and < 4 KiB Storage budget", async () => {
+  const curatedEp = makeEpisode({
+    id: "curated_readonly_01",
+    visibility: "public_curated",
+    title: "厳選・雨の夜カフェ",
+    presetId: "rainy_cafe_roleplay",
+    voice: "Aoede",
+    status: "ready",
+    audioUrl: "/api/audio/curated_readonly_01",
+  });
+  const editableEp = makeEpisode({
+    id: "ep_editable_01",
+    visibility: "private",
+    title: "マイ・雨の夜カフェ",
+    presetId: "rainy_cafe_roleplay",
+    voice: "Aoede",
+    status: "ready",
+    durationActualSec: 40,
+    audioUrl: "/api/audio/ep_editable_01?exp=1999999999&sig=sig_v1&v=1000",
+  });
+
+  const regenRequests: Array<Record<string, unknown>> = [];
+  let meQuotaCalls = 0;
+
+  const app = await open("./App.tsx", {
+    width: 760,
+    height: 1900,
+    host: {
+      handlers: {
+        "yoshi.audio.capabilities": {
+          gainBridge: true,
+          volumeReadOnly: false,
+          mediaSession: true,
+        },
+        "yoshi.audio.mediaSession": null,
+      },
+    },
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/me": () => {
+        meQuotaCalls += 1;
+        const used = regenRequests.length > 0 ? 4 : 3;
+        return {
+          status: 200,
+          body: {
+            authenticated: true,
+            authMode: "invite",
+            role: "invite",
+            ownerId: "inv_alice",
+            label: "Alice",
+            quota: {
+              dayBucket: "2027-01-02",
+              timezone: "Asia/Tokyo",
+              dailyLimitMinutes: 10,
+              usedMinutes: used,
+              remainingMinutes: 10 - used,
+            },
+          },
+        };
+      },
+      "GET http://127.0.0.1:8787/api/episodes": {
+        status: 200,
+        body: { episodes: [curatedEp, editableEp] },
+      },
+      "GET http://127.0.0.1:8787/api/episodes/curated_readonly_01": {
+        status: 200,
+        body: {
+          ...curatedEp,
+          canRegenerateSegments: false,
+          segments: [
+            {
+              index: 0,
+              text: "雨の音が静かに響いていますね。",
+              pauseAfterMs: 1200,
+              panStart: -0.35,
+              panEnd: -0.35,
+            },
+          ],
+        },
+      },
+      "GET http://127.0.0.1:8787/api/episodes/ep_editable_01": {
+        status: 200,
+        body: {
+          ...editableEp,
+          canRegenerateSegments: true,
+          segments: [
+            {
+              index: 0,
+              text: "いらっしゃいませ。今夜もゆっくりどうぞ。",
+              pauseAfterMs: 1000,
+              panStart: -0.35,
+              panEnd: -0.35,
+            },
+            {
+              index: 1,
+              text: "温かい飲み物を置いておきますね。",
+              pauseAfterMs: 1500,
+              panStart: 0.35,
+              panEnd: 0.35,
+            },
+          ],
+        },
+      },
+      "POST http://127.0.0.1:8787/api/episodes/ep_editable_01/segments/1/regenerate":
+        (req) => {
+          const body = JSON.parse(String(req.body ?? "{}")) as Record<
+            string,
+            unknown
+          >;
+          regenRequests.push(body);
+          return {
+            status: 200,
+            body: {
+              regeneratedIndex: 1,
+              audioVersion: "2000",
+              episode: {
+                ...editableEp,
+                durationActualSec: 44,
+                audioUrl:
+                  "/api/audio/ep_editable_01?exp=1999999999&sig=sig_v2&v=2000",
+                canRegenerateSegments: true,
+                segments: [
+                  {
+                    index: 0,
+                    text: "いらっしゃいませ。今夜もゆっくりどうぞ。",
+                    pauseAfterMs: 1000,
+                    panStart: -0.35,
+                    panEnd: -0.35,
+                  },
+                  {
+                    index: 1,
+                    text: String(body.text ?? "温かい飲み物を置いておきますね。"),
+                    pauseAfterMs: Number(body.pauseAfterMs ?? 1500),
+                    panStart: Number(body.pan ?? 0.35),
+                    panEnd: Number(body.pan ?? 0.35),
+                  },
+                ],
+              },
+            },
+          };
+        },
+    }),
+  });
+
+  // 1) Open curated episode -> read-only script viewer, no edit button
+  await app.waitFor("id:episode-open-curated_readonly_01");
+  await app.press("id:episode-open-curated_readonly_01");
+  await app.waitFor("id:player-script-toggle");
+  await app.press("id:player-script-toggle");
+  await app.waitFor("id:player-script-readonly-badge");
+  expect(app.shows("id:segment-row-0")).toBe(true);
+  expect(app.texts()).toContain("雨の音が静かに響いていますね。");
+  expect(app.shows("id:segment-edit-btn-0")).toBe(false);
+
+  // 2) Switch to editable private episode -> open script panel -> edit segment 1
+  await app.press("id:nav-tab-library");
+  await app.waitFor("id:episode-open-ep_editable_01");
+  await app.press("id:episode-open-ep_editable_01");
+  await app.press("id:player-script-toggle");
+  await app.waitFor("id:segment-edit-btn-1");
+  expect(app.shows("id:player-script-readonly-badge")).toBe(false);
+
+  await app.press("id:segment-edit-btn-1");
+  await app.waitFor("id:segment-editor-1");
+
+  // Disallowed <whisper> tag shows inline validation error and blocks submit
+  await app.clear("id:segment-edit-text-1");
+  await app.type("id:segment-edit-text-1", "<whisper>だめ</whisper>");
+  await app.waitFor("id:segment-edit-validation-error");
+
+  // Valid edit: text + pan (-0.75) + pause (2500ms) -> submit
+  await app.clear("id:segment-edit-text-1");
+  await app.type(
+    "id:segment-edit-text-1",
+    "カモミールティーをどうぞ。<short pause> ゆっくり休んでね。",
+  );
+  await app.press("id:segment-edit-pan-1--0.75");
+  await app.press("id:segment-edit-pause-1-2500");
+
+  const meCallsBeforeSubmit = meQuotaCalls;
+  await app.press("id:segment-regenerate-submit-1");
+  await app.waitFor("id:segment-regen-notice");
+
+  expect(regenRequests.length).toBe(1);
+  expect(regenRequests[0]).toEqual({
+    text: "カモミールティーをどうぞ。<short pause> ゆっくり休んでね。",
+    pan: -0.75,
+    pauseAfterMs: 2500,
+  });
+  expect(app.texts()).toContain(
+    "カモミールティーをどうぞ。<short pause> ゆっくり休んでね。",
+  );
+
+  // Quota refreshed after regeneration
+  await app.waitUntil(() => meQuotaCalls > meCallsBeforeSubmit);
+
+  // Pressing play now opens the new versioned MP3 URL (v=2000)!
+  await app.press("id:player-play-toggle");
+  expect(
+    app
+      .audio()
+      .some(
+        (c) =>
+          c.command === "open" &&
+          c.src.includes("sig=sig_v2&v=2000"),
+      ),
+  ).toBe(true);
+
+  // Storage payload remains well below 4 KiB (scripts are never persisted in Storage)
+  const rawPrefs = app.storage()[PREFERENCES_STORAGE_KEY] ?? "{}";
+  expect(utf8ByteLength(rawPrefs)).toBeLessThan(MAX_PREFERENCES_BYTES);
+  expect(rawPrefs.includes("カモミールティー")).toBe(false);
+});
+
+test("PR7: Switching episode or invite code while segment regeneration is in flight prevents stale response crosstalk", async () => {
+  const epA = makeEpisode({
+    id: "ep_race_a",
+    visibility: "private",
+    title: "エピソードA",
+    presetId: "rainy_cafe_roleplay",
+    voice: "Aoede",
+    status: "ready",
+    audioUrl: "/api/audio/ep_race_a?exp=1999999999&sig=sig_a1&v=100",
+  });
+  const epB = makeEpisode({
+    id: "ep_race_b",
+    visibility: "private",
+    title: "エピソードB",
+    presetId: "sleep_clinic_roleplay",
+    voice: "Despina",
+    status: "ready",
+    audioUrl: "/api/audio/ep_race_b?exp=1999999999&sig=sig_b1&v=100",
+  });
+
+  let resolveRegenA: ((res: { status: number; body: unknown }) => void) | null =
+    null;
+
+  const app = await open("./App.tsx", {
+    width: 760,
+    height: 1800,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/episodes": {
+        status: 200,
+        body: { episodes: [epA, epB] },
+      },
+      "GET http://127.0.0.1:8787/api/episodes/ep_race_a": {
+        status: 200,
+        body: {
+          ...epA,
+          canRegenerateSegments: true,
+          segments: [
+            {
+              index: 0,
+              text: "元のA台詞です。",
+              pauseAfterMs: 1000,
+              panStart: 0,
+              panEnd: 0,
+            },
+          ],
+        },
+      },
+      "GET http://127.0.0.1:8787/api/episodes/ep_race_b": {
+        status: 200,
+        body: {
+          ...epB,
+          canRegenerateSegments: true,
+          segments: [
+            {
+              index: 0,
+              text: "元のB台詞です。",
+              pauseAfterMs: 1500,
+              panStart: 0,
+              panEnd: 0,
+            },
+          ],
+        },
+      },
+      "POST http://127.0.0.1:8787/api/episodes/ep_race_a/segments/0/regenerate":
+        () =>
+          new Promise((resolve) => {
+            resolveRegenA = resolve;
+          }),
+    }),
+  });
+
+  // Start regeneration on Episode A (empty `{}` re-roll)
+  await app.waitFor("id:episode-open-ep_race_a");
+  await app.press("id:episode-open-ep_race_a");
+  await app.press("id:player-script-toggle");
+  await app.waitFor("id:segment-edit-btn-0");
+  await app.press("id:segment-edit-btn-0");
+  await app.press("id:segment-regenerate-submit-0");
+  await app.waitUntil(() => resolveRegenA !== null);
+
+  // Switch to Episode B before A's regeneration finishes!
+  await app.press("id:nav-tab-library");
+  await app.waitFor("id:episode-open-ep_race_b");
+  await app.press("id:episode-open-ep_race_b");
+  await app.press("id:player-script-toggle");
+  await app.waitFor("id:segment-row-0");
+  expect(app.texts()).toContain("エピソードB");
+  expect(app.texts()).toContain("元のB台詞です。");
+
+  // Resolve stale A response now -> MUST NOT overwrite Player (still showing Episode B)!
+  resolveRegenA!({
+    status: 200,
+    body: {
+      regeneratedIndex: 0,
+      audioVersion: "999",
+      episode: {
+        ...epA,
+        audioUrl: "/api/audio/ep_race_a?exp=1999999999&sig=sig_a2&v=999",
+        canRegenerateSegments: true,
+        segments: [
+          {
+            index: 0,
+            text: "古いAの再生成結果（混入禁止）",
+            pauseAfterMs: 1000,
+            panStart: 0,
+            panEnd: 0,
+          },
+        ],
+      },
+    },
+  });
+
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(app.texts()).toContain("エピソードB");
+  expect(app.texts()).toContain("元のB台詞です。");
+  expect(app.texts()).not.toContain("古いAの再生成結果（混入禁止）");
+  expect(app.shows("id:segment-regen-notice")).toBe(false);
+});
+
+test("PR7: Clearing/switching invite token while segment regeneration is in flight prevents stale response writeback, and empty {} re-roll sends empty JSON body", async () => {
+  const epPrivate = makeEpisode({
+    id: "ep_token_race_01",
+    visibility: "private",
+    title: "トークン切替テスト",
+    presetId: "rainy_cafe_roleplay",
+    voice: "Aoede",
+    status: "ready",
+    audioUrl: "/api/audio/ep_token_race_01?exp=1999999999&sig=sig_t1&v=100",
+  });
+
+  const capturedBodies: unknown[] = [];
+  let resolveRegen: ((res: { status: number; body: unknown }) => void) | null =
+    null;
+
+  const app = await open("./App.tsx", {
+    width: 760,
+    height: 1800,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/me": (req) => {
+        const auth = req.headers.authorization ?? req.headers.Authorization ?? "";
+        if (auth === "Bearer yoshi_alice_token") {
+          return {
+            status: 200,
+            body: {
+              authenticated: true,
+              authMode: "invite",
+              role: "invite",
+              ownerId: "inv_alice",
+              label: "Alice",
+              quota: {
+                dayBucket: "2027-01-02",
+                timezone: "Asia/Tokyo",
+                dailyLimitMinutes: 10,
+                usedMinutes: 2,
+                remainingMinutes: 8,
+              },
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            authenticated: false,
+            authMode: "invite",
+            role: "visitor",
+            ownerId: null,
+            label: null,
+            quota: null,
+          },
+        };
+      },
+      "GET http://127.0.0.1:8787/api/episodes": (req) => {
+        const auth = req.headers.authorization ?? req.headers.Authorization ?? "";
+        return {
+          status: 200,
+          body: {
+            episodes:
+              auth === "Bearer yoshi_alice_token" ? [epPrivate] : [],
+          },
+        };
+      },
+      "GET http://127.0.0.1:8787/api/episodes/ep_token_race_01": {
+        status: 200,
+        body: {
+          ...epPrivate,
+          canRegenerateSegments: true,
+          segments: [
+            {
+              index: 0,
+              text: "そのまま再抽選する台詞です。",
+              pauseAfterMs: 1500,
+              panStart: 0,
+              panEnd: 0,
+            },
+          ],
+        },
+      },
+      "POST http://127.0.0.1:8787/api/episodes/ep_token_race_01/segments/0/regenerate":
+        (req) => {
+          capturedBodies.push(JSON.parse(String(req.body ?? "{}")));
+          return new Promise((resolve) => {
+            resolveRegen = resolve;
+          });
+        },
+    }),
+  });
+
+  // Authenticate with Alice's invite token
+  await app.press("id:nav-tab-settings");
+  await app.waitFor("id:settings-invite-input");
+  await app.type("id:settings-invite-input", "yoshi_alice_token");
+  await app.press("id:settings-validate-btn");
+  await app.waitUntil(() =>
+    app.texts().some((line) => line.includes("認証を確認しました")),
+  );
+
+  // Open Alice's private episode, open segment editor, and submit WITHOUT changing text/pan/pause (empty `{}` re-roll)
+  await app.press("id:nav-tab-library");
+  await app.waitFor("id:episode-open-ep_token_race_01");
+  await app.press("id:episode-open-ep_token_race_01");
+  await app.press("id:player-script-toggle");
+  await app.waitFor("id:segment-edit-btn-0");
+  await app.press("id:segment-edit-btn-0");
+  await app.press("id:segment-regenerate-submit-0");
+  await app.waitUntil(() => resolveRegen !== null);
+  expect(capturedBodies).toEqual([{}]);
+
+  // Clear invite token while regeneration is in flight -> private episode evicted from Player!
+  await app.press("id:nav-tab-settings");
+  await app.waitFor("id:settings-clear-token-btn");
+  await app.press("id:settings-clear-token-btn");
+  await app.waitUntil(() =>
+    app.texts().some((line) => line.includes("招待コードをクリアしました")),
+  );
+
+  // Resolve stale regeneration response -> MUST NOT leak back into Player or Library!
+  resolveRegen!({
+    status: 200,
+    body: {
+      regeneratedIndex: 0,
+      audioVersion: "888",
+      episode: {
+        ...epPrivate,
+        audioUrl: "/api/audio/ep_token_race_01?exp=1999999999&sig=sig_t2&v=888",
+        canRegenerateSegments: true,
+        segments: [
+          {
+            index: 0,
+            text: "退避後の古い応答（混入禁止）",
+            pauseAfterMs: 1500,
+            panStart: 0,
+            panEnd: 0,
+          },
+        ],
+      },
+    },
+  });
+
+  await Promise.resolve();
+  await Promise.resolve();
+  await app.press("id:nav-tab-player");
+  expect(app.shows("id:player-empty-card")).toBe(true);
+  expect(app.texts()).not.toContain("退避後の古い応答（混入禁止）");
 });
