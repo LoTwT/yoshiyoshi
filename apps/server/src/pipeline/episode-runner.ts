@@ -38,6 +38,7 @@ import {
   type EpisodeRepository,
   type StoredEpisodeRecord,
 } from "../storage/episode-repository.ts";
+import type { SegmentStore } from "../storage/segment-store.ts";
 
 export const DEFAULT_PIPELINE_CONCURRENCY = 2;
 
@@ -58,6 +59,7 @@ export interface AudioMasterLike {
 export interface EpisodeRunnerOptions {
   readonly repository: EpisodeRepository;
   readonly audioStore: AudioStore;
+  readonly segmentStore?: SegmentStore;
   readonly tempDir: string;
   readonly triggersDir?: string;
   readonly onTriggerWarning?: (warning: TriggerWarning) => void;
@@ -120,6 +122,7 @@ export function mapPipelineErrorToCode(
 export class EpisodeRunner {
   private readonly repository: EpisodeRepository;
   private readonly audioStore: AudioStore;
+  private readonly segmentStore?: SegmentStore;
   private readonly tempDir: string;
   private readonly triggersDir?: string;
   private readonly onTriggerWarning?: (warning: TriggerWarning) => void;
@@ -134,6 +137,7 @@ export class EpisodeRunner {
   constructor(options: EpisodeRunnerOptions) {
     this.repository = options.repository;
     this.audioStore = options.audioStore;
+    this.segmentStore = options.segmentStore;
     this.tempDir = path.resolve(options.tempDir);
     this.triggersDir = options.triggersDir
       ? path.resolve(options.triggersDir)
@@ -293,11 +297,20 @@ export class EpisodeRunner {
           signal: jobController.signal,
         });
 
-        const segWavPath = path.join(
-          jobTempDir,
-          `seg-${String(i).padStart(3, "0")}.wav`,
-        );
-        await writeFile(segWavPath, synthesized.extracted.wavBuffer);
+        const segWavPath =
+          this.segmentStore !== undefined
+            ? await this.segmentStore.writeSegmentWav(
+                record.id,
+                i,
+                synthesized.extracted.wavBuffer,
+              )
+            : path.join(
+                jobTempDir,
+                `seg-${String(i).padStart(3, "0")}.wav`,
+              );
+        if (this.segmentStore === undefined) {
+          await writeFile(segWavPath, synthesized.extracted.wavBuffer);
+        }
         segmentWavPaths.push(segWavPath);
 
         this.repository.updateSynthesisProgress(
@@ -371,12 +384,17 @@ export class EpisodeRunner {
       }
 
       // Stage 4: ready (atomically commits `usage_ledger`)
-      this.repository.markReady({
+      const markedReady = this.repository.markReady({
         id: record.id,
         audioKey,
         durationActualSec: binauralResult.wav.durationSec,
       });
+      if (!markedReady) {
+        await this.audioStore.delete(audioKey).catch(() => false);
+        await this.segmentStore?.deleteEpisodeSegments(record.id).catch(() => false);
+      }
     } catch (error) {
+      await this.segmentStore?.deleteEpisodeSegments(record.id).catch(() => false);
       const errorCode = mapPipelineErrorToCode(error, {
         timedOutByEpisodeBudget,
         shuttingDown: this.shuttingDown,

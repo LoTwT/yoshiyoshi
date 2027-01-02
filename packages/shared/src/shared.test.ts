@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  ALLOWED_INLINE_TAGS,
   AMBIENTS,
   AMBIENT_IDS,
   AMBIENT_MAP,
@@ -21,6 +22,12 @@ import {
   PRESETS,
   PRESET_IDS,
   PRESET_MAP,
+  REGENERATE_SEGMENT_PAUSE_MAX_MS,
+  REGENERATE_SEGMENT_PAUSE_MIN_MS,
+  REGENERATE_SEGMENT_TEXT_MAX_CHARS,
+  REGENERATE_SEGMENT_TEXT_MIN_CHARS,
+  SEGMENT_EDIT_PAN_OPTIONS,
+  SEGMENT_EDIT_PAUSE_OPTIONS_MS,
   SLEEP_TIMER_OPTIONS,
   TRIGGERS,
   TRIGGER_GAIN_DB_BOUNDS,
@@ -30,6 +37,7 @@ import {
   VOICES,
   VOICE_IDS,
   VOICE_MAP,
+  isAllowedInlineTag,
   isAmbientMeta,
   isAnyVoiceId,
   isAuthMeResponse,
@@ -43,6 +51,7 @@ import {
   isMixUrlResponse,
   isPresetMeta,
   isPresetsResponse,
+  isRegenerateSegmentResponse,
   isTriggerCue,
   isTriggerId,
   isTriggerIntensity,
@@ -52,13 +61,14 @@ import {
   validateCreateCustomVoiceRequest,
   validateCreateEpisodeRequest,
   validatePatchEpisodeRequest,
+  validateRegenerateSegmentRequest,
   validateTriggerCue,
   type PresetsResponse,
 } from "./index.ts";
 import { buildCatalogMap } from "./presets.ts";
 
-test("preset catalog enforces locked style and pause bounds", () => {
-  assert.equal(PRESETS.length, 4);
+test("preset catalog enforces locked style and pause bounds across all 6 presets", () => {
+  assert.equal(PRESETS.length, 6);
   assert.equal(VOICES.length, 4);
   assert.equal(AMBIENTS.length, 4);
   assert.deepEqual(GAIN_STEPS, [0, 20, 40, 60, 80]);
@@ -68,6 +78,12 @@ test("preset catalog enforces locked style and pause bounds", () => {
 
   assert.equal(PRESET_MAP.sleep_breathing.pauseMaxMs, 6000);
   assert.equal(PRESET_MAP.yoshiyoshi_comfort.pauseMaxMs, 2500);
+  assert.equal(PRESET_MAP.rainy_cafe_roleplay.titleJa, "雨の夜カフェ");
+  assert.equal(PRESET_MAP.rainy_cafe_roleplay.defaultAmbient, "rain");
+  assert.equal(PRESET_MAP.rainy_cafe_roleplay.defaultVoice, "Aoede");
+  assert.equal(PRESET_MAP.sleep_clinic_roleplay.titleJa, "眠りのカウンセリング");
+  assert.equal(PRESET_MAP.sleep_clinic_roleplay.defaultAmbient, "night_breeze");
+  assert.equal(PRESET_MAP.sleep_clinic_roleplay.defaultVoice, "Despina");
   for (const preset of PRESETS) {
     assert.equal(isPresetMeta(preset), true);
     assert.ok(preset.lockedStyle.length > 20);
@@ -174,14 +190,21 @@ test("isPresetsResponse validates item structures and rejects malformed or empty
   assert.equal(
     isPresetsResponse({
       ...validPayload,
-      presets: [null, null, null, null],
+      presets: [null, null, null, null, null, null],
     }),
     false,
   );
   assert.equal(
     isPresetsResponse({
       ...validPayload,
-      presets: [PRESETS[0], PRESETS[0], PRESETS[2], PRESETS[3]],
+      presets: [
+        PRESETS[0],
+        PRESETS[0],
+        PRESETS[2],
+        PRESETS[3],
+        PRESETS[4],
+        PRESETS[5],
+      ],
     }),
     false,
   );
@@ -578,6 +601,206 @@ test("custom designed voice constants, guards, and episode compatibility enforce
   );
   assert.equal(
     isEpisodeSummary({ ...customEpisodeSummary, voice: "not_a_voice" }),
+    false,
+  );
+});
+
+test("validateRegenerateSegmentRequest, isRegenerateSegmentResponse, and EpisodeDetail.canRegenerateSegments enforce strict boundaries", () => {
+  assert.deepEqual(ALLOWED_INLINE_TAGS, ["<short pause>", "<breath>", "<sigh>"]);
+  assert.equal(isAllowedInlineTag("<short pause>"), true);
+  assert.equal(isAllowedInlineTag("<breath>"), true);
+  assert.equal(isAllowedInlineTag("<sigh>"), true);
+  assert.equal(isAllowedInlineTag("<whisper>"), false);
+  assert.equal(REGENERATE_SEGMENT_TEXT_MIN_CHARS, 1);
+  assert.equal(REGENERATE_SEGMENT_TEXT_MAX_CHARS, 320);
+  assert.equal(REGENERATE_SEGMENT_PAUSE_MIN_MS, 200);
+  assert.equal(REGENERATE_SEGMENT_PAUSE_MAX_MS, 6000);
+  assert.deepEqual(SEGMENT_EDIT_PAN_OPTIONS, [-0.75, -0.35, 0, 0.35, 0.75]);
+  assert.deepEqual(SEGMENT_EDIT_PAUSE_OPTIONS_MS, [500, 1000, 1500, 2500, 4000]);
+
+  // Empty object `{}` is valid (pure re-roll with new seed)
+  assert.deepEqual(validateRegenerateSegmentRequest({}), { ok: true, value: {} });
+  assert.equal(validateRegenerateSegmentRequest(null).ok, false);
+  assert.equal(validateRegenerateSegmentRequest([]).ok, false);
+
+  // Valid text with allowed inline tags, boundary pan & pauseAfterMs
+  const validFull = validateRegenerateSegmentRequest({
+    text: "  こんばんは。<short pause> ゆっくり深呼吸しましょうね。<breath> おやすみ。<sigh>  ",
+    pan: -0.85,
+    pauseAfterMs: 6000,
+  });
+  assert.deepEqual(validFull, {
+    ok: true,
+    value: {
+      text: "こんばんは。<short pause> ゆっくり深呼吸しましょうね。<breath> おやすみ。<sigh>",
+      pan: -0.85,
+      pauseAfterMs: 6000,
+    },
+  });
+
+  // -0 normalizes to 0; min boundaries accepted
+  const minBounds = validateRegenerateSegmentRequest({
+    text: "あ",
+    pan: -0,
+    pauseAfterMs: 200,
+  });
+  assert.equal(minBounds.ok, true);
+  if (minBounds.ok) {
+    assert.equal(Object.is(minBounds.value.pan, 0), true);
+  }
+  assert.equal(
+    validateRegenerateSegmentRequest({
+      text: "あ".repeat(320),
+      pan: 0.85,
+      pauseAfterMs: 1500,
+    }).ok,
+    true,
+  );
+
+  // Reject disallowed text values & inline tags
+  assert.equal(validateRegenerateSegmentRequest({ text: "" }).ok, false);
+  assert.equal(validateRegenerateSegmentRequest({ text: "   " }).ok, false);
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "あ".repeat(321) }).ok,
+    false,
+  );
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "改行\n禁止" }).ok,
+    false,
+  );
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "制御\u0007文字" }).ok,
+    false,
+  );
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "<whisper>おやすみ</whisper>" }).ok,
+    false,
+  );
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "<laugh>おやすみ" }).ok,
+    false,
+  );
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "<SHORT PAUSE>おやすみ" }).ok,
+    false,
+  );
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "＜breath＞おやすみ" }).ok,
+    false,
+  );
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "おやすみ < 未閉じ" }).ok,
+    false,
+  );
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "おやすみ > 孤立" }).ok,
+    false,
+  );
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "<short pause> <breath>" }).ok,
+    false,
+  );
+  // F2: punctuation-only strings outside inline tags must be rejected
+  assert.equal(validateRegenerateSegmentRequest({ text: "。。。" }).ok, false);
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "<breath> …" }).ok,
+    false,
+  );
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "！？、。" }).ok,
+    false,
+  );
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "<short pause> ・・・ <sigh>" }).ok,
+    false,
+  );
+  // Spoken letters or digits alongside tags/punctuation are accepted
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "<breath> 1、2、3…" }).ok,
+    true,
+  );
+
+  // Reject invalid pan & pauseAfterMs
+  assert.equal(validateRegenerateSegmentRequest({ pan: -0.86 }).ok, false);
+  assert.equal(validateRegenerateSegmentRequest({ pan: 0.86 }).ok, false);
+  assert.equal(validateRegenerateSegmentRequest({ pan: Number.NaN }).ok, false);
+  assert.equal(
+    validateRegenerateSegmentRequest({ pan: Number.POSITIVE_INFINITY }).ok,
+    false,
+  );
+  assert.equal(validateRegenerateSegmentRequest({ pauseAfterMs: 199 }).ok, false);
+  assert.equal(validateRegenerateSegmentRequest({ pauseAfterMs: 6001 }).ok, false);
+  assert.equal(
+    validateRegenerateSegmentRequest({ pauseAfterMs: 1200.5 }).ok,
+    false,
+  );
+
+  // CreateEpisodeRequest supports both new roleplay presets
+  assert.equal(
+    validateCreateEpisodeRequest({
+      presetId: "rainy_cafe_roleplay",
+      voice: "Aoede",
+      durationTargetMin: 3,
+    }).ok,
+    true,
+  );
+  assert.equal(
+    validateCreateEpisodeRequest({
+      presetId: "sleep_clinic_roleplay",
+      voice: "Despina",
+      durationTargetMin: 5,
+    }).ok,
+    true,
+  );
+
+  // EpisodeDetail.canRegenerateSegments & RegenerateSegmentResponse guard
+  const detail = {
+    id: "ep_regen_01",
+    visibility: "private" as const,
+    title: "雨の夜カフェ",
+    presetId: "rainy_cafe_roleplay" as const,
+    voice: "Aoede" as const,
+    durationTargetMin: 1 as const,
+    durationActualSec: 42.5,
+    status: "ready" as const,
+    progressDone: 3,
+    progressTotal: 3,
+    errorCode: null,
+    audioUrl: "/api/audio/ep_regen_01?exp=1900000000&sig=abc&v=1735776000001",
+    createdAt: "2027-01-02T00:00:00.000Z",
+    expiresAt: "2027-01-09T00:00:00.000Z",
+    segments: [
+      { index: 0, text: "いらっしゃいませ。", pauseAfterMs: 1200, panStart: -0.35, panEnd: -0.35 },
+    ],
+    canRegenerateSegments: true,
+  };
+  assert.equal(isEpisodeDetail(detail), true);
+  assert.equal(
+    isEpisodeDetail({ ...detail, canRegenerateSegments: "yes" }),
+    false,
+  );
+  assert.equal(
+    isRegenerateSegmentResponse({
+      episode: detail,
+      regeneratedIndex: 0,
+      audioVersion: "1735776000001",
+    }),
+    true,
+  );
+  assert.equal(
+    isRegenerateSegmentResponse({
+      episode: detail,
+      regeneratedIndex: -1,
+      audioVersion: "1735776000001",
+    }),
+    false,
+  );
+  assert.equal(
+    isRegenerateSegmentResponse({
+      episode: detail,
+      regeneratedIndex: 0,
+      audioVersion: "",
+    }),
     false,
   );
 });

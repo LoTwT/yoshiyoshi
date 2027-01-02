@@ -99,6 +99,19 @@ export interface EpisodeSummary {
 
 export interface EpisodeDetail extends EpisodeSummary {
   readonly segments: readonly ScriptSegment[] | null;
+  readonly canRegenerateSegments?: boolean;
+}
+
+export interface RegenerateSegmentRequest {
+  readonly text?: string;
+  readonly pan?: number;
+  readonly pauseAfterMs?: number;
+}
+
+export interface RegenerateSegmentResponse {
+  readonly episode: EpisodeDetail;
+  readonly regeneratedIndex: number;
+  readonly audioVersion: string;
 }
 
 export interface CustomVoiceSummary {

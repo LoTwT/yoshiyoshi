@@ -9,6 +9,9 @@ import {
   PLAYBACK_MODES,
   PRESETS,
   PRESET_MAP,
+  REGENERATE_SEGMENT_TEXT_MAX_CHARS,
+  SEGMENT_EDIT_PAN_OPTIONS,
+  SEGMENT_EDIT_PAUSE_OPTIONS_MS,
   SLEEP_TIMER_OPTIONS,
   TRIGGERS,
   TRIGGER_INTENSITIES,
@@ -19,6 +22,7 @@ import {
   isVoiceId,
   validateCreateCustomVoiceRequest,
   validateCreateEpisodeRequest,
+  validateRegenerateSegmentRequest,
   type AmbientId,
   type AmbientMeta,
   type AnyVoiceId,
@@ -34,6 +38,8 @@ import {
   type PlaybackMode,
   type PresetId,
   type PresetMeta,
+  type RegenerateSegmentRequest,
+  type ScriptSegment,
   type SleepTimerMinutes,
   type TriggerIntensity,
   type TriggerMeta,
@@ -68,6 +74,8 @@ import {
   buildVoiceSampleAudioUrl,
   createApiClient,
   formatEpisodeStageLabel,
+  formatSegmentPanLabelJa,
+  formatSegmentPauseSecJa,
   formatTriggerIntensityBadgeJa,
   formatTriggerIntensityOptionJa,
   resolveExternalOpenUrl,
@@ -256,6 +264,7 @@ function App(): JSX.Element {
 
   // Auth & Quota (/api/me + Settings view) state
   const devToken = signal("");
+  const settingsTokenDraft = signal("");
   const showDevTokenInput = signal(false);
   const authMe = signal<AuthMeResponse | null>(null);
   const settingsBusy = signal(false);
@@ -309,6 +318,21 @@ function App(): JSX.Element {
   const progressTrackWidth = signal(280);
   const exportFeedback = signal<string | null>(null);
 
+  // Player Script Viewer & Single-Segment Editor state
+  const activeEpisodeDetail = signal<EpisodeDetail | null>(null);
+  const episodeDetailLoading = signal(false);
+  const episodeDetailError = signal<string | null>(null);
+  const scriptPanelExpanded = signal(false);
+  const editingSegmentIndex = signal<number | null>(null);
+  const editSegmentText = signal("");
+  const editSegmentPan = signal<number>(0);
+  const editSegmentPanDirty = signal(false);
+  const editSegmentPauseMs = signal<number>(1500);
+  const editSegmentPauseDirty = signal(false);
+  const regeneratingSegmentIndex = signal<number | null>(null);
+  const segmentRegenNotice = signal<string | null>(null);
+  const segmentRegenError = signal<string | null>(null);
+
   const apiBaseUrl = resolveRuntimeApiBaseUrl();
   const formatApiError = (err: unknown, fallbackJa: string): string =>
     describeApiError(err, fallbackJa, apiBaseUrl);
@@ -333,6 +357,52 @@ function App(): JSX.Element {
   let pollTimer: number | undefined = undefined;
   let pollGenerationSeq = 0;
   let libraryNeedsAuthRefresh = false;
+
+  // Monotonic player session epoch & abort controllers for detail fetch / segment regeneration.
+  let playerSessionEpoch = 0;
+  let detailFetchAbortController: AbortController | null = null;
+  let segmentRegenAbortController: AbortController | null = null;
+
+  const abortInFlightPlayerRequests = () => {
+    for (const ctrl of [
+      detailFetchAbortController,
+      segmentRegenAbortController,
+    ]) {
+      if (ctrl !== null) {
+        try {
+          ctrl.abort();
+        } catch {
+          // Ignore abort errors on already-settled controllers.
+        }
+      }
+    }
+    detailFetchAbortController = null;
+    segmentRegenAbortController = null;
+  };
+
+  const resetPlayerScriptState = (options?: {
+    readonly keepDetail?: boolean;
+  }) => {
+    playerSessionEpoch += 1;
+    abortInFlightPlayerRequests();
+    batch(() => {
+      episodeDetailLoading.set(false);
+      episodeDetailError.set(null);
+      editingSegmentIndex.set(null);
+      editSegmentText.set("");
+      editSegmentPan.set(0);
+      editSegmentPanDirty.set(false);
+      editSegmentPauseMs.set(1500);
+      editSegmentPauseDirty.set(false);
+      regeneratingSegmentIndex.set(null);
+      segmentRegenNotice.set(null);
+      segmentRegenError.set(null);
+      if (!options?.keepDetail) {
+        activeEpisodeDetail.set(null);
+        scriptPanelExpanded.set(false);
+      }
+    });
+  };
 
   // Monotonic auth-session epoch & abort controllers for custom voice async requests (R1).
   let voicesAuthEpoch = 0;
@@ -420,6 +490,12 @@ function App(): JSX.Element {
     },
     onEpisodeRenewed: (renewed) => {
       upsertEpisodeInLibrary(renewed);
+      if (
+        "segments" in renewed &&
+        adapter.episode()?.id === renewed.id
+      ) {
+        activeEpisodeDetail.set(renewed as EpisodeDetail);
+      }
     },
     onWillPlay: () => {
       stopVoicePreview();
@@ -485,6 +561,7 @@ function App(): JSX.Element {
       loadedEp.visibility === "private" &&
       (forceAll || !visibleIds.has(loadedEp.id))
     ) {
+      resetPlayerScriptState();
       adapter.clearEpisode();
       exportFeedback.set(null);
     }
@@ -503,6 +580,7 @@ function App(): JSX.Element {
   cleanup(() => {
     voicesAuthEpoch += 1;
     abortInFlightVoiceRequests();
+    resetPlayerScriptState();
     if (voicePreviewHostActionCleanup !== null) {
       try {
         voicePreviewHostActionCleanup();
@@ -761,6 +839,7 @@ function App(): JSX.Element {
       selectedGainStep.set(loaded.defaultGainStep);
       selectedTriggerIntensity.set(loaded.defaultTriggerIntensity);
       devToken.set(loaded.devToken);
+      settingsTokenDraft.set(loaded.devToken);
       if (loaded.devToken.length > 0) {
         showDevTokenInput.set(true);
       }
@@ -1241,12 +1320,231 @@ function App(): JSX.Element {
 
     const presetDefaultAmbient =
       PRESET_MAP[episode.presetId]?.defaultAmbient ?? prefs().defaultAmbient;
+    resetPlayerScriptState();
+    if ("segments" in episode && Array.isArray((episode as EpisodeDetail).segments)) {
+      activeEpisodeDetail.set(episode as EpisodeDetail);
+    }
     exportFeedback.set(null);
     adapter.loadEpisode(episode, {
       ambient: ambientOverride ?? presetDefaultAmbient,
       gainStep: gainOverride ?? prefs().defaultGainStep,
     });
     navigateToTab("player");
+  };
+
+  const snapToNearestOption = (
+    value: number,
+    options: readonly number[],
+  ): number => {
+    let best = options[0]!;
+    let bestDist = Math.abs(value - best);
+    for (let i = 1; i < options.length; i += 1) {
+      const candidate = options[i]!;
+      const dist = Math.abs(value - candidate);
+      if (dist < bestDist) {
+        best = candidate;
+        bestDist = dist;
+      }
+    }
+    return best;
+  };
+
+  const loadEpisodeDetailForPlayer = async (episodeId: string) => {
+    const myEpoch = playerSessionEpoch;
+    if (detailFetchAbortController !== null) {
+      try {
+        detailFetchAbortController.abort();
+      } catch {
+        // Ignore previous abort errors.
+      }
+    }
+    const controller = new AbortController();
+    detailFetchAbortController = controller;
+    episodeDetailLoading.set(true);
+    episodeDetailError.set(null);
+
+    try {
+      const detail = await api.getEpisode(episodeId, controller.signal);
+      if (
+        myEpoch !== playerSessionEpoch ||
+        controller.signal.aborted ||
+        adapter.episode()?.id !== episodeId
+      ) {
+        return;
+      }
+      activeEpisodeDetail.set(detail);
+      upsertEpisodeInLibrary(detail);
+    } catch (err) {
+      if (
+        myEpoch !== playerSessionEpoch ||
+        controller.signal.aborted ||
+        adapter.episode()?.id !== episodeId
+      ) {
+        return;
+      }
+      episodeDetailError.set(
+        formatApiError(err, "台本データの取得に失敗しました。"),
+      );
+    } finally {
+      if (detailFetchAbortController === controller) {
+        detailFetchAbortController = null;
+      }
+      if (myEpoch === playerSessionEpoch) {
+        episodeDetailLoading.set(false);
+      }
+    }
+  };
+
+  const handleToggleScriptPanel = () => {
+    const ep = adapter.episode();
+    if (!ep) return;
+    const nextExpanded = !scriptPanelExpanded();
+    scriptPanelExpanded.set(nextExpanded);
+    if (!nextExpanded) {
+      return;
+    }
+    const detail = activeEpisodeDetail();
+    if (
+      detail === null ||
+      detail.id !== ep.id ||
+      detail.segments === null ||
+      detail.canRegenerateSegments === undefined
+    ) {
+      void loadEpisodeDetailForPlayer(ep.id);
+    }
+  };
+
+  const handleOpenSegmentEditor = (seg: ScriptSegment) => {
+    if (regeneratingSegmentIndex() !== null) return;
+    if (editingSegmentIndex() === seg.index) {
+      editingSegmentIndex.set(null);
+      segmentRegenError.set(null);
+      return;
+    }
+    const avgPan = (seg.panStart + seg.panEnd) / 2;
+    batch(() => {
+      editingSegmentIndex.set(seg.index);
+      editSegmentText.set(seg.text);
+      editSegmentPan.set(snapToNearestOption(avgPan, SEGMENT_EDIT_PAN_OPTIONS));
+      editSegmentPanDirty.set(false);
+      editSegmentPauseMs.set(
+        snapToNearestOption(seg.pauseAfterMs, SEGMENT_EDIT_PAUSE_OPTIONS_MS),
+      );
+      editSegmentPauseDirty.set(false);
+      segmentRegenError.set(null);
+      segmentRegenNotice.set(null);
+    });
+  };
+
+  const buildRegeneratePayloadForSegment = (
+    seg: ScriptSegment,
+  ): RegenerateSegmentRequest => {
+    const payload: {
+      text?: string;
+      pan?: number;
+      pauseAfterMs?: number;
+    } = {};
+    const trimmed = editSegmentText().trim();
+    if (trimmed !== seg.text) {
+      payload.text = editSegmentText();
+    }
+    if (editSegmentPanDirty()) {
+      payload.pan = editSegmentPan();
+    }
+    if (editSegmentPauseDirty()) {
+      payload.pauseAfterMs = editSegmentPauseMs();
+    }
+    return payload;
+  };
+
+  const handleSubmitSegmentRegenerate = async (seg: ScriptSegment) => {
+    const ep = adapter.episode();
+    const detail = activeEpisodeDetail();
+    if (
+      !ep ||
+      !detail ||
+      detail.id !== ep.id ||
+      detail.canRegenerateSegments !== true ||
+      regeneratingSegmentIndex() !== null
+    ) {
+      return;
+    }
+
+    const requestPayload = buildRegeneratePayloadForSegment(seg);
+    const check = validateRegenerateSegmentRequest(requestPayload);
+    if (!check.ok) {
+      segmentRegenError.set(`入力内容をご確認ください: ${check.error}`);
+      return;
+    }
+
+    const myEpoch = playerSessionEpoch;
+    const myEpisodeId = ep.id;
+    const controller = new AbortController();
+    segmentRegenAbortController = controller;
+
+    batch(() => {
+      regeneratingSegmentIndex.set(seg.index);
+      segmentRegenError.set(null);
+      segmentRegenNotice.set(null);
+    });
+
+    try {
+      const res = await api.regenerateSegment(
+        myEpisodeId,
+        seg.index,
+        check.value,
+        {
+          devToken: devToken(),
+          signal: controller.signal,
+        },
+      );
+      if (
+        myEpoch !== playerSessionEpoch ||
+        controller.signal.aborted ||
+        adapter.episode()?.id !== myEpisodeId
+      ) {
+        return;
+      }
+
+      const currentAmbient = adapter.ambient();
+      const currentGainStep = adapter.ambientGainStep();
+      batch(() => {
+        activeEpisodeDetail.set(res.episode);
+        editingSegmentIndex.set(null);
+        editSegmentPanDirty.set(false);
+        editSegmentPauseDirty.set(false);
+        segmentRegenNotice.set(
+          `セグメント #${seg.index + 1} を再生成しました。新しい音声で再生できます。`,
+        );
+      });
+      upsertEpisodeInLibrary(res.episode);
+      adapter.loadEpisode(res.episode, {
+        ambient: currentAmbient,
+        gainStep: currentGainStep,
+      });
+      void refreshAuthMeQuietly();
+    } catch (err) {
+      if (
+        myEpoch !== playerSessionEpoch ||
+        controller.signal.aborted ||
+        adapter.episode()?.id !== myEpisodeId
+      ) {
+        return;
+      }
+      segmentRegenError.set(
+        formatApiError(
+          err,
+          `セグメント #${seg.index + 1} の再生成に失敗しました。`,
+        ),
+      );
+    } finally {
+      if (segmentRegenAbortController === controller) {
+        segmentRegenAbortController = null;
+      }
+      if (myEpoch === playerSessionEpoch) {
+        regeneratingSegmentIndex.set(null);
+      }
+    }
   };
 
   const toggleGuestLocalFavorite = async (
@@ -1322,7 +1620,11 @@ function App(): JSX.Element {
     try {
       await api.deleteEpisode(episode.id, { devToken: devToken() });
       episodes.update((list) => list.filter((item) => item.id !== episode.id));
-      if (adapter.episode()?.id === episode.id) {
+      if (
+        adapter.episode()?.id === episode.id ||
+        activeEpisodeDetail()?.id === episode.id
+      ) {
+        resetPlayerScriptState();
         adapter.clearEpisode();
       }
       if (activeGeneration()?.id === episode.id) {
@@ -1341,14 +1643,16 @@ function App(): JSX.Element {
 
   const handleValidateInviteToken = async () => {
     if (settingsBusy()) return;
-    const trimmed = devToken().trim();
-    devToken.set(trimmed);
+    const trimmed = settingsTokenDraft().trim();
+    settingsTokenDraft.set(trimmed);
     settingsBusy.set(true);
     settingsError.set(null);
     settingsFeedback.set(null);
 
     try {
       clearPrivateCustomVoicesState();
+      resetPlayerScriptState();
+      devToken.set(trimmed);
       const saved = await persistPreferencePatch({ devToken: trimmed });
       if (!saved.saved) {
         settingsError.set(
@@ -1417,6 +1721,8 @@ function App(): JSX.Element {
 
     try {
       clearPrivateCustomVoicesState();
+      resetPlayerScriptState();
+      settingsTokenDraft.set("");
       devToken.set("");
       await persistPreferencePatch({ devToken: "" });
       let nextAuthenticated = false;
@@ -2228,9 +2534,9 @@ function App(): JSX.Element {
               )}
             </If>
 
-            {/* 1. Scene Preset Selector (4 Japanese ASMR Scenarios) */}
+            {/* 1. Scene Preset Selector (6 Japanese ASMR Scenarios including Roleplay) */}
             <SectionCard
-              title="1. おやすみシナリオ（4種）"
+              title={`1. おやすみシナリオ（${availablePresets().length}種）`}
               subtitle="すべてのシナリオは穏やかな挨拶から徐々に眠りへ沈む構成です"
             >
               <View class="gap-2.5">
@@ -2708,10 +3014,12 @@ function App(): JSX.Element {
                       const prevTrimmed = devToken().trim();
                       const nextTrimmed = e.value.trim();
                       devToken.set(e.value);
+                      settingsTokenDraft.set(e.value);
                       void persistPreferencePatch({ devToken: e.value });
                       if (nextTrimmed !== prevTrimmed) {
                         libraryNeedsAuthRefresh = true;
                         clearPrivateCustomVoicesState();
+                        resetPlayerScriptState();
                         episodes.update((list) =>
                           list.filter((ep) => ep.visibility !== "private"),
                         );
@@ -3644,6 +3952,451 @@ function App(): JSX.Element {
                     </View>
                   </SectionCard>
 
+                  {/* Script Viewer & Single-Segment Editor Card */}
+                  <SectionCard
+                    testID="player-script-card"
+                    title="台本・編集"
+                    subtitle={
+                      activeEpisodeDetail()?.id === ep().id &&
+                      activeEpisodeDetail()?.segments
+                        ? `全 ${activeEpisodeDetail()!.segments!.length} セグメント${
+                            activeEpisodeDetail()!.canRegenerateSegments === true
+                              ? " · 各段の台詞・定位・間を再生成できます"
+                              : " · 閲覧のみ"
+                          }`
+                        : "各セグメントの日本語台本と定位・間を確認できます"
+                    }
+                    rightSlot={
+                      <View
+                        role="button"
+                        testID="player-script-toggle"
+                        onPress={() => handleToggleScriptPanel()}
+                        class="rounded-lg border border-border bg-secondary px-3 py-1.5"
+                        activeStyle={{ opacity: 0.8 }}
+                      >
+                        <Text class="text-xs font-medium text-secondary-foreground">
+                          {scriptPanelExpanded() ? "閉じる" : "台本を開く"}
+                        </Text>
+                      </View>
+                    }
+                  >
+                    <If when={scriptPanelExpanded()}>
+                      <View testID="player-script-body" class="gap-3">
+                        <If when={episodeDetailLoading()}>
+                          <Text
+                            testID="player-script-loading"
+                            class="text-xs text-muted-foreground"
+                          >
+                            台本を読み込んでいます...
+                          </Text>
+                        </If>
+
+                        <If when={episodeDetailError()}>
+                          {(errMsg) => (
+                            <View
+                              testID="player-script-error"
+                              class="rounded-xl border border-destructive/40 bg-destructive/15 px-3 py-2"
+                            >
+                              <Text class="text-xs text-destructive">
+                                {errMsg()}
+                              </Text>
+                            </View>
+                          )}
+                        </If>
+
+                        <If when={regeneratingSegmentIndex() !== null}>
+                          <View
+                            testID="segment-regen-progress"
+                            class="rounded-xl border border-primary/40 bg-primary/10 px-3.5 py-2.5"
+                          >
+                            <Text class="text-xs font-medium text-primary">
+                              {`セグメント #${(regeneratingSegmentIndex() ?? 0) + 1} を再生成し、バイノーラル整音を行っています… しばらくお待ちください。`}
+                            </Text>
+                          </View>
+                        </If>
+
+                        <If when={segmentRegenNotice()}>
+                          {(msg) => (
+                            <View
+                              testID="segment-regen-notice"
+                              class="rounded-xl border border-primary/30 bg-primary/10 px-3.5 py-2.5"
+                            >
+                              <Text class="text-xs text-primary">{msg()}</Text>
+                            </View>
+                          )}
+                        </If>
+
+                        <If when={segmentRegenError()}>
+                          {(errMsg) => (
+                            <View
+                              testID="segment-regen-error"
+                              class="rounded-xl border border-destructive/40 bg-destructive/15 px-3.5 py-2.5"
+                            >
+                              <Text class="text-xs text-destructive">
+                                {errMsg()}
+                              </Text>
+                            </View>
+                          )}
+                        </If>
+
+                        <If
+                          when={
+                            activeEpisodeDetail()?.id === ep().id &&
+                            !episodeDetailLoading()
+                          }
+                        >
+                          <If
+                            when={
+                              (activeEpisodeDetail()?.segments?.length ?? 0) > 0
+                            }
+                            else={
+                              <Text
+                                testID="player-script-empty"
+                                class="text-xs text-muted-foreground"
+                              >
+                                このエピソードの台本データはありません。
+                              </Text>
+                            }
+                          >
+                            <View class="gap-2.5">
+                              <If
+                                when={
+                                  activeEpisodeDetail()?.canRegenerateSegments !==
+                                  true
+                                }
+                              >
+                                <View
+                                  testID="player-script-readonly-badge"
+                                  class="rounded-xl border border-border bg-secondary/50 px-3 py-2"
+                                >
+                                  <Text class="text-xs text-muted-foreground">
+                                    閲覧のみ（厳選エピソードや分段キャッシュ未保持の旧エピソードは編集対象外です）
+                                  </Text>
+                                </View>
+                              </If>
+
+                              <Each
+                                of={activeEpisodeDetail()?.segments ?? []}
+                                key={(seg) => seg.index}
+                              >
+                                {(seg) => {
+                                  const isEditable = () =>
+                                    activeEpisodeDetail()
+                                      ?.canRegenerateSegments === true;
+                                  const isEditing = () =>
+                                    editingSegmentIndex() === seg().index;
+                                  const isRegeneratingThis = () =>
+                                    regeneratingSegmentIndex() === seg().index;
+                                  const editValidation = () =>
+                                    validateRegenerateSegmentRequest(
+                                      buildRegeneratePayloadForSegment(seg()),
+                                    );
+                                  return (
+                                    <View
+                                      testID={`segment-row-${seg().index}`}
+                                      class="rounded-xl border border-border bg-secondary/40 p-3 gap-2"
+                                    >
+                                      <View class="flex-row items-center justify-between gap-2">
+                                        <View class="flex-row flex-wrap items-center gap-1.5 flex-1">
+                                          <View class="rounded-md bg-primary/15 px-2 py-0.5">
+                                            <Text
+                                              class="text-xs font-semibold text-primary"
+                                              style={{
+                                                fontVariant: ["tabular-nums"],
+                                              }}
+                                            >
+                                              {`#${seg().index + 1}`}
+                                            </Text>
+                                          </View>
+                                          <Text
+                                            class="text-xs text-muted-foreground"
+                                            style={{
+                                              fontVariant: ["tabular-nums"],
+                                            }}
+                                          >
+                                            {`定位 ${formatSegmentPanLabelJa(seg().panStart, seg().panEnd)}`}
+                                          </Text>
+                                          <Text
+                                            class="text-xs text-muted-foreground"
+                                            style={{
+                                              fontVariant: ["tabular-nums"],
+                                            }}
+                                          >
+                                            {`· 間 ${formatSegmentPauseSecJa(seg().pauseAfterMs)}`}
+                                          </Text>
+                                        </View>
+
+                                        <If when={isEditable()}>
+                                          <View
+                                            role="button"
+                                            testID={`segment-edit-btn-${seg().index}`}
+                                            disabled={
+                                              regeneratingSegmentIndex() !== null
+                                            }
+                                            onPress={() =>
+                                              handleOpenSegmentEditor(seg())
+                                            }
+                                            class="rounded-lg border border-border bg-secondary px-2.5 py-1"
+                                            activeStyle={{ opacity: 0.75 }}
+                                            disabledStyle={{ opacity: 0.45 }}
+                                          >
+                                            <Text class="text-xs font-medium text-secondary-foreground">
+                                              {isEditing() ? "閉じる" : "編集"}
+                                            </Text>
+                                          </View>
+                                        </If>
+                                      </View>
+
+                                      <Text class="text-sm text-foreground leading-relaxed">
+                                        {seg().text}
+                                      </Text>
+
+                                      <If when={isEditing() && isEditable()}>
+                                        <View
+                                          testID={`segment-editor-${seg().index}`}
+                                          class="mt-1 rounded-xl border border-primary/30 bg-card p-3 gap-3"
+                                        >
+                                          <View class="gap-1.5">
+                                            <View class="flex-row items-center justify-between">
+                                              <Text class="text-xs font-medium text-foreground">
+                                                台詞テキスト（使用可能タグ: &lt;short pause&gt; / &lt;breath&gt; / &lt;sigh&gt;）
+                                              </Text>
+                                              <Text
+                                                class={`text-xs ${
+                                                  editSegmentText().trim()
+                                                    .length >
+                                                  REGENERATE_SEGMENT_TEXT_MAX_CHARS
+                                                    ? "text-destructive"
+                                                    : "text-muted-foreground"
+                                                }`}
+                                                style={{
+                                                  fontVariant: ["tabular-nums"],
+                                                }}
+                                              >
+                                                {`${editSegmentText().trim().length} / ${REGENERATE_SEGMENT_TEXT_MAX_CHARS}`}
+                                              </Text>
+                                            </View>
+                                            <Input
+                                              testID={`segment-edit-text-${seg().index}`}
+                                              value={editSegmentText()}
+                                              maxLength={
+                                                REGENERATE_SEGMENT_TEXT_MAX_CHARS
+                                              }
+                                              onChange={(e) => {
+                                                editSegmentText.set(e.value);
+                                                segmentRegenError.set(null);
+                                              }}
+                                              class="rounded-xl border border-border bg-input px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground"
+                                            />
+                                          </View>
+
+                                          {/* 5-step Binaural Pan Picker */}
+                                          <View class="gap-1.5">
+                                            <Text class="text-xs text-muted-foreground">
+                                              声像方位（5段階）
+                                            </Text>
+                                            <View class="flex-row flex-wrap gap-1.5">
+                                              <Each
+                                                of={SEGMENT_EDIT_PAN_OPTIONS}
+                                                key={(p) => p}
+                                              >
+                                                {(panOpt) => {
+                                                  const isSelected = () =>
+                                                    editSegmentPan() ===
+                                                    panOpt();
+                                                  const label = () => {
+                                                    const val = panOpt();
+                                                    if (val === -0.75)
+                                                      return "左 (-0.75)";
+                                                    if (val === -0.35)
+                                                      return "やや左 (-0.35)";
+                                                    if (val === 0)
+                                                      return "中央 (0)";
+                                                    if (val === 0.35)
+                                                      return "やや右 (+0.35)";
+                                                    return "右 (+0.75)";
+                                                  };
+                                                  return (
+                                                    <View
+                                                      role="radio"
+                                                      testID={`segment-edit-pan-${seg().index}-${panOpt()}`}
+                                                      accessibilityState={{
+                                                        checked: isSelected(),
+                                                      }}
+                                                      onPress={() => {
+                                                        editSegmentPan.set(
+                                                          panOpt(),
+                                                        );
+                                                        editSegmentPanDirty.set(
+                                                          true,
+                                                        );
+                                                        segmentRegenError.set(
+                                                          null,
+                                                        );
+                                                      }}
+                                                      class={`rounded-lg border px-2.5 py-1.5 ${
+                                                        isSelected()
+                                                          ? "border-primary bg-primary"
+                                                          : "border-border bg-secondary"
+                                                      }`}
+                                                      activeStyle={{
+                                                        opacity: 0.85,
+                                                      }}
+                                                    >
+                                                      <Text
+                                                        class={`text-xs font-medium ${
+                                                          isSelected()
+                                                            ? "text-primary-foreground"
+                                                            : "text-secondary-foreground"
+                                                        }`}
+                                                      >
+                                                        {label()}
+                                                      </Text>
+                                                    </View>
+                                                  );
+                                                }}
+                                              </Each>
+                                            </View>
+                                          </View>
+
+                                          {/* 5-step Pause Picker */}
+                                          <View class="gap-1.5">
+                                            <Text class="text-xs text-muted-foreground">
+                                              語尾の無音ポーズ（間）
+                                            </Text>
+                                            <View class="flex-row flex-wrap gap-1.5">
+                                              <Each
+                                                of={
+                                                  SEGMENT_EDIT_PAUSE_OPTIONS_MS
+                                                }
+                                                key={(ms) => ms}
+                                              >
+                                                {(pauseOpt) => {
+                                                  const isSelected = () =>
+                                                    editSegmentPauseMs() ===
+                                                    pauseOpt();
+                                                  return (
+                                                    <View
+                                                      role="radio"
+                                                      testID={`segment-edit-pause-${seg().index}-${pauseOpt()}`}
+                                                      accessibilityState={{
+                                                        checked: isSelected(),
+                                                      }}
+                                                      onPress={() => {
+                                                        editSegmentPauseMs.set(
+                                                          pauseOpt(),
+                                                        );
+                                                        editSegmentPauseDirty.set(
+                                                          true,
+                                                        );
+                                                        segmentRegenError.set(
+                                                          null,
+                                                        );
+                                                      }}
+                                                      class={`rounded-lg border px-2.5 py-1.5 ${
+                                                        isSelected()
+                                                          ? "border-primary bg-primary"
+                                                          : "border-border bg-secondary"
+                                                      }`}
+                                                      activeStyle={{
+                                                        opacity: 0.85,
+                                                      }}
+                                                    >
+                                                      <Text
+                                                        class={`text-xs font-medium ${
+                                                          isSelected()
+                                                            ? "text-primary-foreground"
+                                                            : "text-secondary-foreground"
+                                                        }`}
+                                                        style={{
+                                                          fontVariant: [
+                                                            "tabular-nums",
+                                                          ],
+                                                        }}
+                                                      >
+                                                        {formatSegmentPauseSecJa(
+                                                          pauseOpt(),
+                                                        )}
+                                                      </Text>
+                                                    </View>
+                                                  );
+                                                }}
+                                              </Each>
+                                            </View>
+                                          </View>
+
+                                          <If when={!editValidation().ok}>
+                                            <Text
+                                              testID="segment-edit-validation-error"
+                                              class="text-xs text-destructive"
+                                            >
+                                              {!editValidation().ok
+                                                ? (
+                                                    editValidation() as {
+                                                      readonly error: string;
+                                                    }
+                                                  ).error
+                                                : ""}
+                                            </Text>
+                                          </If>
+
+                                          <View class="flex-row flex-wrap items-center justify-end gap-2 pt-1">
+                                            <View
+                                              role="button"
+                                              testID={`segment-edit-cancel-${seg().index}`}
+                                              disabled={
+                                                regeneratingSegmentIndex() !==
+                                                null
+                                              }
+                                              onPress={() => {
+                                                editingSegmentIndex.set(null);
+                                                segmentRegenError.set(null);
+                                              }}
+                                              class="rounded-xl border border-border bg-secondary px-3 py-2"
+                                              activeStyle={{ opacity: 0.75 }}
+                                              disabledStyle={{ opacity: 0.45 }}
+                                            >
+                                              <Text class="text-xs text-secondary-foreground">
+                                                キャンセル
+                                              </Text>
+                                            </View>
+
+                                            <View
+                                              role="button"
+                                              testID={`segment-regenerate-submit-${seg().index}`}
+                                              disabled={
+                                                regeneratingSegmentIndex() !==
+                                                  null || !editValidation().ok
+                                              }
+                                              onPress={() =>
+                                                void handleSubmitSegmentRegenerate(
+                                                  seg(),
+                                                )
+                                              }
+                                              class="rounded-xl bg-primary px-4 py-2"
+                                              activeStyle={{ opacity: 0.85 }}
+                                              disabledStyle={{ opacity: 0.5 }}
+                                            >
+                                              <Text class="text-xs font-semibold text-primary-foreground">
+                                                {isRegeneratingThis()
+                                                  ? "再生成中..."
+                                                  : "この段を再生成（1分枠）"}
+                                              </Text>
+                                            </View>
+                                          </View>
+                                        </View>
+                                      </If>
+                                    </View>
+                                  );
+                                }}
+                              </Each>
+                            </View>
+                          </If>
+                        </If>
+                      </View>
+                    </If>
+                  </SectionCard>
+
                   {/* Export Full MP3 & Honest Lock-Screen Guidance */}
                   <SectionCard
                     testID="player-export-card"
@@ -3705,10 +4458,10 @@ function App(): JSX.Element {
                 testID="settings-invite-input"
                 masked
                 maxLength={MAX_DEV_TOKEN_CHARS}
-                value={devToken()}
+                value={settingsTokenDraft()}
                 placeholder="yoshi_...（招待コードを入力）"
                 onChange={(e) => {
-                  devToken.set(e.value);
+                  settingsTokenDraft.set(e.value);
                   settingsError.set(null);
                   settingsFeedback.set(null);
                 }}
@@ -3735,7 +4488,11 @@ function App(): JSX.Element {
                 <View
                   role="button"
                   testID="settings-clear-token-btn"
-                  disabled={settingsBusy() || devToken().length === 0}
+                  disabled={
+                    settingsBusy() ||
+                    (devToken().length === 0 &&
+                      settingsTokenDraft().length === 0)
+                  }
                   onPress={() => void handleClearInviteToken()}
                   class="rounded-xl border border-border bg-secondary px-4 py-2.5"
                   activeStyle={{ opacity: 0.8 }}

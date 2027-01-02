@@ -33,6 +33,7 @@ export interface SignAudioUrlParams {
   readonly audioKey: string;
   readonly durationSec: number | null;
   readonly durationTargetMin?: DurationTier;
+  readonly version?: string;
   readonly nowMs?: number;
   readonly ttlSecOverride?: number;
 }
@@ -53,6 +54,7 @@ export interface SignMixUrlParams {
   readonly download: 0 | 1;
   readonly durationSec: number | null;
   readonly durationTargetMin?: DurationTier;
+  readonly version?: string;
   readonly nowMs?: number;
   readonly ttlSecOverride?: number;
 }
@@ -202,6 +204,9 @@ export class MediaUrlSigner {
       exp: String(exp),
       sig,
     });
+    if (params.version && params.version.trim().length > 0) {
+      query.set("v", params.version.trim());
+    }
     return {
       url: `/api/audio/${encodeURIComponent(params.episodeId)}?${query.toString()}`,
       exp,
@@ -245,6 +250,9 @@ export class MediaUrlSigner {
       exp: String(exp),
       sig,
     });
+    if (params.version && params.version.trim().length > 0) {
+      query.set("v", params.version.trim());
+    }
     return {
       url: `/api/episodes/${encodeURIComponent(params.episodeId)}/mix?${query.toString()}`,
       exp,
