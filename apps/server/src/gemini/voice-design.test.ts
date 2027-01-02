@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { PRESET_MAP } from "@yoshiyoshi/shared";
+import { parseWavBuffer } from "../audio/wav.ts";
 import {
   GEMINI_TTS_MODEL,
   GEMINI_V1BETA_BASE_URL,
@@ -146,6 +147,19 @@ test("voice ID validation and endpoint URL builders block path traversal", () =>
   assert.equal(isDesignedVoiceId("voice_ab"), false);
   assert.equal(isDesignedVoiceId("voice_abc/def"), false);
   assert.equal(isDesignedVoiceId("voice_abc..def"), false);
+
+  // Subset invariant: max 128 chars total ("voice_" + 122 chars) satisfies both validators
+  const maxDesignedId = `voice_${"a".repeat(122)}`;
+  const overMaxDesignedId = `voice_${"a".repeat(123)}`;
+  assert.equal(maxDesignedId.length, 128);
+  assert.equal(isDesignedVoiceId(maxDesignedId), true);
+  assert.equal(isValidVoicePathId(maxDesignedId), true);
+  assert.equal(
+    getVoiceEndpointUrl(maxDesignedId),
+    `${GEMINI_V1BETA_BASE_URL}/voices/${maxDesignedId}`,
+  );
+  assert.equal(isDesignedVoiceId(overMaxDesignedId), false);
+  assert.equal(isValidVoicePathId(overMaxDesignedId), false);
 
   assert.equal(isValidVoicePathId("voice_zwjl3eg2nahv"), true);
   assert.equal(isValidVoicePathId("achernar"), true);
@@ -329,6 +343,17 @@ test("parseCreatedVoiceResponse parses create & detail fixtures and strips trail
   );
   assert.equal(parsed.sampleAudio.wavBuffer.readUInt32LE(40), 8);
 
+  // Round-trip compatibility with apps/server/src/audio/wav.ts parseWavBuffer()
+  const roundTripped = parseWavBuffer(parsed.sampleAudio.wavBuffer);
+  assert.equal(roundTripped.sampleRate, 24_000);
+  assert.equal(roundTripped.channels, 1);
+  assert.equal(roundTripped.bitsPerSample, 16);
+  assert.equal(roundTripped.frameCount, 4);
+  assert.deepEqual(
+    readInt16Samples(Buffer.from(roundTripped.pcmS16Le)),
+    [1000, -1000, 2000, -2000],
+  );
+
   // GET /v1beta/voices/{id} omits usage but retains sample_audio
   const detailFixture = loadJsonFixture("voice-design-get-detail.json");
   const parsedDetail = parseCreatedVoiceResponse(detailFixture, {
@@ -376,6 +401,220 @@ test("decodeVoiceSampleAudio rejects malformed or non-WAV sample_audio payloads"
       }),
     (err: unknown) =>
       err instanceof GeminiContractError && err.code === "INVALID_RESPONSE",
+  );
+});
+
+function buildRawRiffWav(chunks: readonly { readonly id: string; readonly payload: Buffer; readonly declaredSize?: number; readonly omitPad?: boolean }[], riffSizeOverride?: number): Buffer {
+  const parts: Buffer[] = [];
+  for (const chunk of chunks) {
+    const header = Buffer.alloc(8);
+    header.write(chunk.id, 0, 4, "ascii");
+    header.writeUInt32LE(chunk.declaredSize ?? chunk.payload.byteLength, 4);
+    parts.push(header, chunk.payload);
+    if ((chunk.payload.byteLength & 1) === 1 && !chunk.omitPad) {
+      parts.push(Buffer.alloc(1));
+    }
+  }
+  const body = Buffer.concat(parts);
+  const riffHeader = Buffer.alloc(12);
+  riffHeader.write("RIFF", 0, "ascii");
+  riffHeader.writeUInt32LE(riffSizeOverride ?? 4 + body.byteLength, 4);
+  riffHeader.write("WAVE", 8, "ascii");
+  return Buffer.concat([riffHeader, body]);
+}
+
+function buildFmtPayload(options: {
+  readonly audioFormat?: number;
+  readonly channels?: number;
+  readonly sampleRate?: number;
+  readonly byteRate?: number;
+  readonly blockAlign?: number;
+  readonly bitsPerSample?: number;
+  readonly extraBytes?: number;
+} = {}): Buffer {
+  const channels = options.channels ?? 1;
+  const sampleRate = options.sampleRate ?? 24_000;
+  const blockAlign = options.blockAlign ?? channels * 2;
+  const byteRate = options.byteRate ?? sampleRate * blockAlign;
+  const buf = Buffer.alloc(16 + (options.extraBytes ?? 0));
+  buf.writeUInt16LE(options.audioFormat ?? 1, 0);
+  buf.writeUInt16LE(channels, 2);
+  buf.writeUInt32LE(sampleRate, 4);
+  buf.writeUInt32LE(byteRate >>> 0, 8);
+  buf.writeUInt16LE(blockAlign & 0xffff, 12);
+  buf.writeUInt16LE(options.bitsPerSample ?? 16, 14);
+  return buf;
+}
+
+test("decodeVoiceSampleAudio enforces strict RIFF/WAV integrity and bounds aligned with parseWavBuffer", () => {
+  const assertInvalidWav = (wav: Buffer, label: string): void => {
+    assert.throws(
+      () =>
+        decodeVoiceSampleAudio({
+          mime_type: "audio/wav",
+          data: wav.toString("base64"),
+        }),
+      (err: unknown) =>
+        err instanceof GeminiContractError && err.code === "INVALID_RESPONSE",
+      `expected INVALID_RESPONSE for ${label}`,
+    );
+  };
+
+  const validFmt = buildFmtPayload();
+  const validPcm = Buffer.from([0xe8, 0x03, 0x18, 0xfc, 0xd0, 0x07, 0x30, 0xf8]);
+
+  // 1. Truncated outer RIFF size & riffChunkSize < 36
+  const validWav = buildCanonicalWavBuffer(validPcm, 24_000);
+  assertInvalidWav(validWav.subarray(0, validWav.byteLength - 2), "truncated RIFF buffer");
+  assertInvalidWav(
+    buildRawRiffWav([{ id: "fmt ", payload: validFmt }, { id: "data", payload: validPcm }], 20),
+    "riffChunkSize < 36",
+  );
+
+  // 2. Truncated data chunk (declares 2,634,240 bytes while buffer has only ~100 bytes)
+  const truncatedDataSameRiff = buildRawRiffWav(
+    [
+      { id: "fmt ", payload: validFmt },
+      { id: "data", payload: Buffer.alloc(56), declaredSize: 2_634_240 },
+    ],
+    92,
+  );
+  assertInvalidWav(truncatedDataSameRiff, "truncated data chunk inside riffEnd");
+
+  // 3. Truncated fmt chunk (< 16 bytes, or > 16 declared bytes truncated past riffEnd)
+  assertInvalidWav(
+    buildRawRiffWav([
+      { id: "fmt ", payload: Buffer.alloc(12) },
+      { id: "data", payload: validPcm },
+    ]),
+    "fmt chunk < 16 bytes",
+  );
+  assertInvalidWav(
+    buildRawRiffWav(
+      [
+        { id: "fmt ", payload: validFmt, declaredSize: 40 },
+        { id: "data", payload: validPcm },
+      ],
+      4 + 24 + 16,
+    ),
+    "fmt chunk declares >16 bytes truncated past riffEnd",
+  );
+
+  // 4. Truncated trailing chunk header inside riffEnd
+  const strayTrailer = Buffer.concat([validWav, Buffer.from("C2PA")]);
+  strayTrailer.writeUInt32LE(strayTrailer.byteLength - 8, 4);
+  assertInvalidWav(strayTrailer, "truncated chunk header at riffEnd");
+
+  // 5. Missing vs valid RIFF pad byte after odd-sized trailing chunk
+  const missingPadOddChunk = buildRawRiffWav([
+    { id: "fmt ", payload: validFmt },
+    { id: "data", payload: validPcm },
+    { id: "C2PA", payload: Buffer.from("hello"), omitPad: true },
+  ]);
+  assertInvalidWav(missingPadOddChunk, "missing RIFF pad byte after odd-sized chunk");
+
+  const validPaddedOddChunk = buildRawRiffWav([
+    { id: "fmt ", payload: validFmt },
+    { id: "data", payload: validPcm },
+    { id: "C2PA", payload: Buffer.from("hello") },
+  ]);
+  const decodedOdd = decodeVoiceSampleAudio({
+    mime_type: "audio/wav",
+    data: validPaddedOddChunk.toString("base64"),
+  });
+  assert.equal(decodedOdd.strippedTrailingMetadataBytes, 14); // 8 header + 5 payload + 1 pad
+  assert.deepEqual(Buffer.from(parseWavBuffer(decodedOdd.wavBuffer).pcmS16Le), validPcm);
+
+  // 6. Duplicate fmt / duplicate data / out-of-order data before fmt
+  assertInvalidWav(
+    buildRawRiffWav([
+      { id: "fmt ", payload: validFmt },
+      { id: "fmt ", payload: validFmt },
+      { id: "data", payload: validPcm },
+    ]),
+    "duplicate fmt chunk",
+  );
+  assertInvalidWav(
+    buildRawRiffWav([
+      { id: "fmt ", payload: validFmt },
+      { id: "data", payload: validPcm },
+      { id: "data", payload: validPcm },
+    ]),
+    "duplicate data chunk",
+  );
+  assertInvalidWav(
+    buildRawRiffWav([
+      { id: "data", payload: validPcm },
+      { id: "fmt ", payload: validFmt },
+    ]),
+    "data chunk before fmt chunk",
+  );
+
+  // 7. Half-frame PCM data (not aligned to blockAlign)
+  assertInvalidWav(
+    buildRawRiffWav([
+      { id: "fmt ", payload: validFmt },
+      { id: "data", payload: Buffer.alloc(3) },
+    ]),
+    "mono half-frame data chunk (3 bytes)",
+  );
+  assertInvalidWav(
+    buildRawRiffWav([
+      { id: "fmt ", payload: buildFmtPayload({ channels: 2 }) },
+      { id: "data", payload: Buffer.alloc(6) },
+    ]),
+    "stereo half-frame data chunk (6 bytes)",
+  );
+
+  // 8. Out-of-bounds / uint32-overflow sampleRate & numChannels, plus blockAlign/byteRate mismatch
+  assertInvalidWav(
+    buildRawRiffWav([
+      { id: "fmt ", payload: buildFmtPayload({ sampleRate: 500 }) },
+      { id: "data", payload: validPcm },
+    ]),
+    "sampleRate below 1000",
+  );
+  assertInvalidWav(
+    buildRawRiffWav([
+      { id: "fmt ", payload: buildFmtPayload({ sampleRate: 500_000 }) },
+      { id: "data", payload: validPcm },
+    ]),
+    "sampleRate above 384000",
+  );
+  assertInvalidWav(
+    buildRawRiffWav([
+      { id: "fmt ", payload: buildFmtPayload({ channels: 0 }) },
+      { id: "data", payload: validPcm },
+    ]),
+    "numChannels = 0",
+  );
+  assertInvalidWav(
+    buildRawRiffWav([
+      { id: "fmt ", payload: buildFmtPayload({ channels: 16 }) },
+      { id: "data", payload: Buffer.alloc(32) },
+    ]),
+    "numChannels above 8",
+  );
+  assertInvalidWav(
+    buildRawRiffWav([
+      { id: "fmt ", payload: buildFmtPayload({ channels: 40_000, sampleRate: 100_000 }) },
+      { id: "data", payload: validPcm },
+    ]),
+    "overflowing channels*sampleRate (must not throw raw ERR_OUT_OF_RANGE)",
+  );
+  assertInvalidWav(
+    buildRawRiffWav([
+      { id: "fmt ", payload: buildFmtPayload({ blockAlign: 4 }) },
+      { id: "data", payload: validPcm },
+    ]),
+    "mismatched blockAlign",
+  );
+  assertInvalidWav(
+    buildRawRiffWav([
+      { id: "fmt ", payload: buildFmtPayload({ byteRate: 12_345 }) },
+      { id: "data", payload: validPcm },
+    ]),
+    "mismatched byteRate",
   );
 });
 

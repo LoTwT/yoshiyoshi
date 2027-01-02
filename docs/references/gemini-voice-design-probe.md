@@ -25,7 +25,7 @@
   ```
 - **密钥隔离**：`scripts/probe-voice-design.sh` 兼容 macOS `/bin/bash` 3.2，全程 `set +x` 并在隔离子 shell 中加载 `~/.furifuri.env` 将 `FURIFURI_GEMINI_API_KEY` 映射为标准 `GEMINI_API_KEY` 后立即 `unset FURIFURI_GEMINI_API_KEY`。`apps/server/src/gemini/voice-design.ts` 与探针代码仅读取标准 `GEMINI_API_KEY`，通过 `x-goog-api-key` 请求头鉴权，且错误路径自动脱敏。
 - **配额保护**：探针将所有创建的临时音色 ID 记录在数组中，并在 `try / finally` 中逐一调用 `DELETE /v1beta/voices/{id}` 清理，随后执行 `GET /v1beta/voices/{id}` 确认返回 `404 NOT_FOUND`，避免消耗项目级 `200` 自定义音色配额。
-- **离线单测契约**：代码化契约位于 `apps/server/src/gemini/voice-design.ts`，脱敏最小样本（单文件均 `< 1.2 KB`）位于 `apps/server/src/gemini/__fixtures__/voice-design-*.json`，离线单测通过 `pnpm test` 运行且不依赖真实网络或密钥。
+- **离线单测契约**：代码化契约位于 `apps/server/src/gemini/voice-design.ts`，脱敏最小样本（单文件均 `< 1.5 KB`）位于 `apps/server/src/gemini/__fixtures__/voice-design-*.json`，离线单测通过 `pnpm test` 运行且不依赖真实网络或密钥。
 
 ---
 

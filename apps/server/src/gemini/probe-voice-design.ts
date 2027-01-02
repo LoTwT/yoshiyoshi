@@ -11,6 +11,7 @@ import {
   buildCustomVoiceTtsRequestBody,
   getVoiceEndpointUrl,
   getVoicesCollectionUrl,
+  isDesignedVoiceId,
   parseCreatedVoiceResponse,
   parseDeleteVoiceResponse,
   parseListVoicesResponse,
@@ -259,6 +260,27 @@ async function rawRequest(
   };
 }
 
+function extractRawCreatedVoiceId(json: unknown): DesignedVoiceId | null {
+  if (typeof json !== "object" || json === null || Array.isArray(json)) {
+    return null;
+  }
+  const rec = json as Record<string, unknown>;
+  const candidates = [rec.id, rec.voice_id, rec.voiceId, rec.name];
+  for (const cand of candidates) {
+    if (typeof cand !== "string") {
+      continue;
+    }
+    const trimmed = cand.trim();
+    const normalized = trimmed.startsWith("voices/")
+      ? trimmed.slice("voices/".length)
+      : trimmed;
+    if (isDesignedVoiceId(normalized)) {
+      return normalized;
+    }
+  }
+  return null;
+}
+
 async function main(): Promise<void> {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
@@ -332,10 +354,19 @@ async function main(): Promise<void> {
       return;
     }
 
+    // Register any created voice_... ID immediately after 2xx before strict response
+    // parsing so cleanup in `finally` still deletes the remote voice if parsing fails.
+    const rawCreatedVoiceId = extractRawCreatedVoiceId(createRes.json);
+    if (rawCreatedVoiceId && !createdVoiceIds.includes(rawCreatedVoiceId)) {
+      createdVoiceIds.push(rawCreatedVoiceId);
+    }
+
     const parsedCreated = parseCreatedVoiceResponse(createRes.json, {
       httpStatus: createRes.status,
     });
-    createdVoiceIds.push(parsedCreated.voiceId);
+    if (!createdVoiceIds.includes(parsedCreated.voiceId)) {
+      createdVoiceIds.push(parsedCreated.voiceId);
+    }
 
     report.createVoice = {
       status: createRes.status,
@@ -457,9 +488,13 @@ async function main(): Promise<void> {
           postDeleteGetStatus: verifyRes.status,
         });
       } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        process.stderr.write(
+          `${redactPotentialApiKeys(`warning: failed to clean up temporary voice ${voiceId}: ${message}`, apiKey)}\n`,
+        );
         cleanupResults.push({
           voiceId,
-          cleanupError: err instanceof Error ? err.message : String(err),
+          cleanupError: redactPotentialApiKeys(message, apiKey),
         });
       }
     }

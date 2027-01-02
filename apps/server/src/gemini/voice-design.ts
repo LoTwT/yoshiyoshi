@@ -4,7 +4,6 @@ import {
   GeminiContractError,
   PROTOBUF_INT32_MAX,
   PROTOBUF_INT32_MIN,
-  TTS_AUDIO_FORMAT,
   buildCanonicalWavBuffer,
   classifyGeminiError,
   type GeminiHttpContext,
@@ -39,8 +38,10 @@ export const VOICE_DESIGN_LIMITS = {
 /**
  * Strict pattern for custom designed voice IDs returned by `POST /v1beta/voices`
  * (empirically observed format: `voice_<12 lowercase alphanumerics>`, e.g. `voice_zwjl3eg2nahv`).
+ * Max total length is capped at 128 chars (`6 + 122`) to guarantee the subset invariant
+ * `isDesignedVoiceId(x) => isValidVoicePathId(x)`.
  */
-const DESIGNED_VOICE_ID_PATTERN = /^voice_[a-zA-Z0-9_-]{4,128}$/;
+const DESIGNED_VOICE_ID_PATTERN = /^voice_[a-zA-Z0-9_-]{4,122}$/;
 
 /**
  * Strict single-segment path identifier for `/v1beta/voices/{id}` endpoints.
@@ -48,6 +49,18 @@ const DESIGNED_VOICE_ID_PATTERN = /^voice_[a-zA-Z0-9_-]{4,128}$/;
  * to prevent URL path traversal or parameter injection.
  */
 const VOICE_PATH_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{1,127}$/;
+
+/**
+ * WAV PCM bounds aligned with `apps/server/src/audio/wav.ts` (`parseWavBuffer`) to prevent
+ * downstream contract mismatches and uint32/uint16 overflow in `buildCanonicalWavBuffer()`.
+ */
+const WAV_HEADER_BYTES = 44;
+const MIN_WAV_RIFF_CHUNK_SIZE = 36;
+const MIN_WAV_SAMPLE_RATE = 1_000;
+const MAX_WAV_SAMPLE_RATE = 384_000;
+const MIN_WAV_CHANNELS = 1;
+const MAX_WAV_CHANNELS = 8;
+const MAX_WAV_PCM_BYTES = 0xffff_ffff - 36;
 
 // ASCII control characters (excluding \t, \n, \r for multi-line prompts).
 const DISPLAY_NAME_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
@@ -566,7 +579,7 @@ export function decodeVoiceSampleAudio(
 
   const buf = Buffer.from(base64Data, "base64");
   const hasRiffMagic =
-    buf.byteLength >= 44 &&
+    buf.byteLength >= WAV_HEADER_BYTES &&
     buf.subarray(0, 4).toString("ascii") === "RIFF" &&
     buf.subarray(8, 12).toString("ascii") === "WAVE";
   if (!hasRiffMagic) {
@@ -579,46 +592,221 @@ export function decodeVoiceSampleAudio(
     });
   }
 
+  const riffChunkSize = buf.readUInt32LE(4);
+  if (riffChunkSize < MIN_WAV_RIFF_CHUNK_SIZE) {
+    throw new GeminiContractError({
+      code: "INVALID_RESPONSE",
+      message: `Malformed RIFF chunk size in Voice Design sample_audio: ${String(riffChunkSize)}`,
+      retryable: false,
+      refundQuota: true,
+      httpStatus,
+    });
+  }
+  const riffEnd = 8 + riffChunkSize;
+  if (riffEnd > buf.byteLength) {
+    throw new GeminiContractError({
+      code: "INVALID_RESPONSE",
+      message: `Truncated RIFF payload in Voice Design sample_audio: header declares ${String(riffEnd)} bytes, buffer has ${String(buf.byteLength)}`,
+      retryable: false,
+      refundQuota: true,
+      httpStatus,
+    });
+  }
+
   let offset = 12;
   let foundFmt = false;
   let foundData = false;
-  let audioFormat = 1;
-  let numChannels = 1;
-  let sampleRate: number = TTS_AUDIO_FORMAT.sampleRate;
-  let bitsPerSample = 16;
+  let numChannels = 0;
+  let sampleRate = 0;
+  let blockAlign = 0;
   let dataOffset = 0;
   let declaredDataBytes = 0;
 
-  while (offset + 8 <= buf.byteLength) {
+  while (offset < riffEnd) {
+    if (offset + 8 > riffEnd) {
+      throw new GeminiContractError({
+        code: "INVALID_RESPONSE",
+        message: `Truncated WAV chunk header in Voice Design sample_audio at byte offset ${String(offset)}`,
+        retryable: false,
+        refundQuota: true,
+        httpStatus,
+      });
+    }
+
     const chunkId = buf.subarray(offset, offset + 4).toString("ascii");
     const chunkSize = buf.readUInt32LE(offset + 4);
     const payloadStart = offset + 8;
+    const payloadEnd = payloadStart + chunkSize;
+
+    if (payloadEnd > riffEnd) {
+      throw new GeminiContractError({
+        code: "INVALID_RESPONSE",
+        message: `Truncated WAV chunk ${JSON.stringify(chunkId)} in Voice Design sample_audio: needs ${String(payloadEnd)} bytes, RIFF ends at ${String(riffEnd)}`,
+        retryable: false,
+        refundQuota: true,
+        httpStatus,
+      });
+    }
+
+    const nextOffset = payloadEnd + (chunkSize & 1);
+    if (nextOffset > riffEnd) {
+      throw new GeminiContractError({
+        code: "INVALID_RESPONSE",
+        message: `Missing RIFF pad byte after odd-sized chunk ${JSON.stringify(chunkId)} in Voice Design sample_audio`,
+        retryable: false,
+        refundQuota: true,
+        httpStatus,
+      });
+    }
 
     if (chunkId === "fmt ") {
-      if (chunkSize < 16 || payloadStart + 16 > buf.byteLength) {
+      if (foundFmt) {
         throw new GeminiContractError({
           code: "INVALID_RESPONSE",
-          message: "Truncated WAV fmt chunk in Voice Design sample_audio",
+          message: "Duplicate WAV fmt chunk in Voice Design sample_audio",
           retryable: false,
           refundQuota: true,
           httpStatus,
         });
       }
+      if (foundData) {
+        throw new GeminiContractError({
+          code: "INVALID_RESPONSE",
+          message: "WAV fmt chunk appeared after data chunk in Voice Design sample_audio",
+          retryable: false,
+          refundQuota: true,
+          httpStatus,
+        });
+      }
+      if (chunkSize < 16) {
+        throw new GeminiContractError({
+          code: "INVALID_RESPONSE",
+          message: `Truncated WAV fmt chunk in Voice Design sample_audio (${String(chunkSize)} bytes)`,
+          retryable: false,
+          refundQuota: true,
+          httpStatus,
+        });
+      }
+
+      const audioFormat = buf.readUInt16LE(payloadStart);
+      const rawChannels = buf.readUInt16LE(payloadStart + 2);
+      const rawSampleRate = buf.readUInt32LE(payloadStart + 4);
+      const byteRate = buf.readUInt32LE(payloadStart + 8);
+      const rawBlockAlign = buf.readUInt16LE(payloadStart + 12);
+      const bitsPerSample = buf.readUInt16LE(payloadStart + 14);
+
+      if (audioFormat !== 1 || bitsPerSample !== 16) {
+        throw new GeminiContractError({
+          code: "INVALID_RESPONSE",
+          message: `Unsupported Voice Design WAV encoding (format=${String(audioFormat)}, bits=${String(bitsPerSample)})`,
+          retryable: false,
+          refundQuota: true,
+          httpStatus,
+        });
+      }
+      if (
+        rawChannels < MIN_WAV_CHANNELS ||
+        rawChannels > MAX_WAV_CHANNELS
+      ) {
+        throw new GeminiContractError({
+          code: "INVALID_RESPONSE",
+          message: `Unsupported Voice Design WAV channel count: ${String(rawChannels)} (expected [${MIN_WAV_CHANNELS}, ${MAX_WAV_CHANNELS}])`,
+          retryable: false,
+          refundQuota: true,
+          httpStatus,
+        });
+      }
+      if (
+        rawSampleRate < MIN_WAV_SAMPLE_RATE ||
+        rawSampleRate > MAX_WAV_SAMPLE_RATE
+      ) {
+        throw new GeminiContractError({
+          code: "INVALID_RESPONSE",
+          message: `Unsupported Voice Design WAV sampleRate: ${String(rawSampleRate)} (expected [${MIN_WAV_SAMPLE_RATE}, ${MAX_WAV_SAMPLE_RATE}])`,
+          retryable: false,
+          refundQuota: true,
+          httpStatus,
+        });
+      }
+
+      const expectedBlockAlign = rawChannels * 2;
+      if (rawBlockAlign !== expectedBlockAlign) {
+        throw new GeminiContractError({
+          code: "INVALID_RESPONSE",
+          message: `Invalid WAV blockAlign in Voice Design sample_audio: ${String(rawBlockAlign)} (expected ${String(expectedBlockAlign)})`,
+          retryable: false,
+          refundQuota: true,
+          httpStatus,
+        });
+      }
+      const expectedByteRate = rawSampleRate * expectedBlockAlign;
+      if (byteRate !== expectedByteRate) {
+        throw new GeminiContractError({
+          code: "INVALID_RESPONSE",
+          message: `Invalid WAV byteRate in Voice Design sample_audio: ${String(byteRate)} (expected ${String(expectedByteRate)})`,
+          retryable: false,
+          refundQuota: true,
+          httpStatus,
+        });
+      }
+
       foundFmt = true;
-      audioFormat = buf.readUInt16LE(payloadStart);
-      numChannels = buf.readUInt16LE(payloadStart + 2);
-      sampleRate = buf.readUInt32LE(payloadStart + 4);
-      bitsPerSample = buf.readUInt16LE(payloadStart + 14);
+      numChannels = rawChannels;
+      sampleRate = rawSampleRate;
+      blockAlign = rawBlockAlign;
     } else if (chunkId === "data") {
+      if (!foundFmt) {
+        throw new GeminiContractError({
+          code: "INVALID_RESPONSE",
+          message: "WAV data chunk appeared before fmt chunk in Voice Design sample_audio",
+          retryable: false,
+          refundQuota: true,
+          httpStatus,
+        });
+      }
+      if (foundData) {
+        throw new GeminiContractError({
+          code: "INVALID_RESPONSE",
+          message: "Duplicate WAV data chunk in Voice Design sample_audio",
+          retryable: false,
+          refundQuota: true,
+          httpStatus,
+        });
+      }
+      if (chunkSize === 0) {
+        throw new GeminiContractError({
+          code: "INVALID_RESPONSE",
+          message: "Voice Design sample_audio contains empty PCM data chunk",
+          retryable: false,
+          refundQuota: true,
+          httpStatus,
+        });
+      }
+      if (chunkSize % blockAlign !== 0) {
+        throw new GeminiContractError({
+          code: "INVALID_RESPONSE",
+          message: `Voice Design sample_audio data chunk (${String(chunkSize)} bytes) is not aligned to blockAlign (${String(blockAlign)})`,
+          retryable: false,
+          refundQuota: true,
+          httpStatus,
+        });
+      }
+      if (chunkSize > MAX_WAV_PCM_BYTES) {
+        throw new GeminiContractError({
+          code: "INVALID_RESPONSE",
+          message: `Voice Design sample_audio PCM payload (${String(chunkSize)} bytes) exceeds 32-bit RIFF limit`,
+          retryable: false,
+          refundQuota: true,
+          httpStatus,
+        });
+      }
+
       foundData = true;
       dataOffset = payloadStart;
       declaredDataBytes = chunkSize;
     }
 
-    if (chunkSize === 0xffffffff || payloadStart + chunkSize > buf.byteLength) {
-      break;
-    }
-    offset = payloadStart + chunkSize + (chunkSize % 2);
+    offset = nextOffset;
   }
 
   if (!foundFmt || !foundData) {
@@ -630,47 +818,17 @@ export function decodeVoiceSampleAudio(
       httpStatus,
     });
   }
-  if (
-    audioFormat !== 1 ||
-    bitsPerSample !== 16 ||
-    numChannels < 1 ||
-    sampleRate < 1
-  ) {
-    throw new GeminiContractError({
-      code: "INVALID_RESPONSE",
-      message: `Unsupported Voice Design WAV encoding (format=${String(audioFormat)}, channels=${String(numChannels)}, sampleRate=${String(sampleRate)}, bits=${String(bitsPerSample)})`,
-      retryable: false,
-      refundQuota: true,
-      httpStatus,
-    });
-  }
 
-  const availableBytes = Math.max(0, buf.byteLength - dataOffset);
-  const extractedBytes =
-    declaredDataBytes === 0xffffffff
-      ? availableBytes
-      : Math.min(declaredDataBytes, availableBytes);
-  const frameBytes = numChannels * (bitsPerSample / 8);
-  const alignedBytes = extractedBytes - (extractedBytes % frameBytes);
-  if (alignedBytes <= 0) {
-    throw new GeminiContractError({
-      code: "INVALID_RESPONSE",
-      message: "Voice Design sample_audio contains empty PCM data chunk",
-      retryable: false,
-      refundQuota: true,
-      httpStatus,
-    });
-  }
-
-  const strippedTrailingMetadataBytes = Math.max(0, availableBytes - alignedBytes);
-  const pcmBuffer = Buffer.from(buf.subarray(dataOffset, dataOffset + alignedBytes));
-  const sampleCount = pcmBuffer.byteLength / frameBytes;
+  const dataEnd = dataOffset + declaredDataBytes;
+  const strippedTrailingMetadataBytes = Math.max(0, buf.byteLength - dataEnd);
+  const pcmBuffer = Buffer.from(buf.subarray(dataOffset, dataEnd));
+  const sampleCount = pcmBuffer.byteLength / blockAlign;
   const durationSec = Number((sampleCount / sampleRate).toFixed(6));
   const wavBuffer = buildCanonicalWavBuffer(
     pcmBuffer,
     sampleRate,
     numChannels,
-    bitsPerSample,
+    16,
   );
 
   return {
@@ -679,7 +837,7 @@ export function decodeVoiceSampleAudio(
     mimeType,
     sampleRate,
     numChannels,
-    bitsPerSample,
+    bitsPerSample: 16,
     sampleCount,
     durationSec,
     strippedTrailingMetadataBytes,
