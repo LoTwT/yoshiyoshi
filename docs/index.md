@@ -7,6 +7,7 @@
 - [开发与验证指南](./development.md)：准备开发环境、了解 workspace 目录结构、通过进程作用域加载本地密钥、生成开发测试底噪、核对 NSH 0.10.1 构建变体约束或运行检查与测试时查阅。
 - [部署与发布指南](./release.md)：构建单容器生产 Docker 镜像、配置 Nginx/Caddy 反向代理与 `YOSHI_TRUST_PROXY`、接入 Cloudflare R2 预签名重定向与 Range CORS、执行首次上线初始化或运行 Web / macOS / Android 跨端生产打包与发布后验收时查阅。
 - [Gemini 3.8 TTS 与 Flash (`v1beta`) 日语耳语契约实测报告](./references/gemini-tts-probe.md)：实现或排查服务端台本规划、Gemini TTS 音频合成与 `C2PA` RIFF 块剥离、行内标签白名单清洗、令牌桶限流及分档超时配置时查阅。
+- [Gemini `v1beta` Voice Design (`v1beta/voices`) 契约实测报告](./references/gemini-voice-design-probe.md)：实现或排查自定义音色创建/列表/删除、`sample_audio` 的 `C2PA` 剥离及自定义 `voice_...` ID 调用 `gemini-3.8-flash-tts:generateContent` 契约时查阅。
 
 ## 目录约定
 
