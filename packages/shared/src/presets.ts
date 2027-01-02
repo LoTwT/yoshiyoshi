@@ -16,6 +16,20 @@ export const VOICE_IDS = [
 ] as const;
 export type VoiceId = (typeof VOICE_IDS)[number];
 
+/**
+ * Strict pattern for custom designed voice IDs returned by Gemini `POST /v1beta/voices`
+ * (empirically observed format: `voice_<12 lowercase alphanumerics>`, total length <= 128).
+ */
+export const DESIGNED_VOICE_ID_PATTERN = /^voice_[a-zA-Z0-9_-]{4,122}$/;
+export type DesignedVoiceId = `voice_${string}`;
+export type AnyVoiceId = VoiceId | DesignedVoiceId;
+
+export const CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS = 80 as const;
+export const CUSTOM_VOICE_PROMPT_MAX_CHARS = 500 as const;
+export const DEFAULT_MAX_CUSTOM_VOICES_PER_USER = 5 as const;
+export const DEFAULT_MAX_CUSTOM_VOICES_GLOBAL = 180 as const;
+export const MAX_CUSTOM_VOICES_GLOBAL_HARD_CAP = 195 as const;
+
 export const AMBIENT_TRACK_IDS = [
   "rain",
   "fireplace",

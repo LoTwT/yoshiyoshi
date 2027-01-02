@@ -68,6 +68,22 @@ export interface VerifyMixSignatureParams {
   readonly nowMs?: number;
 }
 
+export interface SignVoiceSampleUrlParams {
+  readonly voiceId: string;
+  readonly sampleAudioKey: string;
+  readonly durationSec?: number | null;
+  readonly nowMs?: number;
+  readonly ttlSecOverride?: number;
+}
+
+export interface VerifyVoiceSampleSignatureParams {
+  readonly voiceId: string;
+  readonly sampleAudioKey: string;
+  readonly rawExp: string | undefined;
+  readonly rawSig: string | undefined;
+  readonly nowMs?: number;
+}
+
 export interface SignedMediaUrlResult {
   readonly url: string;
   readonly exp: number;
@@ -100,6 +116,14 @@ function buildMixCanonicalPayload(
     download,
     exp,
   ]);
+}
+
+function buildVoiceSampleCanonicalPayload(
+  voiceId: string,
+  sampleAudioKey: string,
+  exp: number,
+): string {
+  return JSON.stringify(["v1", "voice_sample", voiceId, sampleAudioKey, exp]);
 }
 
 export class MediaUrlSigner {
@@ -238,6 +262,46 @@ export class MediaUrlSigner {
           params.ambient,
           params.gainStep,
           params.download,
+          exp,
+        ),
+      params.rawExp,
+      params.rawSig,
+      nowMs,
+    );
+  }
+
+  signVoiceSampleUrl(params: SignVoiceSampleUrlParams): SignedMediaUrlResult {
+    const nowMs = params.nowMs ?? this.now();
+    const ttlSec =
+      params.ttlSecOverride ??
+      computeMediaSignatureTtlSec(params.durationSec, 1);
+    const exp = Math.floor(nowMs / 1000) + ttlSec;
+    const payload = buildVoiceSampleCanonicalPayload(
+      params.voiceId,
+      params.sampleAudioKey,
+      exp,
+    );
+    const sig = this.computeMac(payload).toString("base64url");
+    const query = new URLSearchParams({
+      exp: String(exp),
+      sig,
+    });
+    return {
+      url: `/api/voices/${encodeURIComponent(params.voiceId)}/sample?${query.toString()}`,
+      exp,
+      expiresAt: new Date(exp * 1000).toISOString(),
+    };
+  }
+
+  verifyVoiceSampleSignature(
+    params: VerifyVoiceSampleSignatureParams,
+  ): boolean {
+    const nowMs = params.nowMs ?? this.now();
+    return this.verifyPayloadSignature(
+      (exp) =>
+        buildVoiceSampleCanonicalPayload(
+          params.voiceId,
+          params.sampleAudioKey,
           exp,
         ),
       params.rawExp,

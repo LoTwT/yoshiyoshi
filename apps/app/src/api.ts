@@ -1,28 +1,35 @@
 import {
   isAmbientId,
   isAmbientTrackId,
+  isAnyVoiceId,
   isAuthMeResponse,
+  isCreateCustomVoiceResponse,
   isDurationTier,
   isEpisodeStatus,
   isEpisodeVisibility,
   isGainStep,
   isHealthResponse,
+  isListCustomVoicesResponse,
   isMixUrlResponse,
   isPresetId,
   isPresetsResponse,
   isTriggerCue,
   isTriggerIntensity,
-  isVoiceId,
+  validateCreateCustomVoiceRequest,
   validateCreateEpisodeRequest,
   validatePatchEpisodeRequest,
   type AmbientTrackId,
   type AuthMeResponse,
+  type CreateCustomVoiceRequest,
+  type CreateCustomVoiceResponse,
   type CreateEpisodeRequest,
+  type CustomVoiceSummary,
   type DurationTier,
   type EpisodeDetail,
   type EpisodeStatus,
   type EpisodeSummary,
   type HealthResponse,
+  type ListCustomVoicesResponse,
   type ListEpisodesResponse,
   type MixEpisodeQuery,
   type MixUrlResponse,
@@ -273,7 +280,13 @@ export function parseEpisodeSummary(value: unknown): EpisodeSummary | null {
   if (!isEpisodeVisibility(value.visibility)) return null;
   if (typeof value.title !== "string") return null;
   if (!isPresetId(value.presetId)) return null;
-  if (!isVoiceId(value.voice)) return null;
+  if (!isAnyVoiceId(value.voice)) return null;
+  if (
+    value.voiceDisplayName !== undefined &&
+    !isNonEmptyString(value.voiceDisplayName)
+  ) {
+    return null;
+  }
   if (!isDurationTier(value.durationTargetMin)) return null;
   if (
     value.durationActualSec !== null &&
@@ -305,6 +318,9 @@ export function parseEpisodeSummary(value: unknown): EpisodeSummary | null {
     title: value.title.trim() || "おやすみのささやき",
     presetId: value.presetId,
     voice: value.voice,
+    ...(isNonEmptyString(value.voiceDisplayName)
+      ? { voiceDisplayName: value.voiceDisplayName.trim() }
+      : {}),
     durationTargetMin: value.durationTargetMin,
     durationActualSec: value.durationActualSec,
     ...(value.triggerIntensity !== undefined
@@ -388,6 +404,21 @@ export function buildVoiceAudioUrl(
   }
 
   return `${normalizedBase}/api/audio/${encodeURIComponent(episodeOrId.id.trim())}`;
+}
+
+export function buildVoiceSampleAudioUrl(
+  voice: Pick<CustomVoiceSummary, "id" | "sampleUrl">,
+  baseUrl: string = DEFAULT_API_BASE_URL,
+): string {
+  const normalizedBase = trimTrailingSlash(baseUrl);
+  const rawSampleUrl = voice.sampleUrl.trim();
+  if (rawSampleUrl) {
+    const resolved = resolveServerMediaUrl(rawSampleUrl, normalizedBase);
+    if (resolved !== null) {
+      return resolved;
+    }
+  }
+  return `${normalizedBase}/api/voices/${encodeURIComponent(voice.id.trim())}/sample`;
 }
 
 export function buildAmbientAudioUrl(
@@ -487,6 +518,18 @@ export interface YoshiApiClient {
     options?: { readonly devToken?: string; readonly signal?: AbortSignal },
   ): Promise<MixUrlResponse>;
   deleteEpisode(
+    id: string,
+    options?: { readonly devToken?: string; readonly signal?: AbortSignal },
+  ): Promise<void>;
+  listCustomVoices(options?: {
+    readonly devToken?: string;
+    readonly signal?: AbortSignal;
+  }): Promise<ListCustomVoicesResponse>;
+  createCustomVoice(
+    input: CreateCustomVoiceRequest,
+    options?: { readonly devToken?: string; readonly signal?: AbortSignal },
+  ): Promise<CreateCustomVoiceResponse>;
+  deleteCustomVoice(
     id: string,
     options?: { readonly devToken?: string; readonly signal?: AbortSignal },
   ): Promise<void>;
@@ -772,6 +815,94 @@ export function createApiClient(
       try {
         response = await fetchImpl(
           `${baseUrl}/api/episodes/${encodeURIComponent(cleanId)}`,
+          {
+            method: "DELETE",
+            ...(Object.keys(authHeaders).length > 0 ? { headers: authHeaders } : {}),
+            ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+          },
+        );
+      } catch (err) {
+        throw new YoshiApiError({
+          kind: "offline",
+          message:
+            err instanceof Error && err.message
+              ? err.message
+              : "サーバーに接続できませんでした",
+        });
+      }
+
+      if (!response.ok) {
+        throw await parseErrorResponse(response);
+      }
+    },
+
+    async listCustomVoices(reqOptions?: {
+      readonly devToken?: string;
+      readonly signal?: AbortSignal;
+    }): Promise<ListCustomVoicesResponse> {
+      const token = reqOptions?.devToken ?? options.getDevToken?.();
+      const authHeaders = buildAuthHeaders(token);
+      const payload = await requestJson("/api/voices", {
+        method: "GET",
+        ...(Object.keys(authHeaders).length > 0 ? { headers: authHeaders } : {}),
+        ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+      });
+      if (!isListCustomVoicesResponse(payload)) {
+        throw new YoshiApiError({
+          kind: "contract",
+          message: "カスタムボイス一覧の形式が不正です",
+        });
+      }
+      return payload;
+    },
+
+    async createCustomVoice(
+      input: CreateCustomVoiceRequest,
+      reqOptions?: { readonly devToken?: string; readonly signal?: AbortSignal },
+    ): Promise<CreateCustomVoiceResponse> {
+      const validated = validateCreateCustomVoiceRequest(input);
+      if (!validated.ok) {
+        throw new YoshiApiError({
+          kind: "validation",
+          message: validated.error,
+        });
+      }
+      const token = reqOptions?.devToken ?? options.getDevToken?.();
+      const payload = await requestJson("/api/voices", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...buildAuthHeaders(token),
+        },
+        body: JSON.stringify(validated.value),
+        ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+      });
+      if (!isCreateCustomVoiceResponse(payload)) {
+        throw new YoshiApiError({
+          kind: "contract",
+          message: "カスタムボイス作成応答の形式が不正です",
+        });
+      }
+      return payload;
+    },
+
+    async deleteCustomVoice(
+      id: string,
+      reqOptions?: { readonly devToken?: string; readonly signal?: AbortSignal },
+    ): Promise<void> {
+      const cleanId = id.trim();
+      if (!cleanId) {
+        throw new YoshiApiError({
+          kind: "validation",
+          message: "voiceId is required",
+        });
+      }
+      const token = reqOptions?.devToken ?? options.getDevToken?.();
+      const authHeaders = buildAuthHeaders(token);
+      let response: Response;
+      try {
+        response = await fetchImpl(
+          `${baseUrl}/api/voices/${encodeURIComponent(cleanId)}`,
           {
             method: "DELETE",
             ...(Object.keys(authHeaders).length > 0 ? { headers: authHeaders } : {}),

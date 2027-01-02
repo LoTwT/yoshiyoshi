@@ -1,4 +1,4 @@
-import type { VoiceId } from "@yoshiyoshi/shared";
+import { isDesignedVoiceId, type AnyVoiceId } from "@yoshiyoshi/shared";
 import {
   inspectSegmentAudio,
   type SegmentAudioInspectOptions,
@@ -21,6 +21,7 @@ import {
   type ExtractedTtsAudio,
 } from "./contract.ts";
 import { countEffectiveJapaneseChars } from "./script-planner.ts";
+import { buildCustomVoiceTtsRequestBody } from "./voice-design.ts";
 
 export const DEFAULT_TTS_TEMPERATURE = 0.2;
 export const DEFAULT_MAX_SEGMENT_QA_RETRIES = 2;
@@ -55,7 +56,7 @@ export class GeminiTtsQaError extends Error {
  */
 export function deriveEpisodeTtsSeed(
   episodeId: string,
-  voice: VoiceId,
+  voice: AnyVoiceId,
   qaRetryAttempt = 0,
 ): number {
   const key =
@@ -258,7 +259,7 @@ export interface SynthesizeSegmentInput {
   readonly episodeId: string;
   readonly segmentIndex: number;
   readonly text: string;
-  readonly voice: VoiceId;
+  readonly voice: AnyVoiceId;
   readonly style: string;
   readonly signal?: AbortSignal;
 }
@@ -345,13 +346,21 @@ export class GeminiTtsClient {
         input.voice,
         qaAttempt,
       );
-      const requestBody = buildTtsRequestBody({
-        text: input.text,
-        voiceName: input.voice,
-        style: input.style,
-        temperature: this.temperature,
-        seed,
-      });
+      const requestBody = isDesignedVoiceId(input.voice)
+        ? buildCustomVoiceTtsRequestBody({
+            text: input.text,
+            voiceId: input.voice,
+            style: input.style,
+            temperature: this.temperature,
+            seed,
+          })
+        : buildTtsRequestBody({
+            text: input.text,
+            voiceName: input.voice,
+            style: input.style,
+            temperature: this.temperature,
+            seed,
+          });
 
       let extracted: ExtractedTtsAudio;
       try {

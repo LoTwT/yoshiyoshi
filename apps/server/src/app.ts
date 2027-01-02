@@ -1,5 +1,5 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { stat } from "node:fs/promises";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { mkdir, rm, stat } from "node:fs/promises";
 import { BlockList, isIP } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,6 +8,8 @@ import {
   DEFAULT_DAILY_GLOBAL_MINUTES,
   DEFAULT_DAILY_USER_MINUTES,
   DEFAULT_LOCALE,
+  DEFAULT_MAX_CUSTOM_VOICES_GLOBAL,
+  DEFAULT_MAX_CUSTOM_VOICES_PER_USER,
   DEFAULT_QUOTA_TIMEZONE,
   DURATION_TIERS,
   GAIN_STEPS,
@@ -19,8 +21,10 @@ import {
   VOICES,
   isAmbientId,
   isAmbientTrackId,
+  isDesignedVoiceId,
   isTerminalEpisodeStatus,
   parseGainStepParam,
+  validateCreateCustomVoiceRequest,
   validateCreateEpisodeRequest,
   validatePatchEpisodeRequest,
   type AmbientId,
@@ -29,11 +33,14 @@ import {
   type AuthMeResponse,
   type AuthMode,
   type AuthRole,
+  type CreateCustomVoiceResponse,
+  type CustomVoiceSummary,
   type EpisodeDetail,
   type EpisodeSummary,
   type FfmpegHealthInfo,
   type GainStep,
   type HealthResponse,
+  type ListCustomVoicesResponse,
   type ListEpisodesResponse,
   type MixUrlResponse,
   type PresetsResponse,
@@ -41,6 +48,10 @@ import {
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { AudioMixer, AudioMixerError } from "./audio/mixer.ts";
+import {
+  transcodeVoiceSampleWavToMp3,
+  type VoiceSampleTranscoder,
+} from "./audio/voice-sample.ts";
 import {
   MIN_SIGNING_SECRET_CHARS,
   MediaUrlSigner,
@@ -54,7 +65,13 @@ import {
   type AuthRateLimiterOptions,
 } from "./auth/rate-limiter.ts";
 import { createCachedFfmpegProbe } from "./ffmpeg.ts";
-import { GeminiTtsClient, ScriptPlanner } from "./gemini/index.ts";
+import {
+  GeminiContractError,
+  GeminiTtsClient,
+  GeminiVoiceDesignClient,
+  ScriptPlanner,
+  type VoiceDesignClientLike,
+} from "./gemini/index.ts";
 import {
   serveAudioFileWithRange,
   serveAudioHeadFromMetadata,
@@ -67,6 +84,7 @@ import {
   type TtsClientLike,
 } from "./pipeline/episode-runner.ts";
 import {
+  audioKeyForVoiceSample,
   createAudioStore,
   resolveAudioStoreKind,
   resolveR2ConfigFromEnv,
@@ -80,6 +98,11 @@ import {
   EpisodeRepository,
   type StoredEpisodeRecord,
 } from "./storage/episode-repository.ts";
+import {
+  VoiceRepository,
+  validateMaxVoicesConfig,
+  type StoredCustomVoiceRecord,
+} from "./storage/voice-repository.ts";
 
 const DEFAULT_REPO_DATA_DIR = path.resolve(
   fileURLToPath(new URL("../../../data", import.meta.url)),
@@ -280,6 +303,8 @@ export interface ResolvedServerConfig {
   readonly quotaTimezone: string;
   readonly dailyGlobalMinutes: number;
   readonly defaultDailyUserMinutes: number;
+  readonly maxVoicesPerUser: number;
+  readonly maxVoicesGlobal: number;
   readonly trustProxy: boolean;
   readonly corsOrigins: readonly string[] | "*" | null;
   readonly dataDir: string;
@@ -363,6 +388,19 @@ export function resolveServerConfig(
     dailyGlobalMinutes = parsedGlobal;
   }
 
+  let maxVoicesPerUser: number = DEFAULT_MAX_CUSTOM_VOICES_PER_USER;
+  const rawMaxVoicesPerUser = env.YOSHI_MAX_VOICES_PER_USER?.trim();
+  if (rawMaxVoicesPerUser !== undefined && rawMaxVoicesPerUser.length > 0) {
+    maxVoicesPerUser = Number(rawMaxVoicesPerUser);
+  }
+
+  let maxVoicesGlobal: number = DEFAULT_MAX_CUSTOM_VOICES_GLOBAL;
+  const rawMaxVoicesGlobal = env.YOSHI_MAX_VOICES_GLOBAL?.trim();
+  if (rawMaxVoicesGlobal !== undefined && rawMaxVoicesGlobal.length > 0) {
+    maxVoicesGlobal = Number(rawMaxVoicesGlobal);
+  }
+  validateMaxVoicesConfig(maxVoicesPerUser, maxVoicesGlobal);
+
   const rawTrustProxy = env.YOSHI_TRUST_PROXY?.trim().toLowerCase() ?? "";
   const trustProxy = rawTrustProxy === "1" || rawTrustProxy === "true";
 
@@ -406,6 +444,8 @@ export function resolveServerConfig(
     quotaTimezone,
     dailyGlobalMinutes,
     defaultDailyUserMinutes: DEFAULT_DAILY_USER_MINUTES,
+    maxVoicesPerUser,
+    maxVoicesGlobal,
     trustProxy,
     corsOrigins,
     dataDir,
@@ -459,11 +499,16 @@ export interface ServerAppOptions {
   readonly triggersDir?: string;
   readonly webDir?: string | null;
   readonly repository?: EpisodeRepository;
+  readonly voiceRepository?: VoiceRepository;
   readonly audioStore?: AudioStore;
   readonly mixer?: AudioMixer;
   readonly scriptPlanner?: ScriptPlannerLike;
   readonly ttsClient?: TtsClientLike;
+  readonly voiceDesignClient?: VoiceDesignClientLike;
+  readonly voiceSampleTranscoder?: VoiceSampleTranscoder;
   readonly ffmpegMaster?: AudioMasterLike;
+  readonly maxVoicesPerUser?: number;
+  readonly maxVoicesGlobal?: number;
   readonly maxPipelineConcurrency?: number;
   readonly userConcurrencyLimit?: number;
   readonly globalConcurrencyLimit?: number;
@@ -478,6 +523,7 @@ export interface ServerRuntime {
   readonly app: Hono;
   readonly config: ResolvedServerConfig;
   readonly repository: EpisodeRepository;
+  readonly voiceRepository: VoiceRepository;
   readonly audioStore: AudioStore;
   readonly mixer: AudioMixer;
   readonly runner: EpisodeRunner;
@@ -499,7 +545,7 @@ interface ResolvedCallerIdentity {
 
 function jsonError(
   c: Context,
-  status: 400 | 401 | 403 | 404 | 409 | 415 | 429 | 500 | 503,
+  status: 400 | 401 | 403 | 404 | 409 | 415 | 429 | 500 | 502 | 503 | 504,
   code: string,
   message: string,
 ): Response {
@@ -674,6 +720,12 @@ export function createServerRuntime(
 
   const ownsRepository = options.repository === undefined;
   const repository = options.repository ?? new EpisodeRepository(effectiveDbPath);
+  const voiceRepository =
+    options.voiceRepository ??
+    new VoiceRepository(repository, {
+      maxPerUser: options.maxVoicesPerUser ?? config.maxVoicesPerUser,
+      maxGlobal: options.maxVoicesGlobal ?? config.maxVoicesGlobal,
+    });
   const audioStore =
     options.audioStore ??
     createAudioStore({
@@ -716,6 +768,7 @@ export function createServerRuntime(
 
   const hasCustomGeminiClients =
     options.scriptPlanner !== undefined && options.ttsClient !== undefined;
+  const hasCustomVoiceDesignClient = options.voiceDesignClient !== undefined;
   const resolveGeminiKey = (): string => env.GEMINI_API_KEY?.trim() ?? "";
 
   const scriptPlanner =
@@ -728,6 +781,13 @@ export function createServerRuntime(
     new GeminiTtsClient({
       apiKey: resolveGeminiKey,
     });
+  const voiceDesignClient: VoiceDesignClientLike =
+    options.voiceDesignClient ??
+    new GeminiVoiceDesignClient({
+      apiKey: resolveGeminiKey,
+    });
+  const voiceSampleTranscoder: VoiceSampleTranscoder =
+    options.voiceSampleTranscoder ?? transcodeVoiceSampleWavToMp3;
 
   const runner = new EpisodeRunner({
     repository,
@@ -1020,6 +1080,17 @@ export function createServerRuntime(
       audioUrlOverride: resolveSignedAudioUrlForRecord(record),
     });
 
+  const formatCustomVoiceSummary = (
+    record: StoredCustomVoiceRecord,
+  ): CustomVoiceSummary => {
+    const signedSample = signer.signVoiceSampleUrl({
+      voiceId: record.id,
+      sampleAudioKey: record.sampleAudioKey,
+      durationSec: record.sampleDurationSec,
+    });
+    return voiceRepository.toCustomVoiceSummary(record, signedSample.url);
+  };
+
   app.use(
     "/api/*",
     cors({
@@ -1129,6 +1200,358 @@ export function createServerRuntime(
     return c.json(body, 200);
   });
 
+  // ==================== CUSTOM VOICES (VOICE DESIGN STUDIO) ====================
+
+  app.get("/api/voices", (c) => {
+    const authOutcome = resolveCallerAuth(c);
+    if (!authOutcome.ok) {
+      return authOutcome.response;
+    }
+    const { identity } = authOutcome;
+    if (!identity.authenticated || identity.ownerId === null) {
+      c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+      return jsonError(
+        c,
+        401,
+        "UNAUTHORIZED",
+        "Authentication Bearer token is required to list custom voices",
+      );
+    }
+
+    const storedVoices = voiceRepository.listByOwner(identity.ownerId);
+    const body: ListCustomVoicesResponse = {
+      voices: storedVoices.map((record) => formatCustomVoiceSummary(record)),
+      limits: voiceRepository.getLimitsForOwner(identity.ownerId),
+    };
+    return c.json(body, 200);
+  });
+
+  app.post("/api/voices", async (c) => {
+    const originErr = enforceWriteOrigin(c);
+    if (originErr !== null) {
+      return originErr;
+    }
+
+    const authOutcome = resolveCallerAuth(c);
+    if (!authOutcome.ok) {
+      return authOutcome.response;
+    }
+    const { identity } = authOutcome;
+    if (!identity.authenticated || identity.ownerId === null) {
+      c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+      return jsonError(
+        c,
+        401,
+        "UNAUTHORIZED",
+        "Authentication Bearer token is required to design custom voices",
+      );
+    }
+
+    if (!isJsonContentType(c.req.header("content-type"))) {
+      return jsonError(
+        c,
+        415,
+        "UNSUPPORTED_MEDIA_TYPE",
+        "Content-Type must be application/json",
+      );
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return jsonError(c, 400, "INVALID_JSON", "Request body must be valid JSON");
+    }
+
+    const validated = validateCreateCustomVoiceRequest(rawBody);
+    if (!validated.ok) {
+      return jsonError(c, 400, "VALIDATION_ERROR", validated.error);
+    }
+
+    if (!hasCustomVoiceDesignClient && !resolveGeminiKey()) {
+      return jsonError(
+        c,
+        503,
+        "GEMINI_API_KEY_MISSING",
+        "Server GEMINI_API_KEY is not configured",
+      );
+    }
+
+    const reservation = voiceRepository.reserveCreationSlot(identity.ownerId);
+    if (!reservation.ok) {
+      return jsonError(
+        c,
+        reservation.status,
+        reservation.code,
+        reservation.message,
+      );
+    }
+
+    let createdVoiceId: string | null = null;
+    let sampleAudioKey: string | null = null;
+    let sampleWriteAttempted = false;
+    const tempVoiceDir = path.join(effectiveDataDir, "tmp");
+    const tempSampleMp3Path = path.join(
+      tempVoiceDir,
+      `.voice-sample-${randomUUID()}.mp3`,
+    );
+
+    try {
+      const created = await voiceDesignClient.createVoice({
+        displayName: validated.value.displayName,
+        prompt: validated.value.prompt,
+        signal: c.req.raw.signal,
+      });
+      createdVoiceId = created.voiceId;
+      sampleAudioKey =
+        typeof audioStore.audioKeyForVoiceSample === "function"
+          ? audioStore.audioKeyForVoiceSample(created.voiceId)
+          : audioKeyForVoiceSample(created.voiceId);
+
+      await audioStore.ensureReady();
+      await mkdir(tempVoiceDir, { recursive: true });
+
+      let transcodedDurationSec: number;
+      if (typeof audioStore.putFile === "function") {
+        const transcoded = await voiceSampleTranscoder({
+          wavBuffer: created.sampleAudio.wavBuffer,
+          sourceDurationSec: created.sampleAudio.durationSec,
+          outputMp3Path: tempSampleMp3Path,
+          signal: c.req.raw.signal,
+        });
+        transcodedDurationSec = transcoded.durationSec;
+        sampleWriteAttempted = true;
+        await audioStore.putFile(sampleAudioKey, transcoded.outputMp3Path, {
+          contentType: "audio/mpeg",
+          signal: c.req.raw.signal,
+        });
+      } else {
+        const directTarget = audioStore.resolveFilePath(sampleAudioKey);
+        await mkdir(path.dirname(directTarget), { recursive: true });
+        sampleWriteAttempted = true;
+        const transcoded = await voiceSampleTranscoder({
+          wavBuffer: created.sampleAudio.wavBuffer,
+          sourceDurationSec: created.sampleAudio.durationSec,
+          outputMp3Path: directTarget,
+          signal: c.req.raw.signal,
+        });
+        transcodedDurationSec = transcoded.durationSec;
+      }
+
+      const stored = reservation.slot.commit({
+        id: created.voiceId,
+        displayName: validated.value.displayName,
+        prompt: validated.value.prompt,
+        language: validated.value.language ?? DEFAULT_LOCALE,
+        sampleAudioKey,
+        sampleDurationSec: transcodedDurationSec,
+        createdAt: new Date(nowFn()).toISOString(),
+        expiresAt: created.expireTime,
+      });
+
+      const body: CreateCustomVoiceResponse = {
+        voice: formatCustomVoiceSummary(stored),
+        limits: voiceRepository.getLimitsForOwner(identity.ownerId),
+      };
+      return c.json(body, 201);
+    } catch (error) {
+      if (createdVoiceId !== null) {
+        // Compensate immediately to reclaim Google's 200-voice project quota when
+        // local transcoding, AudioStore upload, or SQLite persistence fails.
+        await voiceDesignClient.deleteVoice(createdVoiceId).catch(() => undefined);
+      }
+      if (sampleWriteAttempted && sampleAudioKey !== null) {
+        await audioStore.delete(sampleAudioKey).catch(() => false);
+      }
+
+      if (error instanceof GeminiContractError) {
+        const status =
+          error.code === "BAD_REQUEST"
+            ? 400
+            : error.code === "RATE_LIMITED"
+              ? 429
+              : error.code === "TIMEOUT"
+                ? 504
+                : 502;
+        return jsonError(c, status, `GEMINI_${error.code}`, error.message);
+      }
+
+      return jsonError(
+        c,
+        500,
+        "VOICE_CREATE_FAILED",
+        error instanceof Error
+          ? error.message
+          : "Failed to create and persist custom voice",
+      );
+    } finally {
+      reservation.slot.release();
+      await rm(tempSampleMp3Path, { force: true }).catch(() => undefined);
+    }
+  });
+
+  app.on(["GET", "HEAD"], "/api/voices/:id/sample", async (c) => {
+    const id = c.req.param("id") ?? "";
+    if (!isDesignedVoiceId(id)) {
+      return jsonError(c, 400, "INVALID_VOICE_ID", "Invalid custom voice id");
+    }
+
+    const record = voiceRepository.getById(id);
+    if (!record) {
+      return jsonError(
+        c,
+        404,
+        "VOICE_NOT_FOUND",
+        `Custom voice not found: ${id}`,
+      );
+    }
+
+    if (
+      !signer.verifyVoiceSampleSignature({
+        voiceId: record.id,
+        sampleAudioKey: record.sampleAudioKey,
+        rawExp: c.req.query("exp"),
+        rawSig: c.req.query("sig"),
+      })
+    ) {
+      return jsonError(
+        c,
+        403,
+        "INVALID_MEDIA_SIGNATURE",
+        "Missing, invalid, or expired media signature for custom voice sample",
+      );
+    }
+
+    if (typeof audioStore.resolveRedirectUrl === "function") {
+      const method = c.req.method.toUpperCase() === "HEAD" ? "HEAD" : "GET";
+      const redirectUrl = audioStore.resolveRedirectUrl(record.sampleAudioKey, {
+        method,
+        visibility: "private",
+      });
+      if (redirectUrl !== null) {
+        const headers = new Headers();
+        headers.set("Location", redirectUrl);
+        headers.set("Cache-Control", "private, no-store");
+        return new Response(null, {
+          status: 302,
+          headers,
+        });
+      }
+    }
+
+    const audioInfo = await audioStore.stat(record.sampleAudioKey);
+    if (!audioInfo) {
+      return jsonError(
+        c,
+        404,
+        "AUDIO_NOT_FOUND",
+        `Sample audio missing for custom voice: ${id}`,
+      );
+    }
+
+    const response = await serveAudioFileWithRange({
+      method: c.req.method,
+      filePath: audioInfo.filePath,
+      rangeHeader: c.req.header("range"),
+      ifRangeHeader: c.req.header("if-range"),
+      contentType: "audio/mpeg",
+      cacheControl: "private, max-age=3600",
+    });
+
+    if (!response) {
+      return jsonError(
+        c,
+        404,
+        "AUDIO_NOT_FOUND",
+        `Sample audio missing for custom voice: ${id}`,
+      );
+    }
+    return response;
+  });
+
+  app.delete("/api/voices/:id", async (c) => {
+    const originErr = enforceWriteOrigin(c);
+    if (originErr !== null) {
+      return originErr;
+    }
+
+    const authOutcome = resolveCallerAuth(c);
+    if (!authOutcome.ok) {
+      return authOutcome.response;
+    }
+    const { identity } = authOutcome;
+    if (!identity.authenticated || identity.ownerId === null) {
+      c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
+      return jsonError(
+        c,
+        401,
+        "UNAUTHORIZED",
+        "Authentication Bearer token is required to delete custom voices",
+      );
+    }
+
+    const id = c.req.param("id") ?? "";
+    if (!isDesignedVoiceId(id)) {
+      return jsonError(c, 400, "INVALID_VOICE_ID", "Invalid custom voice id");
+    }
+
+    const existing = voiceRepository.getById(id);
+    if (!existing) {
+      return jsonError(
+        c,
+        404,
+        "VOICE_NOT_FOUND",
+        `Custom voice not found: ${id}`,
+      );
+    }
+    if (existing.ownerId !== identity.ownerId) {
+      return jsonError(
+        c,
+        403,
+        "FORBIDDEN",
+        "You do not have permission to delete this custom voice",
+      );
+    }
+
+    if (!hasCustomVoiceDesignClient && !resolveGeminiKey()) {
+      return jsonError(
+        c,
+        503,
+        "GEMINI_API_KEY_MISSING",
+        "Server GEMINI_API_KEY is not configured",
+      );
+    }
+
+    try {
+      // Upstream 200 & 404 both resolve as cleaned; non-404 errors throw so we keep
+      // the local record for retry and avoid leaking Google's 200-voice quota.
+      await voiceDesignClient.deleteVoice(existing.id, {
+        signal: c.req.raw.signal,
+      });
+    } catch (error) {
+      return jsonError(
+        c,
+        502,
+        "UPSTREAM_VOICE_DELETE_FAILED",
+        error instanceof Error
+          ? error.message
+          : "Failed to delete custom voice from Gemini",
+      );
+    }
+
+    voiceRepository.deleteByIdForOwner(existing.id, identity.ownerId);
+    await audioStore.delete(existing.sampleAudioKey).catch(() => false);
+
+    return c.json(
+      {
+        ok: true,
+        id: existing.id,
+        limits: voiceRepository.getLimitsForOwner(identity.ownerId),
+      },
+      200,
+    );
+  });
+
   app.get("/api/episodes", (c) => {
     const authOutcome = resolveCallerAuth(c);
     if (!authOutcome.ok) {
@@ -1187,6 +1610,28 @@ export function createServerRuntime(
       return jsonError(c, 400, "VALIDATION_ERROR", validated.error);
     }
 
+    let voiceDisplayName: string | undefined;
+    if (isDesignedVoiceId(validated.value.voice)) {
+      const customVoice = voiceRepository.getById(validated.value.voice);
+      if (!customVoice) {
+        return jsonError(
+          c,
+          404,
+          "VOICE_NOT_FOUND",
+          `Custom voice not found: ${validated.value.voice}`,
+        );
+      }
+      if (customVoice.ownerId !== identity.ownerId) {
+        return jsonError(
+          c,
+          403,
+          "FORBIDDEN",
+          "You do not have permission to use this custom voice",
+        );
+      }
+      voiceDisplayName = customVoice.displayName;
+    }
+
     if (!hasCustomGeminiClients && !resolveGeminiKey()) {
       return jsonError(
         c,
@@ -1209,7 +1654,10 @@ export function createServerRuntime(
       userConcurrencyLimit,
       globalConcurrencyLimit,
       now: nowDate,
-      episode: validated.value,
+      episode: {
+        ...validated.value,
+        ...(voiceDisplayName !== undefined ? { voiceDisplayName } : {}),
+      },
     });
 
     if (!reserved.ok) {
@@ -1875,6 +2323,7 @@ export function createServerRuntime(
     app,
     config,
     repository,
+    voiceRepository,
     audioStore,
     mixer,
     runner,

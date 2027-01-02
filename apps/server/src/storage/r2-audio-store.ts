@@ -5,6 +5,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
+import { isDesignedVoiceId } from "@yoshiyoshi/shared";
 import {
   EMPTY_PAYLOAD_SHA256,
   MAX_SIGV4_PRESIGN_EXPIRES_SEC,
@@ -27,6 +28,8 @@ export const DEFAULT_R2_MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024; // 64 MiB safety 
 
 const SAFE_EPISODE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const SAFE_AUDIO_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}\.mp3$/;
+const SAFE_VOICE_SAMPLE_KEY_PATTERN =
+  /^voices\/voice_[a-zA-Z0-9_-]{4,122}\/sample\.mp3$/;
 const SAFE_BUCKET_NAME_PATTERN = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
 const SAFE_ACCOUNT_ID_PATTERN = /^[A-Za-z0-9_-]{4,128}$/;
 const SAFE_KEY_PREFIX_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
@@ -300,8 +303,18 @@ export class R2AudioStore implements AudioStore {
     return `${episodeId}.mp3`;
   }
 
+  audioKeyForVoiceSample(voiceId: string): string {
+    if (!isDesignedVoiceId(voiceId)) {
+      throw new RangeError(`Unsafe voiceId for sample audioKey: ${voiceId}`);
+    }
+    return `voices/${voiceId}/sample.mp3`;
+  }
+
   private assertSafeAudioKey(audioKey: string): void {
-    if (!SAFE_AUDIO_KEY_PATTERN.test(audioKey)) {
+    if (
+      !SAFE_AUDIO_KEY_PATTERN.test(audioKey) &&
+      !SAFE_VOICE_SAMPLE_KEY_PATTERN.test(audioKey)
+    ) {
       throw new RangeError(`Unsafe audioKey: ${audioKey}`);
     }
   }
@@ -581,9 +594,12 @@ export class R2AudioStore implements AudioStore {
 
     const resolvedTempDir = path.resolve(tempDir);
     await mkdir(resolvedTempDir, { recursive: true });
+    const safeTempPrefix = audioKey
+      .replace(/\.mp3$/, "")
+      .replace(/[^A-Za-z0-9_-]/g, "-");
     const tempFilePath = path.join(
       resolvedTempDir,
-      `.r2-${audioKey.replace(/\.mp3$/, "")}-${randomUUID()}.mp3`,
+      `.r2-${safeTempPrefix}-${randomUUID()}.mp3`,
     );
 
     try {

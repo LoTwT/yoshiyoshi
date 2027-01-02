@@ -1,6 +1,8 @@
 import {
   AMBIENTS,
   AMBIENT_MAP,
+  CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS,
+  CUSTOM_VOICE_PROMPT_MAX_CHARS,
   DURATION_TIERS,
   GAIN_STEPS,
   MAX_CUSTOM_HINT_CHARS,
@@ -12,13 +14,18 @@ import {
   TRIGGER_INTENSITIES,
   VOICES,
   VOICE_MAP,
-  gainStepToLinear,
+  isDesignedVoiceId,
   isTerminalEpisodeStatus,
+  isVoiceId,
+  validateCreateCustomVoiceRequest,
   validateCreateEpisodeRequest,
   type AmbientId,
   type AmbientMeta,
+  type AnyVoiceId,
   type AuthMeResponse,
   type AuthRole,
+  type CustomVoiceLimits,
+  type CustomVoiceSummary,
   type DurationTier,
   type EpisodeDetail,
   type EpisodeStatus,
@@ -30,7 +37,6 @@ import {
   type SleepTimerMinutes,
   type TriggerIntensity,
   type TriggerMeta,
-  type VoiceId,
   type VoiceMeta,
 } from "@yoshiyoshi/shared";
 import {
@@ -42,6 +48,7 @@ import {
   batch,
   cleanup,
   computed,
+  host,
   mount,
   openUrl,
   platform,
@@ -58,6 +65,7 @@ import {
   DURATION_WAIT_HINTS,
   IS_PRODUCTION_BUILD,
   YoshiApiError,
+  buildVoiceSampleAudioUrl,
   createApiClient,
   formatEpisodeStageLabel,
   formatTriggerIntensityBadgeJa,
@@ -72,6 +80,7 @@ import {
 } from "./src/playback-adapter";
 import {
   DEFAULT_USER_PREFERENCES,
+  FALLBACK_PRESET_VOICE,
   MAX_DEV_TOKEN_CHARS,
   MAX_PREFERENCES_BYTES,
   createSerialPreferenceWriter,
@@ -87,7 +96,7 @@ import {
   formatRemainingCountdown,
 } from "./src/sleep-timer";
 
-export type MainTab = "library" | "create" | "player" | "settings";
+export type MainTab = "library" | "create" | "voices" | "player" | "settings";
 export type LibraryFilter = "all" | "curated" | "mine" | "favorites";
 
 const EPISODE_POLL_INTERVAL_MS = 1200;
@@ -96,6 +105,31 @@ const QUICK_MOOD_HINTS: readonly string[] = [
   "今日一日頑張ったことを優しく褒めてほしい",
   "窓の外の雨音を聴きながら静かに眠りたい",
   "考え事をやめて深呼吸に集中させてほしい",
+];
+
+const VOICE_INSPIRATION_CHIPS: readonly {
+  readonly label: string;
+  readonly displayName: string;
+  readonly prompt: string;
+}[] = [
+  {
+    label: "優しい耳元お姉さん",
+    displayName: "やさしい年上ボイス",
+    prompt:
+      "柔らかく包容力のある年上の日本語女性ボイス。耳元でそっと頭を撫でるような温かいささやき声で、ゆっくり穏やかな呼吸と安心感のある語尾。",
+  },
+  {
+    label: "低音安心おやすみ系",
+    displayName: "落ち着いた低音ボイス",
+    prompt:
+      "低く落ち着いた温かみのある日本語のささやき声。夜の静けさに溶け込むような穏やかなテンポで、深く安心させてくれる寝かしつけトーン。",
+  },
+  {
+    label: "透明感・雨夜のささやき",
+    displayName: "澄んだ雨夜ボイス",
+    prompt:
+      "澄んで繊細な日本語のウィスパーボイス。窓の外の雨音に寄り添うような静かで優しい息遣い、穏やかに眠りへ誘う柔らかな話し方。",
+  },
 ];
 
 const PIPELINE_STEPS: readonly {
@@ -112,16 +146,6 @@ const PIPELINE_STEPS: readonly {
 export async function openEpisodeExportUrl(url: string): Promise<boolean> {
   const result = await openUrl(resolveExternalOpenUrl(url));
   return result.opened;
-}
-
-export function createPreviewAudioPlayer(
-  url: string,
-  gainStep: GainStep,
-): AudioPlayer {
-  return new AudioPlayer(url, {
-    volume: gainStepToLinear(gainStep),
-    loop: false,
-  });
 }
 
 function pipelineStepRank(status: EpisodeStatus): number {
@@ -242,7 +266,9 @@ function App(): JSX.Element {
   const selectedPresetId = signal<PresetId>(
     DEFAULT_USER_PREFERENCES.defaultPreset,
   );
-  const selectedVoiceId = signal<VoiceId>(DEFAULT_USER_PREFERENCES.defaultVoice);
+  const selectedVoiceId = signal<AnyVoiceId>(
+    DEFAULT_USER_PREFERENCES.defaultVoice,
+  );
   const selectedDuration = signal<DurationTier>(
     DEFAULT_USER_PREFERENCES.defaultDurationTier,
   );
@@ -264,6 +290,20 @@ function App(): JSX.Element {
   const createError = signal<string | null>(null);
   const activeGeneration = signal<EpisodeSummary | EpisodeDetail | null>(null);
   const pollingActive = signal(false);
+
+  // Voice Design Studio state
+  const customVoices = signal<readonly CustomVoiceSummary[]>([]);
+  const voiceLimits = signal<CustomVoiceLimits | null>(null);
+  const voicesLoading = signal(false);
+  const voicesError = signal<string | null>(null);
+  const voicesNotice = signal<string | null>(null);
+  const voiceDisplayNameInput = signal("");
+  const voicePromptInput = signal("");
+  const creatingVoice = signal(false);
+  const createVoiceError = signal<string | null>(null);
+  const confirmDeleteVoiceId = signal<string | null>(null);
+  const deletingVoiceId = signal<string | null>(null);
+  const previewingVoiceId = signal<string | null>(null);
 
   // Player auxiliary UI state
   const progressTrackWidth = signal(280);
@@ -290,6 +330,82 @@ function App(): JSX.Element {
     });
   };
 
+  let pollTimer: number | undefined = undefined;
+  let pollGenerationSeq = 0;
+  let libraryNeedsAuthRefresh = false;
+
+  // Monotonic auth-session epoch & abort controllers for custom voice async requests (R1).
+  let voicesAuthEpoch = 0;
+  let voicesListAbortController: AbortController | null = null;
+  let voiceCreateAbortController: AbortController | null = null;
+  let voiceDeleteAbortController: AbortController | null = null;
+
+  const abortInFlightVoiceRequests = () => {
+    for (const ctrl of [
+      voicesListAbortController,
+      voiceCreateAbortController,
+      voiceDeleteAbortController,
+    ]) {
+      if (ctrl !== null) {
+        try {
+          ctrl.abort();
+        } catch {
+          // Ignore abort errors on already-settled controllers.
+        }
+      }
+    }
+    voicesListAbortController = null;
+    voiceCreateAbortController = null;
+    voiceDeleteAbortController = null;
+  };
+
+  // Dedicated voice-sample preview player with strict teardown to prevent dual-audio clashes or listener leaks.
+  let previewPlayer: AudioPlayer | null = null;
+  let previewUnsubs: Array<() => void> = [];
+  let previewPlaySeq = 0;
+  let activePreviewFailureHandler: ((message: string) => void) | null = null;
+
+  const disposePreviewPlayerInstance = () => {
+    for (let i = 0; i < previewUnsubs.length; i += 1) {
+      try {
+        previewUnsubs[i]!();
+      } catch {
+        // Ignore unsubscribe error during teardown.
+      }
+    }
+    previewUnsubs = [];
+    if (previewPlayer !== null) {
+      try {
+        previewPlayer.pause();
+      } catch {
+        // Ignore pause errors on already stopped player.
+      }
+      try {
+        previewPlayer.dispose();
+      } catch {
+        // Ignore dispose errors on already disposed player.
+      }
+      previewPlayer = null;
+    }
+  };
+
+  const stopVoicePreview = () => {
+    previewPlaySeq += 1;
+    activePreviewFailureHandler = null;
+    disposePreviewPlayerInstance();
+    previewingVoiceId.set(null);
+  };
+
+  const navigateToTab = (nextTab: MainTab) => {
+    if (
+      (activeTab() === "voices" && nextTab !== "voices") ||
+      nextTab === "player"
+    ) {
+      stopVoicePreview();
+    }
+    activeTab.set(nextTab);
+  };
+
   const adapter = new PlaybackAdapter({
     baseUrl: apiBaseUrl,
     initialAmbient: DEFAULT_USER_PREFERENCES.defaultAmbient,
@@ -305,11 +421,41 @@ function App(): JSX.Element {
     onEpisodeRenewed: (renewed) => {
       upsertEpisodeInLibrary(renewed);
     },
+    onWillPlay: () => {
+      stopVoicePreview();
+    },
   });
 
-  let pollTimer: number | undefined = undefined;
-  let pollGenerationSeq = 0;
-  let libraryNeedsAuthRefresh = false;
+  let voicePreviewHostActionCleanup: (() => void) | null = null;
+  try {
+    if (host.available()) {
+      voicePreviewHostActionCleanup = host.on(
+        "yoshi.audio.action",
+        (payload: unknown) => {
+          if (
+            activePreviewFailureHandler === null ||
+            typeof payload !== "object" ||
+            payload === null
+          ) {
+            return;
+          }
+          const rec = payload as Record<string, unknown>;
+          if (rec.action !== "stream_error") {
+            return;
+          }
+          const msg =
+            typeof rec.message === "string" && rec.message.trim().length > 0
+              ? rec.message
+              : typeof rec.code === "string" && rec.code.trim().length > 0
+                ? rec.code
+                : "Audio stream error";
+          activePreviewFailureHandler(msg);
+        },
+      );
+    }
+  } catch {
+    // Host bridge unavailable in headless mode without host options.
+  }
 
   const stopPolling = () => {
     pollGenerationSeq += 1;
@@ -355,7 +501,18 @@ function App(): JSX.Element {
   };
 
   cleanup(() => {
+    voicesAuthEpoch += 1;
+    abortInFlightVoiceRequests();
+    if (voicePreviewHostActionCleanup !== null) {
+      try {
+        voicePreviewHostActionCleanup();
+      } catch {
+        // Ignore host listener cleanup errors.
+      }
+      voicePreviewHostActionCleanup = null;
+    }
     stopPolling();
+    stopVoicePreview();
     adapter.dispose();
   });
 
@@ -399,6 +556,84 @@ function App(): JSX.Element {
       return prefs().guestFavoriteIds.includes(ep.id);
     }
     return Boolean(ep.isFavorite);
+  };
+
+  const reconcileSelectedVoiceWithCustomVoices = () => {
+    const currentVoice = selectedVoiceId();
+    if (
+      isDesignedVoiceId(currentVoice) &&
+      !customVoices().some((v) => v.id === currentVoice)
+    ) {
+      selectedVoiceId.set(FALLBACK_PRESET_VOICE);
+      void persistPreferencePatch({ defaultVoice: FALLBACK_PRESET_VOICE });
+    }
+  };
+
+  const clearPrivateCustomVoicesState = () => {
+    voicesAuthEpoch += 1;
+    abortInFlightVoiceRequests();
+    stopVoicePreview();
+    batch(() => {
+      customVoices.set([]);
+      voiceLimits.set(null);
+      voicesLoading.set(false);
+      creatingVoice.set(false);
+      deletingVoiceId.set(null);
+      confirmDeleteVoiceId.set(null);
+      voicesError.set(null);
+      voicesNotice.set(null);
+      createVoiceError.set(null);
+    });
+    reconcileSelectedVoiceWithCustomVoices();
+  };
+
+  const refreshCustomVoices = async (tokenOverride?: string) => {
+    const myEpoch = voicesAuthEpoch;
+    if (voicesListAbortController !== null) {
+      try {
+        voicesListAbortController.abort();
+      } catch {
+        // Ignore previous list abort error.
+      }
+    }
+    const controller = new AbortController();
+    voicesListAbortController = controller;
+
+    voicesLoading.set(true);
+    voicesError.set(null);
+    try {
+      const res = await api.listCustomVoices({
+        devToken: tokenOverride ?? devToken(),
+        signal: controller.signal,
+      });
+      if (myEpoch !== voicesAuthEpoch || voicesListAbortController !== controller) {
+        return;
+      }
+      batch(() => {
+        customVoices.set(res.voices);
+        voiceLimits.set(res.limits);
+        voicesError.set(null);
+      });
+      reconcileSelectedVoiceWithCustomVoices();
+    } catch (err) {
+      if (myEpoch !== voicesAuthEpoch || voicesListAbortController !== controller) {
+        return;
+      }
+      if (err instanceof YoshiApiError && err.status === 401) {
+        clearPrivateCustomVoicesState();
+      } else {
+        voicesError.set(
+          formatApiError(err, "マイボイス一覧の取得に失敗しました。"),
+        );
+      }
+    } finally {
+      if (voicesListAbortController === controller) {
+        voicesListAbortController = null;
+        if (myEpoch === voicesAuthEpoch) {
+          voicesLoading.set(false);
+        }
+      }
+    }
   };
 
   const refreshAuthMeQuietly = async (tokenOverride?: string) => {
@@ -541,6 +776,7 @@ function App(): JSX.Element {
       refreshEpisodes(),
       refreshHealthAndPresets(),
       refreshAuthMeQuietly(loaded.devToken),
+      refreshCustomVoices(loaded.devToken),
     ]);
   })();
 
@@ -552,6 +788,44 @@ function App(): JSX.Element {
   );
 
   const trimmedHintLength = computed(() => customHint().trim().length);
+  const trimmedVoiceNameLength = computed(
+    () => voiceDisplayNameInput().trim().length,
+  );
+  const trimmedVoicePromptLength = computed(
+    () => voicePromptInput().trim().length,
+  );
+  const createVoiceValidation = computed(() =>
+    validateCreateCustomVoiceRequest({
+      displayName: voiceDisplayNameInput(),
+      prompt: voicePromptInput(),
+    }),
+  );
+  const isVoiceQuotaFull = computed(() => {
+    const lim = voiceLimits();
+    return lim !== null && lim.remaining <= 0;
+  });
+
+  const resolveEpisodeVoiceLabel = (ep: EpisodeSummary): string => {
+    if (ep.voiceDisplayName) {
+      return ep.voiceDisplayName;
+    }
+    if (isVoiceId(ep.voice)) {
+      return VOICE_MAP[ep.voice].labelJa;
+    }
+    const matched = customVoices().find((v) => v.id === ep.voice);
+    return matched ? matched.displayName : ep.voice;
+  };
+
+  const resolveEpisodeVoiceShortName = (ep: EpisodeSummary): string => {
+    if (ep.voiceDisplayName) {
+      return ep.voiceDisplayName;
+    }
+    if (isVoiceId(ep.voice)) {
+      return VOICE_MAP[ep.voice].name;
+    }
+    const matched = customVoices().find((v) => v.id === ep.voice);
+    return matched ? matched.displayName : ep.voice;
+  };
 
   const createRequestValidation = computed(() =>
     validateCreateEpisodeRequest({
@@ -609,9 +883,280 @@ function App(): JSX.Element {
     });
   };
 
-  const selectVoice = (voiceId: VoiceId) => {
+  const selectVoice = (voiceId: AnyVoiceId) => {
     selectedVoiceId.set(voiceId);
     void persistPreferencePatch({ defaultVoice: voiceId });
+  };
+
+  const startVoicePreviewAttempt = (
+    voice: CustomVoiceSummary,
+    attempt: 0 | 1,
+    mySeq: number,
+    myEpoch: number,
+  ) => {
+    if (mySeq !== previewPlaySeq || myEpoch !== voicesAuthEpoch) {
+      return;
+    }
+
+    disposePreviewPlayerInstance();
+    activePreviewFailureHandler = null;
+
+    const sampleUrl = buildVoiceSampleAudioUrl(voice, apiBaseUrl);
+    const player = new AudioPlayer(sampleUrl, {
+      volume: 1,
+      loop: false,
+    });
+    const unsubs: Array<() => void> = [];
+    let errorHandled = false;
+
+    const handlePreviewFailure = (reasonMessage: string) => {
+      if (
+        mySeq !== previewPlaySeq ||
+        myEpoch !== voicesAuthEpoch ||
+        errorHandled
+      ) {
+        return;
+      }
+      errorHandled = true;
+      activePreviewFailureHandler = null;
+      disposePreviewPlayerInstance();
+
+      // Single-shot renewal on first playback/signature failure (e.g. expired 403 signed sampleUrl).
+      if (attempt === 0) {
+        void (async () => {
+          try {
+            const refreshedList = await api.listCustomVoices({
+              devToken: devToken(),
+            });
+            if (mySeq !== previewPlaySeq || myEpoch !== voicesAuthEpoch) {
+              return;
+            }
+            batch(() => {
+              customVoices.set(refreshedList.voices);
+              voiceLimits.set(refreshedList.limits);
+            });
+            const refreshedVoice = refreshedList.voices.find(
+              (item) => item.id === voice.id,
+            );
+            if (!refreshedVoice) {
+              stopVoicePreview();
+              reconcileSelectedVoiceWithCustomVoices();
+              voicesError.set(
+                `「${voice.displayName}」の試聴音声が見つかりませんでした。すでに削除された可能性があります。`,
+              );
+              return;
+            }
+            startVoicePreviewAttempt(refreshedVoice, 1, mySeq, myEpoch);
+          } catch {
+            if (mySeq !== previewPlaySeq || myEpoch !== voicesAuthEpoch) {
+              return;
+            }
+            stopVoicePreview();
+            voicesError.set(
+              `「${voice.displayName}」の試聴再生に失敗しました: ${reasonMessage}`,
+            );
+          }
+        })();
+        return;
+      }
+
+      stopVoicePreview();
+      voicesError.set(
+        `「${voice.displayName}」の試聴再生に失敗しました: ${reasonMessage}`,
+      );
+    };
+
+    try {
+      unsubs.push(
+        player.on("end", () => {
+          if (mySeq === previewPlaySeq) {
+            stopVoicePreview();
+          }
+        }),
+      );
+      unsubs.push(
+        player.on("error", (errInfo) => {
+          handlePreviewFailure(errInfo.message);
+        }),
+      );
+    } catch (err) {
+      for (let i = 0; i < unsubs.length; i += 1) {
+        try {
+          unsubs[i]!();
+        } catch {
+          // Ignore partial listener cleanup error.
+        }
+      }
+      try {
+        player.dispose();
+      } catch {
+        // Ignore dispose error.
+      }
+      stopVoicePreview();
+      voicesError.set(
+        `試聴プレーヤーの初期化に失敗しました: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
+    }
+
+    previewPlayer = player;
+    previewUnsubs = unsubs;
+    activePreviewFailureHandler = handlePreviewFailure;
+    previewingVoiceId.set(voice.id);
+
+    void player.play().catch((err) => {
+      handlePreviewFailure(err instanceof Error ? err.message : String(err));
+    });
+  };
+
+  const handleToggleVoicePreview = (voice: CustomVoiceSummary) => {
+    if (previewingVoiceId() === voice.id) {
+      stopVoicePreview();
+      return;
+    }
+
+    stopVoicePreview();
+    if (isAudioActive()) {
+      adapter.pause();
+    }
+    voicesNotice.set(null);
+    voicesError.set(null);
+
+    const mySeq = previewPlaySeq;
+    const myEpoch = voicesAuthEpoch;
+    startVoicePreviewAttempt(voice, 0, mySeq, myEpoch);
+  };
+
+  const handleCreateCustomVoice = async () => {
+    if (creatingVoice()) return;
+    if (isVoiceQuotaFull()) {
+      createVoiceError.set(
+        "マイボイスの上限に達しています。不要な声を削除してから新しく作成してください。",
+      );
+      return;
+    }
+
+    const check = createVoiceValidation();
+    if (!check.ok) {
+      createVoiceError.set(`入力内容をご確認ください: ${check.error}`);
+      return;
+    }
+
+    const myEpoch = voicesAuthEpoch;
+    const controller = new AbortController();
+    voiceCreateAbortController = controller;
+
+    creatingVoice.set(true);
+    createVoiceError.set(null);
+    voicesNotice.set(null);
+
+    try {
+      const created = await api.createCustomVoice(check.value, {
+        devToken: devToken(),
+        signal: controller.signal,
+      });
+      if (myEpoch !== voicesAuthEpoch) {
+        return;
+      }
+      batch(() => {
+        customVoices.update((list) => [
+          created.voice,
+          ...list.filter((item) => item.id !== created.voice.id),
+        ]);
+        voiceLimits.set(created.limits);
+        voiceDisplayNameInput.set("");
+        voicePromptInput.set("");
+        voicesNotice.set(
+          `「${created.voice.displayName}」を作成しました！試聴したり、おやすみ工房で選べます。`,
+        );
+      });
+      serverBadge.set("online");
+    } catch (err) {
+      if (myEpoch !== voicesAuthEpoch) {
+        return;
+      }
+      if (err instanceof YoshiApiError) {
+        if (err.code === "VOICE_LIMIT_EXCEEDED") {
+          createVoiceError.set(
+            "マイボイスの作成上限に達しています。既存の声を削除してからお試しください。",
+          );
+        } else if (err.code === "VOICE_GLOBAL_LIMIT_EXCEEDED") {
+          createVoiceError.set(
+            "サーバー全体のカスタムボイス枠が上限に達しています。しばらくしてからお試しください。",
+          );
+        } else {
+          createVoiceError.set(
+            formatApiError(err, "カスタムボイスの作成に失敗しました。"),
+          );
+        }
+      } else {
+        createVoiceError.set(
+          formatApiError(err, "カスタムボイスの作成に失敗しました。"),
+        );
+      }
+    } finally {
+      if (voiceCreateAbortController === controller) {
+        voiceCreateAbortController = null;
+      }
+      if (myEpoch === voicesAuthEpoch) {
+        creatingVoice.set(false);
+      }
+    }
+  };
+
+  const handleConfirmDeleteCustomVoice = async (voice: CustomVoiceSummary) => {
+    if (deletingVoiceId() === voice.id) return;
+    const myEpoch = voicesAuthEpoch;
+    const controller = new AbortController();
+    voiceDeleteAbortController = controller;
+
+    deletingVoiceId.set(voice.id);
+    confirmDeleteVoiceId.set(null);
+    voicesNotice.set(null);
+    voicesError.set(null);
+
+    try {
+      await api.deleteCustomVoice(voice.id, {
+        devToken: devToken(),
+        signal: controller.signal,
+      });
+      if (myEpoch !== voicesAuthEpoch) {
+        return;
+      }
+      if (previewingVoiceId() === voice.id) {
+        stopVoicePreview();
+      }
+      batch(() => {
+        customVoices.update((list) =>
+          list.filter((item) => item.id !== voice.id),
+        );
+        voiceLimits.update((prev) => {
+          if (!prev) return null;
+          const nextUsed = Math.max(0, prev.used - 1);
+          return {
+            perUserMax: prev.perUserMax,
+            used: nextUsed,
+            remaining: Math.max(0, prev.perUserMax - nextUsed),
+          };
+        });
+      });
+      reconcileSelectedVoiceWithCustomVoices();
+      voicesNotice.set(`「${voice.displayName}」を削除しました。`);
+    } catch (err) {
+      if (myEpoch !== voicesAuthEpoch) {
+        return;
+      }
+      voicesError.set(
+        formatApiError(err, `「${voice.displayName}」の削除に失敗しました。`),
+      );
+    } finally {
+      if (voiceDeleteAbortController === controller) {
+        voiceDeleteAbortController = null;
+      }
+      if (myEpoch === voicesAuthEpoch) {
+        deletingVoiceId.set(null);
+      }
+    }
   };
 
   const selectDuration = (tier: DurationTier) => {
@@ -683,10 +1228,11 @@ function App(): JSX.Element {
     ambientOverride?: AmbientId,
     gainOverride?: GainStep,
   ) => {
+    stopVoicePreview();
     if (episode.status !== "ready") {
       activeGeneration.set(episode);
       createError.set(null);
-      activeTab.set("create");
+      navigateToTab("create");
       if (!isTerminalEpisodeStatus(episode.status)) {
         startPollingEpisode(episode.id);
       }
@@ -700,7 +1246,7 @@ function App(): JSX.Element {
       ambient: ambientOverride ?? presetDefaultAmbient,
       gainStep: gainOverride ?? prefs().defaultGainStep,
     });
-    activeTab.set("player");
+    navigateToTab("player");
   };
 
   const toggleGuestLocalFavorite = async (
@@ -802,6 +1348,7 @@ function App(): JSX.Element {
     settingsFeedback.set(null);
 
     try {
+      clearPrivateCustomVoicesState();
       const saved = await persistPreferencePatch({ devToken: trimmed });
       if (!saved.saved) {
         settingsError.set(
@@ -813,6 +1360,11 @@ function App(): JSX.Element {
       authMe.set(me);
       serverBadge.set("online");
       await refreshEpisodes();
+      if (me.authenticated) {
+        await refreshCustomVoices(trimmed);
+      } else {
+        clearPrivateCustomVoicesState();
+      }
       if (libraryError() !== null || !me.authenticated) {
         episodes.update((list) =>
           list.filter((ep) => ep.visibility !== "private"),
@@ -864,6 +1416,7 @@ function App(): JSX.Element {
     settingsFeedback.set(null);
 
     try {
+      clearPrivateCustomVoicesState();
       devToken.set("");
       await persistPreferencePatch({ devToken: "" });
       let nextAuthenticated = false;
@@ -875,6 +1428,11 @@ function App(): JSX.Element {
         authMe.set(null);
       }
       await refreshEpisodes();
+      if (nextAuthenticated) {
+        await refreshCustomVoices("");
+      } else {
+        clearPrivateCustomVoicesState();
+      }
       if (libraryError() !== null || !nextAuthenticated) {
         episodes.update((list) =>
           list.filter((ep) => ep.visibility !== "private"),
@@ -1004,10 +1562,11 @@ function App(): JSX.Element {
             testID="nav-tab-library"
             accessibilityState={{ selected: activeTab() === "library" }}
             onPress={() => {
-              activeTab.set("library");
+              navigateToTab("library");
               if (libraryNeedsAuthRefresh) {
                 void refreshEpisodes();
                 void refreshAuthMeQuietly();
+                void refreshCustomVoices();
               }
             }}
             class={`flex-1 flex-row items-center justify-center gap-1 rounded-lg py-2 px-1.5 ${
@@ -1041,7 +1600,7 @@ function App(): JSX.Element {
             role="tab"
             testID="nav-tab-create"
             accessibilityState={{ selected: activeTab() === "create" }}
-            onPress={() => activeTab.set("create")}
+            onPress={() => navigateToTab("create")}
             class={`flex-1 flex-row items-center justify-center gap-1 rounded-lg py-2 px-1.5 ${
               activeTab() === "create" ? "bg-primary" : "bg-transparent"
             }`}
@@ -1068,9 +1627,44 @@ function App(): JSX.Element {
 
           <View
             role="tab"
+            testID="nav-tab-voices"
+            accessibilityState={{ selected: activeTab() === "voices" }}
+            onPress={() => {
+              navigateToTab("voices");
+              void refreshCustomVoices();
+            }}
+            class={`flex-1 flex-row items-center justify-center gap-1 rounded-lg py-2 px-1.5 ${
+              activeTab() === "voices" ? "bg-primary" : "bg-transparent"
+            }`}
+          >
+            <Text
+              class={`text-xs font-medium ${
+                activeTab() === "voices"
+                  ? "text-primary-foreground"
+                  : "text-muted-foreground"
+              }`}
+            >
+              ボイス
+            </Text>
+            <If when={customVoices().length > 0}>
+              <Text
+                class={`text-xs ${
+                  activeTab() === "voices"
+                    ? "text-primary-foreground"
+                    : "text-primary"
+                }`}
+                style={{ fontVariant: ["tabular-nums"] }}
+              >
+                {`(${customVoices().length})`}
+              </Text>
+            </If>
+          </View>
+
+          <View
+            role="tab"
             testID="nav-tab-player"
             accessibilityState={{ selected: activeTab() === "player" }}
-            onPress={() => activeTab.set("player")}
+            onPress={() => navigateToTab("player")}
             class={`flex-1 flex-row items-center justify-center gap-1 rounded-lg py-2 px-1.5 ${
               activeTab() === "player" ? "bg-primary" : "bg-transparent"
             }`}
@@ -1100,7 +1694,7 @@ function App(): JSX.Element {
             testID="nav-tab-settings"
             accessibilityState={{ selected: activeTab() === "settings" }}
             onPress={() => {
-              activeTab.set("settings");
+              navigateToTab("settings");
               void refreshAuthMeQuietly();
             }}
             class={`flex-1 flex-row items-center justify-center gap-1 rounded-lg py-2 px-1.5 ${
@@ -1288,7 +1882,7 @@ function App(): JSX.Element {
                     </View>
                     <View
                       role="button"
-                      onPress={() => activeTab.set("create")}
+                      onPress={() => navigateToTab("create")}
                       class="rounded-xl border border-border bg-secondary px-4 py-2.5"
                       activeStyle={{ opacity: 0.8 }}
                     >
@@ -1318,7 +1912,7 @@ function App(): JSX.Element {
                   <View
                     role="button"
                     testID="library-empty-create-btn"
-                    onPress={() => activeTab.set("create")}
+                    onPress={() => navigateToTab("create")}
                     class="rounded-xl bg-primary px-5 py-3"
                     activeStyle={{ opacity: 0.85 }}
                   >
@@ -1365,7 +1959,7 @@ function App(): JSX.Element {
                   <If when={libraryFilter() === "mine"}>
                     <View
                       role="button"
-                      onPress={() => activeTab.set("create")}
+                      onPress={() => navigateToTab("create")}
                       class="rounded-xl bg-primary px-4 py-2.5"
                       activeStyle={{ opacity: 0.85 }}
                     >
@@ -1382,7 +1976,6 @@ function App(): JSX.Element {
             <Each of={filteredEpisodes()} key={(ep) => ep.id}>
               {(ep) => {
                 const presetMeta = () => PRESET_MAP[ep().presetId];
-                const voiceMeta = () => VOICE_MAP[ep().voice];
                 const durationLabel = () =>
                   ep().durationActualSec !== null
                     ? formatClockSec(ep().durationActualSec)
@@ -1426,7 +2019,7 @@ function App(): JSX.Element {
                           </If>
                         </View>
                         <Text class="text-xs text-muted-foreground">
-                          {`${presetMeta()?.titleJa ?? ep().presetId} · ${voiceMeta()?.labelJa ?? ep().voice}`}
+                          {`${presetMeta()?.titleJa ?? ep().presetId} · ${resolveEpisodeVoiceLabel(ep())}`}
                         </Text>
                       </View>
 
@@ -1678,43 +2271,127 @@ function App(): JSX.Element {
               </View>
             </SectionCard>
 
-            {/* 2. Voice Selector (4 Japanese Voices) */}
+            {/* 2. Voice Selector (4 Preset Voices + Custom My Voices) */}
             <SectionCard
-              title="2. 声色（4種）"
+              title="2. 声色（プリセット・マイボイス）"
               subtitle={`現在のシナリオ推奨: ${VOICE_MAP[currentPresetMeta().defaultVoice].name}`}
+              rightSlot={
+                <View
+                  role="button"
+                  testID="create-goto-voices-btn"
+                  onPress={() => {
+                    navigateToTab("voices");
+                    void refreshCustomVoices();
+                  }}
+                  class="rounded-lg border border-border bg-secondary px-2.5 py-1.5"
+                  activeStyle={{ opacity: 0.8 }}
+                >
+                  <Text class="text-xs text-secondary-foreground">
+                    声をつくる
+                  </Text>
+                </View>
+              }
             >
-              <View class="gap-2">
-                <Each of={availableVoices()} key={(v) => v.id}>
-                  {(v) => {
-                    const isSelected = () => selectedVoiceId() === v().id;
-                    return (
-                      <View
-                        role="radio"
-                        testID={`voice-option-${v().id}`}
-                        accessibilityState={{ checked: isSelected() }}
-                        onPress={() => selectVoice(v().id)}
-                        class={`rounded-xl border px-3.5 py-3 gap-1 ${
-                          isSelected()
-                            ? "border-primary bg-primary/15"
-                            : "border-border bg-secondary/40"
-                        }`}
-                        activeStyle={{ opacity: 0.85 }}
-                      >
-                        <View class="flex-row items-center justify-between">
-                          <Text class="text-sm font-medium text-foreground">
-                            {v().labelJa}
-                          </Text>
+              <View class="gap-3">
+                <View class="gap-2">
+                  <Text class="text-xs font-medium text-muted-foreground">
+                    プリセット（4種）
+                  </Text>
+                  <Each of={availableVoices()} key={(v) => v.id}>
+                    {(v) => {
+                      const isSelected = () => selectedVoiceId() === v().id;
+                      return (
+                        <View
+                          role="radio"
+                          testID={`voice-option-${v().id}`}
+                          accessibilityState={{ checked: isSelected() }}
+                          onPress={() => selectVoice(v().id)}
+                          class={`rounded-xl border px-3.5 py-3 gap-1 ${
+                            isSelected()
+                              ? "border-primary bg-primary/15"
+                              : "border-border bg-secondary/40"
+                          }`}
+                          activeStyle={{ opacity: 0.85 }}
+                        >
+                          <View class="flex-row items-center justify-between">
+                            <Text class="text-sm font-medium text-foreground">
+                              {v().labelJa}
+                            </Text>
+                            <Text class="text-xs text-muted-foreground">
+                              {v().labelZh}
+                            </Text>
+                          </View>
                           <Text class="text-xs text-muted-foreground">
-                            {v().labelZh}
+                            {v().toneSummary}
                           </Text>
                         </View>
-                        <Text class="text-xs text-muted-foreground">
-                          {v().toneSummary}
+                      );
+                    }}
+                  </Each>
+                </View>
+
+                <View testID="create-custom-voices-section" class="gap-2 pt-1">
+                  <View class="flex-row items-center justify-between">
+                    <Text class="text-xs font-medium text-muted-foreground">
+                      {`マイボイス（${customVoices().length}件）`}
+                    </Text>
+                    <If when={voiceLimits()}>
+                      {(lim) => (
+                        <Text
+                          class="text-xs text-muted-foreground"
+                          style={{ fontVariant: ["tabular-nums"] }}
+                        >
+                          {`${lim().used} / ${lim().perUserMax}`}
+                        </Text>
+                      )}
+                    </If>
+                  </View>
+
+                  <If
+                    when={customVoices().length > 0}
+                    else={
+                      <View class="rounded-xl border border-border/70 bg-secondary/30 px-3.5 py-2.5 flex-row items-center justify-between gap-2">
+                        <Text class="flex-1 text-xs text-muted-foreground">
+                          まだマイボイスがありません。「ボイス」タブで理想のささやき声を作成できます。
                         </Text>
                       </View>
-                    );
-                  }}
-                </Each>
+                    }
+                  >
+                    <Each of={customVoices()} key={(cv) => cv.id}>
+                      {(cv) => {
+                        const isSelected = () => selectedVoiceId() === cv().id;
+                        return (
+                          <View
+                            role="radio"
+                            testID={`voice-option-${cv().id}`}
+                            accessibilityState={{ checked: isSelected() }}
+                            onPress={() => selectVoice(cv().id)}
+                            class={`rounded-xl border px-3.5 py-3 gap-1 ${
+                              isSelected()
+                                ? "border-primary bg-primary/15"
+                                : "border-border bg-secondary/40"
+                            }`}
+                            activeStyle={{ opacity: 0.85 }}
+                          >
+                            <View class="flex-row items-center justify-between gap-2">
+                              <Text class="text-sm font-medium text-foreground">
+                                {cv().displayName}
+                              </Text>
+                              <View class="rounded-md border border-primary/30 bg-primary/10 px-2 py-0.5">
+                                <Text class="text-xs text-primary">
+                                  マイボイス
+                                </Text>
+                              </View>
+                            </View>
+                            <Text class="text-xs text-muted-foreground line-clamp-2">
+                              {cv().prompt}
+                            </Text>
+                          </View>
+                        );
+                      }}
+                    </Each>
+                  </If>
+                </View>
               </View>
             </SectionCard>
 
@@ -2034,6 +2711,7 @@ function App(): JSX.Element {
                       void persistPreferencePatch({ devToken: e.value });
                       if (nextTrimmed !== prevTrimmed) {
                         libraryNeedsAuthRefresh = true;
+                        clearPrivateCustomVoicesState();
                         episodes.update((list) =>
                           list.filter((ep) => ep.visibility !== "private"),
                         );
@@ -2084,6 +2762,406 @@ function App(): JSX.Element {
           </View>
         </If>
 
+        {/* ==================== VIEW 2.5: VOICE DESIGN STUDIO ==================== */}
+        <If when={activeTab() === "voices"}>
+          <View testID="view-voices" class="gap-4">
+            <View class="flex-row items-center justify-between gap-3">
+              <View class="flex-1 gap-0.5">
+                <Text class="text-lg font-semibold text-foreground">
+                  マイボイス工房（声デザイン）
+                </Text>
+                <Text class="text-xs text-muted-foreground">
+                  声のイメージを言葉で伝えて、あなただけのささやき声を生成します
+                </Text>
+              </View>
+
+              <View class="flex-row items-center gap-2">
+                <If when={voiceLimits()}>
+                  {(lim) => (
+                    <View
+                      testID="voices-quota-badge"
+                      class="rounded-full border border-primary/40 bg-primary/15 px-3 py-1.5"
+                    >
+                      <Text
+                        class="text-xs font-semibold text-primary"
+                        style={{ fontVariant: ["tabular-nums"] }}
+                      >
+                        {`${lim().used} / ${lim().perUserMax}`}
+                      </Text>
+                    </View>
+                  )}
+                </If>
+                <View
+                  role="button"
+                  testID="voices-refresh-btn"
+                  disabled={voicesLoading()}
+                  onPress={() => void refreshCustomVoices()}
+                  class="rounded-xl border border-border bg-secondary px-3 py-2"
+                  activeStyle={{ opacity: 0.75 }}
+                  disabledStyle={{ opacity: 0.5 }}
+                >
+                  <Text class="text-xs font-medium text-secondary-foreground">
+                    {voicesLoading() ? "更新中..." : "更新"}
+                  </Text>
+                </View>
+              </View>
+            </View>
+
+            <If when={voicesNotice()}>
+              {(msg) => (
+                <View
+                  testID="voices-notice-banner"
+                  class="rounded-xl border border-primary/30 bg-primary/10 px-3.5 py-2.5"
+                >
+                  <Text class="text-xs text-primary">{msg()}</Text>
+                </View>
+              )}
+            </If>
+
+            <If when={voicesError()}>
+              {(errMsg) => (
+                <View
+                  testID="voices-error-banner"
+                  class="rounded-xl border border-destructive/40 bg-destructive/15 px-3.5 py-2.5"
+                >
+                  <Text class="text-xs text-destructive">{errMsg()}</Text>
+                </View>
+              )}
+            </If>
+
+            <If
+              when={
+                authMe()?.authenticated === false &&
+                devToken().trim().length === 0
+              }
+            >
+              <SectionCard
+                testID="voices-auth-required-card"
+                title="招待コードの設定が必要です"
+                subtitle="マイボイスの作成・管理には招待コードによるログインが必要です。"
+              >
+                <View class="items-start pt-1">
+                  <View
+                    role="button"
+                    testID="voices-goto-settings-btn"
+                    onPress={() => navigateToTab("settings")}
+                    class="rounded-xl bg-primary px-4 py-2.5"
+                    activeStyle={{ opacity: 0.85 }}
+                  >
+                    <Text class="text-xs font-semibold text-primary-foreground">
+                      設定タブで招待コードを入力
+                    </Text>
+                  </View>
+                </View>
+              </SectionCard>
+            </If>
+
+            {/* Saved Custom Voices List */}
+            <SectionCard
+              testID="custom-voices-list"
+              title="保存済みマイボイス"
+              subtitle={
+                voiceLimits()
+                  ? `現在の利用枠: ${voiceLimits()!.used} / ${voiceLimits()!.perUserMax}（残り ${voiceLimits()!.remaining} 件作成可能）`
+                  : "作成した声は試聴しておやすみ工房からすぐに使えます"
+              }
+            >
+              <If
+                when={customVoices().length > 0}
+                else={
+                  <Text
+                    testID="custom-voices-empty"
+                    class="text-xs text-muted-foreground"
+                  >
+                    まだマイボイスはありません。下のフォームから最初の声を作成してみましょう。
+                  </Text>
+                }
+              >
+                <View class="gap-2.5">
+                  <Each of={customVoices()} key={(v) => v.id}>
+                    {(v) => {
+                      const isPreviewing = () => previewingVoiceId() === v().id;
+                      const isConfirmingDelete = () =>
+                        confirmDeleteVoiceId() === v().id;
+                      const isDeleting = () => deletingVoiceId() === v().id;
+                      return (
+                        <View
+                          testID={`custom-voice-card-${v().id}`}
+                          class="rounded-xl border border-border bg-secondary/40 p-3.5 gap-2.5"
+                        >
+                          <View class="flex-row items-start justify-between gap-2">
+                            <View class="flex-1 gap-1">
+                              <Text class="text-sm font-semibold text-foreground">
+                                {v().displayName}
+                              </Text>
+                              <Text class="text-xs text-muted-foreground line-clamp-2">
+                                {v().prompt}
+                              </Text>
+                            </View>
+                            <If when={v().sampleDurationSec !== undefined}>
+                              <Text
+                                class="text-xs text-muted-foreground"
+                                style={{ fontVariant: ["tabular-nums"] }}
+                              >
+                                {formatClockSec(v().sampleDurationSec ?? 0)}
+                              </Text>
+                            </If>
+                          </View>
+
+                          <View class="flex-row flex-wrap items-center justify-between gap-2">
+                            <View class="flex-row flex-wrap items-center gap-2">
+                              <View
+                                role="button"
+                                testID={`voice-preview-btn-${v().id}`}
+                                onPress={() => handleToggleVoicePreview(v())}
+                                class={`rounded-xl px-3.5 py-2 ${
+                                  isPreviewing()
+                                    ? "bg-primary"
+                                    : "border border-primary/50 bg-primary/15"
+                                }`}
+                                activeStyle={{ opacity: 0.8 }}
+                              >
+                                <Text
+                                  class={`text-xs font-semibold ${
+                                    isPreviewing()
+                                      ? "text-primary-foreground"
+                                      : "text-primary"
+                                  }`}
+                                >
+                                  {isPreviewing() ? "■ 停止" : "▶ 試聴"}
+                                </Text>
+                              </View>
+
+                              <View
+                                role="button"
+                                testID={`voice-use-btn-${v().id}`}
+                                onPress={() => {
+                                  selectVoice(v().id);
+                                  navigateToTab("create");
+                                }}
+                                class="rounded-xl border border-border bg-secondary px-3 py-2"
+                                activeStyle={{ opacity: 0.8 }}
+                              >
+                                <Text class="text-xs font-medium text-secondary-foreground">
+                                  工房で使う
+                                </Text>
+                              </View>
+                            </View>
+
+                            <If
+                              when={isConfirmingDelete()}
+                              else={
+                                <View
+                                  role="button"
+                                  testID={`voice-delete-btn-${v().id}`}
+                                  disabled={isDeleting()}
+                                  onPress={() =>
+                                    confirmDeleteVoiceId.set(v().id)
+                                  }
+                                  class="rounded-xl border border-border bg-secondary px-3 py-2"
+                                  activeStyle={{ opacity: 0.75 }}
+                                  disabledStyle={{ opacity: 0.45 }}
+                                >
+                                  <Text class="text-xs text-destructive">
+                                    {isDeleting() ? "削除中..." : "削除"}
+                                  </Text>
+                                </View>
+                              }
+                            >
+                              <View class="flex-row items-center gap-1.5">
+                                <View
+                                  role="button"
+                                  testID={`voice-delete-cancel-${v().id}`}
+                                  onPress={() => confirmDeleteVoiceId.set(null)}
+                                  class="rounded-xl border border-border bg-secondary px-2.5 py-2"
+                                  activeStyle={{ opacity: 0.75 }}
+                                >
+                                  <Text class="text-xs text-secondary-foreground">
+                                    キャンセル
+                                  </Text>
+                                </View>
+                                <View
+                                  role="button"
+                                  testID={`voice-delete-confirm-${v().id}`}
+                                  disabled={isDeleting()}
+                                  onPress={() =>
+                                    void handleConfirmDeleteCustomVoice(v())
+                                  }
+                                  class="rounded-xl bg-destructive px-3 py-2"
+                                  activeStyle={{ opacity: 0.85 }}
+                                  disabledStyle={{ opacity: 0.5 }}
+                                >
+                                  <Text class="text-xs font-semibold text-foreground">
+                                    本当に削除
+                                  </Text>
+                                </View>
+                              </View>
+                            </If>
+                          </View>
+                        </View>
+                      );
+                    }}
+                  </Each>
+                </View>
+              </If>
+            </SectionCard>
+
+            {/* Create Custom Voice Form */}
+            <SectionCard
+              testID="voice-create-form"
+              title="新しいマイボイスをつくる"
+              subtitle="生成には 25〜35 秒ほどかかります。作成後すぐに試聴サンプルが再生できます。"
+            >
+              <View class="gap-3">
+                <View class="gap-1.5">
+                  <View class="flex-row items-center justify-between">
+                    <Text class="text-xs font-medium text-foreground">
+                      表示名
+                    </Text>
+                    <Text
+                      testID="voice-name-counter"
+                      class={`text-xs ${
+                        trimmedVoiceNameLength() >
+                        CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS
+                          ? "text-destructive"
+                          : "text-muted-foreground"
+                      }`}
+                      style={{ fontVariant: ["tabular-nums"] }}
+                    >
+                      {`${trimmedVoiceNameLength()} / ${CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS}`}
+                    </Text>
+                  </View>
+                  <Input
+                    testID="voice-name-input"
+                    value={voiceDisplayNameInput()}
+                    maxLength={CUSTOM_VOICE_DISPLAY_NAME_MAX_CHARS}
+                    placeholder="例：やさしい年上お姉さん"
+                    onChange={(e) => {
+                      voiceDisplayNameInput.set(e.value);
+                      createVoiceError.set(null);
+                    }}
+                    class="rounded-xl border border-border bg-input px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-foreground"
+                  />
+                </View>
+
+                <View class="gap-1.5">
+                  <View class="flex-row items-center justify-between">
+                    <Text class="text-xs font-medium text-foreground">
+                      声のイメージ（声質・トーン・テンポ）
+                    </Text>
+                    <Text
+                      testID="voice-prompt-counter"
+                      class={`text-xs ${
+                        trimmedVoicePromptLength() >
+                        CUSTOM_VOICE_PROMPT_MAX_CHARS
+                          ? "text-destructive"
+                          : "text-muted-foreground"
+                      }`}
+                      style={{ fontVariant: ["tabular-nums"] }}
+                    >
+                      {`${trimmedVoicePromptLength()} / ${CUSTOM_VOICE_PROMPT_MAX_CHARS}`}
+                    </Text>
+                  </View>
+                  <Input
+                    testID="voice-prompt-input"
+                    value={voicePromptInput()}
+                    maxLength={CUSTOM_VOICE_PROMPT_MAX_CHARS}
+                    placeholder="例：耳元でやさしくささやく、温かく落ち着いた日本語の女性ボイス..."
+                    onChange={(e) => {
+                      voicePromptInput.set(e.value);
+                      createVoiceError.set(null);
+                    }}
+                    class="rounded-xl border border-border bg-input px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-foreground"
+                  />
+                </View>
+
+                {/* Inspiration Chips */}
+                <View class="gap-1.5">
+                  <Text class="text-xs text-muted-foreground">
+                    ワンタップ声レシピ（日本語 ASMR 向け）
+                  </Text>
+                  <View class="flex-row flex-wrap gap-1.5">
+                    <Each of={VOICE_INSPIRATION_CHIPS} key={(chip) => chip.label}>
+                      {(chip, idx) => (
+                        <View
+                          role="button"
+                          testID={`voice-chip-${idx()}`}
+                          onPress={() => {
+                            if (voiceDisplayNameInput().trim().length === 0) {
+                              voiceDisplayNameInput.set(chip().displayName);
+                            }
+                            voicePromptInput.set(chip().prompt);
+                            createVoiceError.set(null);
+                          }}
+                          class="rounded-lg border border-border bg-secondary/60 px-2.5 py-1.5"
+                          activeStyle={{ opacity: 0.8 }}
+                        >
+                          <Text class="text-xs text-secondary-foreground">
+                            {`＋ ${chip().label}`}
+                          </Text>
+                        </View>
+                      )}
+                    </Each>
+                  </View>
+                </View>
+
+                <If when={isVoiceQuotaFull()}>
+                  <View
+                    testID="voice-quota-full-notice"
+                    class="rounded-xl border border-border bg-accent px-3.5 py-2.5"
+                  >
+                    <Text class="text-xs text-accent-foreground">
+                      マイボイスの作成上限に達しています。不要な声を削除すると新しく作成できます。
+                    </Text>
+                  </View>
+                </If>
+
+                <If when={creatingVoice()}>
+                  <View
+                    testID="voice-creating-notice"
+                    class="rounded-xl border border-primary/40 bg-primary/10 px-3.5 py-2.5"
+                  >
+                    <Text class="text-xs font-medium text-primary">
+                      声を作成中… 30秒ほどかかります
+                    </Text>
+                  </View>
+                </If>
+
+                <If when={createVoiceError()}>
+                  {(errMsg) => (
+                    <View
+                      testID="voice-create-error"
+                      class="rounded-xl border border-destructive/40 bg-destructive/15 px-3.5 py-2.5"
+                    >
+                      <Text class="text-xs text-destructive">{errMsg()}</Text>
+                    </View>
+                  )}
+                </If>
+
+                <View
+                  role="button"
+                  testID="voice-create-submit-btn"
+                  disabled={
+                    creatingVoice() ||
+                    isVoiceQuotaFull() ||
+                    !createVoiceValidation().ok
+                  }
+                  onPress={() => void handleCreateCustomVoice()}
+                  class="items-center justify-center rounded-2xl bg-primary py-3.5 px-5"
+                  activeStyle={{ opacity: 0.85 }}
+                  disabledStyle={{ opacity: 0.5 }}
+                >
+                  <Text class="text-sm font-semibold text-primary-foreground">
+                    {creatingVoice()
+                      ? "声を作成中… 30秒ほどかかります"
+                      : "このイメージで声をつくる"}
+                  </Text>
+                </View>
+              </View>
+            </SectionCard>
+          </View>
+        </If>
+
         {/* ==================== VIEW 3: IMMERSIVE PLAYER ==================== */}
         <If when={activeTab() === "player"}>
           <View testID="view-player" class="gap-4">
@@ -2099,7 +3177,7 @@ function App(): JSX.Element {
                     <View
                       role="button"
                       testID="player-goto-library-btn"
-                      onPress={() => activeTab.set("library")}
+                      onPress={() => navigateToTab("library")}
                       class="rounded-xl bg-primary px-4 py-2.5"
                     >
                       <Text class="text-xs font-semibold text-primary-foreground">
@@ -2109,7 +3187,7 @@ function App(): JSX.Element {
                     <View
                       role="button"
                       testID="player-goto-create-btn"
-                      onPress={() => activeTab.set("create")}
+                      onPress={() => navigateToTab("create")}
                       class="rounded-xl border border-border bg-secondary px-4 py-2.5"
                     >
                       <Text class="text-xs font-medium text-secondary-foreground">
@@ -2126,7 +3204,7 @@ function App(): JSX.Element {
                   <SectionCard testID="player-hero-card" class="p-5 gap-4">
                     <View class="gap-1.5 items-center">
                       <Text class="text-xs text-primary font-medium">
-                        {`${PRESET_MAP[ep().presetId]?.titleJa ?? ep().presetId} · ${VOICE_MAP[ep().voice]?.name ?? ep().voice}`}
+                        {`${PRESET_MAP[ep().presetId]?.titleJa ?? ep().presetId} · ${resolveEpisodeVoiceShortName(ep())}`}
                       </Text>
                       <Text class="text-xl font-semibold text-foreground text-center">
                         {ep().title}
@@ -2238,7 +3316,10 @@ function App(): JSX.Element {
                       <View
                         role="button"
                         testID="player-play-toggle"
-                        onPress={() => void adapter.togglePlayPause()}
+                        onPress={() => {
+                          stopVoicePreview();
+                          void adapter.togglePlayPause();
+                        }}
                         class="h-16 min-w-[136px] px-7 items-center justify-center rounded-full bg-primary"
                         activeStyle={{ opacity: 0.85 }}
                       >
@@ -2805,7 +3886,8 @@ function App(): JSX.Element {
             <View class="flex-row items-center justify-between gap-3 rounded-2xl border border-border bg-card px-4 py-3">
               <View
                 role="button"
-                onPress={() => activeTab.set("player")}
+                testID="mini-player-open-title"
+                onPress={() => navigateToTab("player")}
                 class="flex-1 gap-0.5"
               >
                 <Text class="text-sm font-medium text-foreground line-clamp-1">
@@ -2823,7 +3905,10 @@ function App(): JSX.Element {
                 <View
                   role="button"
                   testID="mini-player-toggle"
-                  onPress={() => void adapter.togglePlayPause()}
+                  onPress={() => {
+                    stopVoicePreview();
+                    void adapter.togglePlayPause();
+                  }}
                   class="rounded-xl bg-primary px-3.5 py-2"
                 >
                   <Text class="text-xs font-semibold text-primary-foreground">
@@ -2832,7 +3917,8 @@ function App(): JSX.Element {
                 </View>
                 <View
                   role="button"
-                  onPress={() => activeTab.set("player")}
+                  testID="mini-player-open-btn"
+                  onPress={() => navigateToTab("player")}
                   class="rounded-xl border border-border bg-secondary px-3 py-2"
                 >
                   <Text class="text-xs text-secondary-foreground">開く</Text>

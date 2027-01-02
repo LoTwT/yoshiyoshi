@@ -11,9 +11,11 @@ import {
   TRIGGER_INTENSITIES,
   VOICES,
   type AuthMeResponse,
+  type CustomVoiceSummary,
   type EpisodeDetail,
   type EpisodeSummary,
   type HealthResponse,
+  type ListCustomVoicesResponse,
   type PresetsResponse,
 } from "@yoshiyoshi/shared";
 import { expect, open, test, type StubRequest, type StubResponse } from "nsh/test";
@@ -100,6 +102,13 @@ function baseNetwork(
     "GET http://127.0.0.1:8787/api/health": { status: 200, body: HEALTH_STUB },
     "GET http://127.0.0.1:8787/api/presets": { status: 200, body: PRESETS_STUB },
     "GET http://127.0.0.1:8787/api/me": { status: 200, body: DEV_ME_STUB },
+    "GET http://127.0.0.1:8787/api/voices": {
+      status: 200,
+      body: {
+        voices: [],
+        limits: { perUserMax: 5, used: 0, remaining: 5 },
+      } satisfies ListCustomVoicesResponse,
+    },
     ...extra,
   };
 }
@@ -969,4 +978,746 @@ test("Create selects triggerIntensity, persists <4 KiB Storage preference, submi
   await app.press("id:create-submit-btn");
   await app.waitUntil(() => submittedBodies.length === 1);
   expect(submittedBodies[0]?.triggerIntensity).toBe("medium");
+});
+
+test("Voice Design Studio creates, previews, selects in Workshop, deletes with confirmation, and falls back defaultVoice to Aoede within <4 KiB Storage", async () => {
+  const voicesState: CustomVoiceSummary[] = [
+    {
+      id: "voice_existing01",
+      displayName: "やさしい年上ボイス",
+      prompt: "耳元でそっとささやく温かい声",
+      language: "ja-JP",
+      sampleUrl:
+        "/api/voices/voice_existing01/sample?exp=1999999999&sig=sig_existing",
+      sampleDurationSec: 12,
+      createdAt: "2027-01-02T00:00:00.000Z",
+    },
+  ];
+  const createdEpisodePayloads: Array<Record<string, unknown>> = [];
+
+  const app = await open("./App.tsx", {
+    width: 760,
+    height: 1900,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/episodes": {
+        status: 200,
+        body: { episodes: [] },
+      },
+      "GET http://127.0.0.1:8787/api/voices": () => ({
+        status: 200,
+        body: {
+          voices: [...voicesState],
+          limits: {
+            perUserMax: 5,
+            used: voicesState.length,
+            remaining: 5 - voicesState.length,
+          },
+        } satisfies ListCustomVoicesResponse,
+      }),
+      "POST http://127.0.0.1:8787/api/voices": (req) => {
+        const parsed = JSON.parse(req.body ?? "{}") as {
+          displayName: string;
+          prompt: string;
+        };
+        const created: CustomVoiceSummary = {
+          id: "voice_created02",
+          displayName: parsed.displayName,
+          prompt: parsed.prompt,
+          language: "ja-JP",
+          sampleUrl:
+            "/api/voices/voice_created02/sample?exp=1999999999&sig=sig_created02",
+          sampleDurationSec: 15,
+          createdAt: "2027-01-02T01:00:00.000Z",
+        };
+        voicesState.unshift(created);
+        return {
+          status: 201,
+          body: {
+            voice: created,
+            limits: {
+              perUserMax: 5,
+              used: voicesState.length,
+              remaining: 5 - voicesState.length,
+            },
+          },
+        };
+      },
+      "DELETE http://127.0.0.1:8787/api/voices/voice_created02": () => {
+        const idx = voicesState.findIndex((v) => v.id === "voice_created02");
+        if (idx >= 0) voicesState.splice(idx, 1);
+        return { status: 200, body: { ok: true, id: "voice_created02" } };
+      },
+      "POST http://127.0.0.1:8787/api/episodes": (req) => {
+        if (req.body) {
+          createdEpisodePayloads.push(
+            JSON.parse(req.body) as Record<string, unknown>,
+          );
+        }
+        return {
+          status: 202,
+          body: makeEpisode({
+            id: "ep_custom_voice_01",
+            voice: "voice_created02",
+            voiceDisplayName: "落ち着いた低音ボイス",
+            status: "ready",
+            durationActualSec: 65,
+          }),
+        };
+      },
+    }),
+  });
+
+  // Open Voice Design Studio tab
+  await app.press("id:nav-tab-voices");
+  await app.waitFor("id:custom-voice-card-voice_existing01");
+  expect(app.texts()).toContain("1 / 5");
+
+  // One-tap inspiration chip populates name + prompt, then create custom voice
+  await app.press("id:voice-chip-1");
+  await app.press("id:voice-create-submit-btn");
+  await app.waitFor("id:custom-voice-card-voice_created02");
+  expect(app.texts()).toContain("2 / 5");
+
+  // Preview sample audio and stop cleanly
+  await app.press("id:voice-preview-btn-voice_created02");
+  expect(
+    app
+      .audio()
+      .some(
+        (c) =>
+          c.command === "open" &&
+          c.src ===
+            "http://127.0.0.1:8787/api/voices/voice_created02/sample?exp=1999999999&sig=sig_created02",
+      ),
+  ).toBe(true);
+  await app.press("id:voice-preview-btn-voice_created02");
+
+  // Use custom voice in Workshop Create -> persists in <4 KiB Storage and submits custom voice ID
+  await app.press("id:voice-use-btn-voice_created02");
+  expect(app.shows("id:view-create")).toBe(true);
+  expect(app.shows("id:voice-option-voice_created02")).toBe(true);
+
+  await app.waitUntil(() => {
+    const raw = app.storage()[PREFERENCES_STORAGE_KEY];
+    if (!raw) return false;
+    return (
+      (JSON.parse(raw) as { defaultVoice?: string }).defaultVoice ===
+      "voice_created02"
+    );
+  });
+  expect(app.storage()[PREFERENCES_STORAGE_KEY]!.length).toBeLessThan(4096);
+
+  await app.press("id:create-submit-btn");
+  await app.waitUntil(() => createdEpisodePayloads.length === 1);
+  expect(createdEpisodePayloads[0]?.voice).toBe("voice_created02");
+
+  // Return to Voices tab, two-step delete `voice_created02`, and verify defaultVoice falls back to "Aoede"
+  await app.press("id:nav-tab-voices");
+  await app.press("id:voice-delete-btn-voice_created02");
+  await app.waitFor("id:voice-delete-confirm-voice_created02");
+  await app.press("id:voice-delete-confirm-voice_created02");
+  await app.waitUntil(() => !app.shows("id:custom-voice-card-voice_created02"));
+
+  await app.waitUntil(() => {
+    const raw = app.storage()[PREFERENCES_STORAGE_KEY];
+    if (!raw) return false;
+    return (
+      (JSON.parse(raw) as { defaultVoice?: string }).defaultVoice === "Aoede"
+    );
+  });
+  expect(app.storage()[PREFERENCES_STORAGE_KEY]!.length).toBeLessThan(4096);
+});
+
+test("Switching or clearing invite code clears private custom voices, stops voice preview, and falls back defaultVoice to Aoede", async () => {
+  const ALICE_TOKEN = "yoshi_alice_voice_isolation_token_111";
+  const BOB_TOKEN = "yoshi_bob_voice_isolation_token_222";
+
+  const app = await open("./App.tsx", {
+    width: 480,
+    height: 1200,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/episodes": {
+        status: 200,
+        body: { episodes: [] },
+      },
+      "GET http://127.0.0.1:8787/api/me": (req) => {
+        const auth = req.headers.authorization ?? req.headers.Authorization;
+        if (auth === `Bearer ${ALICE_TOKEN}`) {
+          return {
+            status: 200,
+            body: {
+              authenticated: true,
+              authMode: "invite",
+              role: "invite",
+              ownerId: "inv_alice",
+              label: "Alice",
+              quota: {
+                dayBucket: "2027-01-02",
+                timezone: "Asia/Tokyo",
+                dailyLimitMinutes: 10,
+                usedMinutes: 0,
+                remainingMinutes: 10,
+              },
+            } satisfies AuthMeResponse,
+          };
+        }
+        if (auth === `Bearer ${BOB_TOKEN}`) {
+          return {
+            status: 200,
+            body: {
+              authenticated: true,
+              authMode: "invite",
+              role: "invite",
+              ownerId: "inv_bob",
+              label: "Bob",
+              quota: {
+                dayBucket: "2027-01-02",
+                timezone: "Asia/Tokyo",
+                dailyLimitMinutes: 10,
+                usedMinutes: 0,
+                remainingMinutes: 10,
+              },
+            } satisfies AuthMeResponse,
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            authenticated: false,
+            authMode: "invite",
+            role: "visitor",
+            ownerId: null,
+            label: null,
+            quota: null,
+          } satisfies AuthMeResponse,
+        };
+      },
+      "GET http://127.0.0.1:8787/api/voices": (req) => {
+        const auth = req.headers.authorization ?? req.headers.Authorization;
+        if (auth === `Bearer ${ALICE_TOKEN}`) {
+          return {
+            status: 200,
+            body: {
+              voices: [
+                {
+                  id: "voice_alice001",
+                  displayName: "アリスの専用ボイス",
+                  prompt: "アリスだけの優しい声",
+                  language: "ja-JP",
+                  sampleUrl:
+                    "/api/voices/voice_alice001/sample?exp=1999999999&sig=alice_sig",
+                  sampleDurationSec: 10,
+                  createdAt: "2027-01-02T00:00:00.000Z",
+                },
+              ],
+              limits: { perUserMax: 5, used: 1, remaining: 4 },
+            } satisfies ListCustomVoicesResponse,
+          };
+        }
+        if (auth === `Bearer ${BOB_TOKEN}`) {
+          return {
+            status: 200,
+            body: {
+              voices: [],
+              limits: { perUserMax: 5, used: 0, remaining: 5 },
+            } satisfies ListCustomVoicesResponse,
+          };
+        }
+        return {
+          status: 401,
+          body: { error: { code: "UNAUTHORIZED", message: "Auth required" } },
+        };
+      },
+    }),
+  });
+
+  // 1) Sign in as Alice -> loads Alice's custom voice, previews it, and selects it
+  await app.press("id:nav-tab-settings");
+  await app.type("id:settings-invite-input", ALICE_TOKEN);
+  await app.press("id:settings-validate-btn");
+  await app.waitFor("id:settings-auth-feedback");
+
+  await app.press("id:nav-tab-voices");
+  await app.waitFor("id:custom-voice-card-voice_alice001");
+  await app.press("id:voice-preview-btn-voice_alice001");
+  expect(app.texts()).toContain("■ 停止");
+
+  // Select Alice's custom voice in Workshop
+  await app.press("id:voice-use-btn-voice_alice001");
+  await app.waitUntil(() => {
+    const raw = app.storage()[PREFERENCES_STORAGE_KEY];
+    return Boolean(
+      raw &&
+        (JSON.parse(raw) as { defaultVoice?: string }).defaultVoice ===
+          "voice_alice001",
+    );
+  });
+
+  // Start preview again, then switch to Settings and switch to Bob's invite code
+  await app.press("id:nav-tab-voices");
+  await app.press("id:voice-preview-btn-voice_alice001");
+  await app.press("id:nav-tab-settings");
+  await app.clear("id:settings-invite-input");
+  await app.type("id:settings-invite-input", BOB_TOKEN);
+  await app.press("id:settings-validate-btn");
+  await app.waitFor("id:settings-auth-feedback");
+
+  // Preview audio must have been disposed/paused, Alice's voice gone, defaultVoice fallen back to Aoede
+  expect(
+    app
+      .audio()
+      .some(
+        (c) =>
+          (c.command === "pause" || c.command === "dispose") &&
+          c.src.includes("voice_alice001"),
+      ),
+  ).toBe(true);
+
+  await app.waitUntil(() => {
+    const raw = app.storage()[PREFERENCES_STORAGE_KEY];
+    return Boolean(
+      raw &&
+        (JSON.parse(raw) as { defaultVoice?: string }).defaultVoice === "Aoede",
+    );
+  });
+
+  await app.press("id:nav-tab-voices");
+  expect(app.shows("id:custom-voice-card-voice_alice001")).toBe(false);
+  expect(app.shows("id:custom-voices-empty")).toBe(true);
+});
+
+test("R1: in-flight createCustomVoice and listCustomVoices responses after invite switch never contaminate new session or lock creation", async () => {
+  const ALICE_TOKEN = "yoshi_alice_r1_epoch_token_11111";
+  const BOB_TOKEN = "yoshi_bob_r1_epoch_token_22222";
+
+  let resolveAliceCreate: ((res: StubResponse) => void) | null = null;
+  let resolveAliceList: ((res: StubResponse) => void) | null = null;
+  let aliceListCount = 0;
+
+  const app = await open("./App.tsx", {
+    width: 760,
+    height: 1800,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/episodes": {
+        status: 200,
+        body: { episodes: [] },
+      },
+      "GET http://127.0.0.1:8787/api/me": (req) => {
+        const auth = req.headers.authorization ?? req.headers.Authorization;
+        if (auth === `Bearer ${ALICE_TOKEN}`) {
+          return {
+            status: 200,
+            body: {
+              authenticated: true,
+              authMode: "invite",
+              role: "invite",
+              ownerId: "inv_alice",
+              label: "Alice",
+              quota: {
+                dayBucket: "2027-01-02",
+                timezone: "Asia/Tokyo",
+                dailyLimitMinutes: 10,
+                usedMinutes: 0,
+                remainingMinutes: 10,
+              },
+            } satisfies AuthMeResponse,
+          };
+        }
+        if (auth === `Bearer ${BOB_TOKEN}`) {
+          return {
+            status: 200,
+            body: {
+              authenticated: true,
+              authMode: "invite",
+              role: "invite",
+              ownerId: "inv_bob",
+              label: "Bob",
+              quota: {
+                dayBucket: "2027-01-02",
+                timezone: "Asia/Tokyo",
+                dailyLimitMinutes: 10,
+                usedMinutes: 0,
+                remainingMinutes: 10,
+              },
+            } satisfies AuthMeResponse,
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            authenticated: false,
+            authMode: "invite",
+            role: "visitor",
+            ownerId: null,
+            label: null,
+            quota: null,
+          } satisfies AuthMeResponse,
+        };
+      },
+      "GET http://127.0.0.1:8787/api/voices": (req) => {
+        const auth = req.headers.authorization ?? req.headers.Authorization;
+        if (auth === `Bearer ${ALICE_TOKEN}`) {
+          aliceListCount += 1;
+          if (aliceListCount === 1) {
+            return {
+              status: 200,
+              body: {
+                voices: [],
+                limits: { perUserMax: 5, used: 0, remaining: 5 },
+              } satisfies ListCustomVoicesResponse,
+            };
+          }
+          // Subsequent refresh stays in-flight until we explicitly resolve after switching to Bob
+          return new Promise<StubResponse>((resolve) => {
+            resolveAliceList = resolve;
+          });
+        }
+        if (auth === `Bearer ${BOB_TOKEN}`) {
+          return {
+            status: 200,
+            body: {
+              voices: [],
+              limits: { perUserMax: 5, used: 0, remaining: 5 },
+            } satisfies ListCustomVoicesResponse,
+          };
+        }
+        return {
+          status: 401,
+          body: { error: { code: "UNAUTHORIZED", message: "Auth required" } },
+        };
+      },
+      "POST http://127.0.0.1:8787/api/voices": (req) => {
+        const auth = req.headers.authorization ?? req.headers.Authorization;
+        if (auth === `Bearer ${ALICE_TOKEN}`) {
+          return new Promise<StubResponse>((resolve) => {
+            resolveAliceCreate = resolve;
+          });
+        }
+        return {
+          status: 201,
+          body: {
+            voice: {
+              id: "voice_bob_fresh01",
+              displayName: "ボブの新しい声",
+              prompt: "穏やかなささやき",
+              language: "ja-JP",
+              sampleUrl:
+                "/api/voices/voice_bob_fresh01/sample?exp=1999999999&sig=bob_fresh",
+              sampleDurationSec: 10,
+              createdAt: "2027-01-02T03:00:00.000Z",
+            },
+            limits: { perUserMax: 5, used: 1, remaining: 4 },
+          },
+        };
+      },
+    }),
+  });
+
+  // 1) Authenticate as Alice and start BOTH an in-flight listCustomVoices and an in-flight createCustomVoice
+  await app.press("id:nav-tab-settings");
+  await app.type("id:settings-invite-input", ALICE_TOKEN);
+  await app.press("id:settings-validate-btn");
+  await app.waitFor("id:settings-auth-feedback");
+
+  await app.press("id:nav-tab-voices");
+  await app.waitUntil(() => resolveAliceList !== null);
+
+  await app.press("id:voice-chip-0");
+  await app.press("id:voice-create-submit-btn");
+  await app.waitFor("id:voice-creating-notice");
+  await app.waitUntil(() => resolveAliceCreate !== null);
+
+  // 2) Switch to Bob while Alice's requests are still pending
+  await app.press("id:nav-tab-settings");
+  await app.clear("id:settings-invite-input");
+  await app.type("id:settings-invite-input", BOB_TOKEN);
+  await app.press("id:settings-validate-btn");
+  await app.waitFor("id:settings-auth-feedback");
+
+  // 3) Now resolve Alice's stale in-flight list and create responses
+  resolveAliceList!({
+    status: 200,
+    body: {
+      voices: [
+        {
+          id: "voice_alice_stale_list",
+          displayName: "アリス遅延リスト声",
+          prompt: "漏れてはいけない声",
+          language: "ja-JP",
+          sampleUrl:
+            "/api/voices/voice_alice_stale_list/sample?exp=1999999999&sig=stale1",
+          sampleDurationSec: 9,
+          createdAt: "2027-01-02T01:00:00.000Z",
+        },
+      ],
+      limits: { perUserMax: 5, used: 1, remaining: 4 },
+    } satisfies ListCustomVoicesResponse,
+  });
+  resolveAliceCreate!({
+    status: 201,
+    body: {
+      voice: {
+        id: "voice_alice_stale_create",
+        displayName: "アリス遅延作成声",
+        prompt: "漏れてはいけない作成声",
+        language: "ja-JP",
+        sampleUrl:
+          "/api/voices/voice_alice_stale_create/sample?exp=1999999999&sig=stale2",
+        sampleDurationSec: 11,
+        createdAt: "2027-01-02T02:00:00.000Z",
+      },
+      limits: { perUserMax: 5, used: 2, remaining: 3 },
+    },
+  });
+
+  // 4) Switch to Bob's Voices tab -> Alice's stale voices never appear & create button is NOT deadlocked
+  await app.press("id:nav-tab-voices");
+  await app.waitFor("id:custom-voices-empty");
+  expect(app.shows("id:custom-voice-card-voice_alice_stale_list")).toBe(false);
+  expect(app.shows("id:custom-voice-card-voice_alice_stale_create")).toBe(
+    false,
+  );
+  expect(app.shows("id:voice-creating-notice")).toBe(false);
+
+  // Bob can immediately create a voice without being locked by Alice's stale request
+  await app.press("id:voice-chip-1");
+  expect(app.enabled("id:voice-create-submit-btn")).toBe(true);
+  await app.press("id:voice-create-submit-btn");
+  await app.waitFor("id:custom-voice-card-voice_bob_fresh01");
+  expect(app.shows("id:custom-voice-card-voice_alice_stale_create")).toBe(
+    false,
+  );
+});
+
+test("R2: voice preview and main PlaybackAdapter enforce bidirectional mutual exclusion across MediaSession play and mini-player navigation", async () => {
+  const readyEpisode = makeEpisode({
+    id: "ep_mutex_01",
+    visibility: "public_curated",
+    title: "双方向排他テスト音声",
+    presetId: "sleep_breathing",
+    voice: "Aoede",
+    durationActualSec: 120,
+    audioUrl: "/api/audio/ep_mutex_01",
+  });
+
+  const app = await open("./App.tsx", {
+    width: 760,
+    height: 1700,
+    host: {
+      handlers: {
+        "yoshi.audio.capabilities": {
+          gainBridge: true,
+          volumeReadOnly: false,
+          mediaSession: true,
+        },
+        "yoshi.audio.mediaSession": null,
+      },
+    },
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/episodes": {
+        status: 200,
+        body: { episodes: [readyEpisode] },
+      },
+      "GET http://127.0.0.1:8787/api/voices": {
+        status: 200,
+        body: {
+          voices: [
+            {
+              id: "voice_mutex01",
+              displayName: "試聴テストボイス",
+              prompt: "やわらかな耳元ささやき",
+              language: "ja-JP",
+              sampleUrl:
+                "/api/voices/voice_mutex01/sample?exp=1999999999&sig=mutex_sig",
+              sampleDurationSec: 10,
+              createdAt: "2027-01-02T00:00:00.000Z",
+            },
+          ],
+          limits: { perUserMax: 5, used: 1, remaining: 4 },
+        } satisfies ListCustomVoicesResponse,
+      },
+    }),
+  });
+
+  // 1) Open episode and start main playback
+  await app.waitFor("id:episode-open-ep_mutex_01");
+  await app.press("id:episode-open-ep_mutex_01");
+  await app.press("id:player-play-toggle");
+  expect(
+    app
+      .audio()
+      .some(
+        (c) =>
+          c.command === "open" &&
+          c.src === "http://127.0.0.1:8787/api/audio/ep_mutex_01",
+      ),
+  ).toBe(true);
+
+  // 2) Navigate to Voices tab and start voice preview -> main episode is paused automatically
+  await app.press("id:nav-tab-voices");
+  await app.waitFor("id:voice-preview-btn-voice_mutex01");
+  const pausesBeforePreview = app
+    .audio()
+    .filter(
+      (c) => c.command === "pause" && c.src.includes("/api/audio/ep_mutex_01"),
+    ).length;
+
+  await app.press("id:voice-preview-btn-voice_mutex01");
+  expect(app.texts()).toContain("■ 停止");
+  const pausesAfterPreview = app
+    .audio()
+    .filter(
+      (c) => c.command === "pause" && c.src.includes("/api/audio/ep_mutex_01"),
+    ).length;
+  expect(pausesAfterPreview).toBeGreaterThan(pausesBeforePreview);
+
+  // 3) External MediaSession `play` action resumes main player -> immediately stops & closes voice preview!
+  const previewClosesBeforeMediaPlay = app
+    .audio()
+    .filter(
+      (c) =>
+        (c.command === "close" || c.command === "pause") &&
+        c.src.includes("voice_mutex01"),
+    ).length;
+
+  await app.host.send("yoshi.audio.action", { action: "play" });
+  await app.waitUntil(() => !app.texts().includes("■ 停止"));
+  const previewClosesAfterMediaPlay = app
+    .audio()
+    .filter(
+      (c) =>
+        (c.command === "close" || c.command === "pause") &&
+        c.src.includes("voice_mutex01"),
+    ).length;
+  expect(previewClosesAfterMediaPlay).toBeGreaterThan(
+    previewClosesBeforeMediaPlay,
+  );
+
+  // 4) Start preview again, then jump to Player via mini-player-dock title & open button -> stops preview cleanly!
+  await app.press("id:voice-preview-btn-voice_mutex01");
+  expect(app.texts()).toContain("■ 停止");
+  const closesBeforeMiniDock = app
+    .audio()
+    .filter(
+      (c) =>
+        (c.command === "close" || c.command === "pause") &&
+        c.src.includes("voice_mutex01"),
+    ).length;
+
+  await app.press("id:mini-player-open-title");
+  expect(app.shows("id:view-player")).toBe(true);
+  const closesAfterMiniDock = app
+    .audio()
+    .filter(
+      (c) =>
+        (c.command === "close" || c.command === "pause") &&
+        c.src.includes("voice_mutex01"),
+    ).length;
+  expect(closesAfterMiniDock).toBeGreaterThan(closesBeforeMiniDock);
+
+  // Also test mini-player-open-btn path
+  await app.press("id:nav-tab-voices");
+  await app.press("id:voice-preview-btn-voice_mutex01");
+  expect(app.texts()).toContain("■ 停止");
+  await app.press("id:mini-player-open-btn");
+  expect(app.shows("id:view-player")).toBe(true);
+  await app.press("id:nav-tab-voices");
+  expect(app.texts()).not.toContain("■ 停止");
+});
+
+test("R3: voice preview auto-renews expired 403 sampleUrl once and renders persistent error in voices-error-banner (not voices-notice-banner)", async () => {
+  let listVoicesCalls = 0;
+
+  const app = await open("./App.tsx", {
+    width: 760,
+    height: 1700,
+    host: {
+      handlers: {
+        "yoshi.audio.capabilities": {
+          gainBridge: true,
+          volumeReadOnly: false,
+          mediaSession: true,
+        },
+        "yoshi.audio.mediaSession": null,
+      },
+    },
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/episodes": {
+        status: 200,
+        body: { episodes: [] },
+      },
+      "GET http://127.0.0.1:8787/api/voices": () => {
+        listVoicesCalls += 1;
+        // First 2 calls (startup + opening Voices tab) serve expiring sig_v1; renewal call serves sig_v2
+        const sig = listVoicesCalls <= 2 ? "sig_expired_v1" : "sig_renewed_v2";
+        return {
+          status: 200,
+          body: {
+            voices: [
+              {
+                id: "voice_renew01",
+                displayName: "自動更新ボイス",
+                prompt: "優しいささやき",
+                language: "ja-JP",
+                sampleUrl: `/api/voices/voice_renew01/sample?exp=1999999999&sig=${sig}`,
+                sampleDurationSec: 12,
+                createdAt: "2027-01-02T00:00:00.000Z",
+              },
+            ],
+            limits: { perUserMax: 5, used: 1, remaining: 4 },
+          } satisfies ListCustomVoicesResponse,
+        };
+      },
+    }),
+  });
+
+  await app.press("id:nav-tab-voices");
+  await app.waitFor("id:voice-preview-btn-voice_renew01");
+  await app.waitUntil(() => listVoicesCalls >= 2);
+
+  // 1) Start preview -> opens expired sig_v1
+  await app.press("id:voice-preview-btn-voice_renew01");
+  expect(
+    app
+      .audio()
+      .some(
+        (c) =>
+          c.command === "open" && c.src.includes("sig=sig_expired_v1"),
+      ),
+  ).toBe(true);
+
+  // 2) Trigger HTTP 403 stream_error -> automatically refreshes /api/voices once & replays sig_renewed_v2!
+  const callsBeforeRenew = listVoicesCalls;
+  await app.host.send("yoshi.audio.action", {
+    action: "stream_error",
+    code: "403",
+    message: "HTTP 403 INVALID_MEDIA_SIGNATURE",
+  });
+
+  await app.waitUntil(() =>
+    app
+      .audio()
+      .some(
+        (c) => c.command === "open" && c.src.includes("sig=sig_renewed_v2"),
+      ),
+  );
+  expect(listVoicesCalls).toBe(callsBeforeRenew + 1);
+  expect(app.texts()).toContain("■ 停止");
+  expect(app.shows("id:voices-error-banner")).toBe(false);
+
+  // 3) Trigger a SECOND stream_error on the retried preview -> no retry loop, stops cleanly, renders voices-error-banner (NOT voices-notice-banner)!
+  const callsAfterFirstRenew = listVoicesCalls;
+  await app.host.send("yoshi.audio.action", {
+    action: "stream_error",
+    code: "network",
+    message: "Persistent stream failure",
+  });
+
+  await app.waitFor("id:voices-error-banner");
+  expect(listVoicesCalls).toBe(callsAfterFirstRenew);
+  expect(app.shows("id:voices-notice-banner")).toBe(false);
+  expect(app.texts()).not.toContain("■ 停止");
+  expect(
+    app.texts().some((line) => line.includes("Persistent stream failure")),
+  ).toBe(true);
 });

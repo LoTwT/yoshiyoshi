@@ -1,6 +1,11 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { CreateEpisodeRequest, EpisodeSummary } from "@yoshiyoshi/shared";
+import {
+  isDesignedVoiceId,
+  type AnyVoiceId,
+  type CreateEpisodeRequest,
+  type EpisodeSummary,
+} from "@yoshiyoshi/shared";
 import {
   renderBinauralEpisodeToWav,
   type BinauralEpisodeSegmentInput,
@@ -73,6 +78,7 @@ export function mapPipelineErrorToCode(
   options: {
     readonly timedOutByEpisodeBudget: boolean;
     readonly shuttingDown: boolean;
+    readonly voice?: AnyVoiceId;
   },
 ): string {
   if (options.shuttingDown) {
@@ -82,6 +88,12 @@ export function mapPipelineErrorToCode(
     return "EPISODE_TIMEOUT";
   }
   if (error instanceof GeminiContractError) {
+    if (
+      (error.code === "NOT_FOUND" || error.httpStatus === 404) &&
+      isDesignedVoiceId(options.voice)
+    ) {
+      return "CUSTOM_VOICE_NOT_FOUND";
+    }
     return `GEMINI_${error.code}`;
   }
   if (error instanceof GeminiTtsQaError) {
@@ -368,6 +380,7 @@ export class EpisodeRunner {
       const errorCode = mapPipelineErrorToCode(error, {
         timedOutByEpisodeBudget,
         shuttingDown: this.shuttingDown,
+        voice: record.voice,
       });
       this.repository.markFailed(record.id, errorCode);
     } finally {

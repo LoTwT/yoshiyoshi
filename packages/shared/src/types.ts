@@ -1,9 +1,11 @@
 import type {
   AmbientId,
   AmbientMeta,
+  AnyVoiceId,
   AuthMode,
   AuthRole,
   DEFAULT_LOCALE,
+  DesignedVoiceId,
   DurationTier,
   EpisodeStatus,
   EpisodeVisibility,
@@ -15,7 +17,6 @@ import type {
   TriggerId,
   TriggerIntensity,
   TriggerMeta,
-  VoiceId,
   VoiceMeta,
 } from "./presets.ts";
 
@@ -67,7 +68,7 @@ export interface ScriptSegment {
 
 export interface CreateEpisodeRequest {
   readonly presetId: PresetId;
-  readonly voice: VoiceId;
+  readonly voice: AnyVoiceId;
   readonly durationTargetMin: DurationTier;
   readonly playbackMode?: PlaybackMode;
   readonly ambient?: AmbientId;
@@ -81,7 +82,8 @@ export interface EpisodeSummary {
   readonly visibility: EpisodeVisibility;
   readonly title: string;
   readonly presetId: PresetId;
-  readonly voice: VoiceId;
+  readonly voice: AnyVoiceId;
+  readonly voiceDisplayName?: string;
   readonly durationTargetMin: DurationTier;
   readonly durationActualSec: number | null;
   readonly triggerIntensity?: TriggerIntensity;
@@ -97,6 +99,39 @@ export interface EpisodeSummary {
 
 export interface EpisodeDetail extends EpisodeSummary {
   readonly segments: readonly ScriptSegment[] | null;
+}
+
+export interface CustomVoiceSummary {
+  readonly id: DesignedVoiceId;
+  readonly displayName: string;
+  readonly prompt: string;
+  readonly language: string;
+  readonly sampleUrl: string;
+  readonly sampleDurationSec?: number;
+  readonly createdAt: string;
+  readonly expiresAt?: string;
+}
+
+export interface CustomVoiceLimits {
+  readonly perUserMax: number;
+  readonly used: number;
+  readonly remaining: number;
+}
+
+export interface ListCustomVoicesResponse {
+  readonly voices: readonly CustomVoiceSummary[];
+  readonly limits: CustomVoiceLimits;
+}
+
+export interface CreateCustomVoiceRequest {
+  readonly displayName: string;
+  readonly prompt: string;
+  readonly language?: string;
+}
+
+export interface CreateCustomVoiceResponse {
+  readonly voice: CustomVoiceSummary;
+  readonly limits: CustomVoiceLimits;
 }
 
 export interface ListEpisodesResponse {
