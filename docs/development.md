@@ -54,7 +54,7 @@ pnpm install
 | `YOSHI_HOST` | `127.0.0.1` | 服务端监听地址；非回环地址自动强制切换为严格 `invite` 鉴权模式 |
 | `YOSHI_PORT` | `8787` | 服务端监听端口 |
 | `YOSHI_AUTH_MODE` | 回环 `dev` / 非回环强制 `invite` | 鉴权模式：`dev`（仅允许回环地址）或 `invite`（严格邀请码模式） |
-| `YOSHI_SIGNING_SECRET` | 回环 `dev` 临时随机密钥 | **严格 `invite` 模式或非回环绑定下必填（`>= 32` 字符，未满足直接 Fail-Closed 拒绝启动）**；用于私有集 `/api/audio/:id` 与 `/api/episodes/:id/mix` 的 HMAC-SHA256 长有效期签名（`exp >= max(7200, ceil(durationSec) + 3600 + 600)`） |
+| `YOSHI_SIGNING_SECRET` | 回环 `dev` 临时随机密钥 | **严格 `invite` 模式或非回环绑定下必填（`>= 32` 字符，未满足直接 Fail-Closed 拒绝启动）**；用于私有集 `/api/audio/:id`、`/api/episodes/:id/mix` 与自定义音色试听 `/api/voices/:id/sample` 的 HMAC-SHA256 长有效期签名（`exp >= max(7200, ceil(durationSec) + 3600 + 600)`） |
 | `YOSHI_DEV_TOKEN` | 无 | 仅回环 `dev` 模式下可选的本地 Bearer 开发令牌；回环下若携带有效 `invite_tokens` 邀请码则始终按该邀请码真实身份与配额运行 |
 | `YOSHI_QUOTA_TIMEZONE` | `Asia/Tokyo` | 原子日配额账本（`usage_ledger.day_bucket` `YYYY-MM-DD`）日切时区 |
 | `YOSHI_DAILY_GLOBAL_MINUTES` | `60` | 服务端全局单日生成分钟数熔断上限（单用户并发上限 `1`、全局并发上限 `2`，邀请码默认单日 `10` 分钟） |

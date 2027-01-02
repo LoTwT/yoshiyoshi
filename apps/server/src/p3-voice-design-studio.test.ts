@@ -526,6 +526,146 @@ test("POST /api/voices compensates by deleting remote Gemini voice when local tr
   }
 });
 
+test("F1: POST /api/voices compensates both remote voice and audioStore key when putFile fails mid-upload, and reuses voiceSampleTranscoder when putFile is absent", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "yoshi-voice-f1-"));
+  const deletedRemoteIds: string[] = [];
+  const deletedStoreKeys: string[] = [];
+
+  const failingPutStore = {
+    kind: "r2" as const,
+    audioKeyForEpisode: (id: string) => `${id}.mp3`,
+    audioKeyForVoiceSample: (id: string) => audioKeyForVoiceSample(id),
+    resolveFilePath: () => {
+      throw new Error("not local");
+    },
+    async ensureReady() {},
+    async putFile() {
+      throw new Error("Connection reset after remote R2 PUT completed");
+    },
+    async stat() {
+      return null;
+    },
+    async delete(key: string) {
+      deletedStoreKeys.push(key);
+      return true;
+    },
+  };
+
+  const runtime = createServerRuntime({
+    dataDir: tempDir,
+    env: {
+      YOSHI_HOST: "127.0.0.1",
+      YOSHI_AUTH_MODE: "dev",
+    },
+    audioStore: failingPutStore,
+    voiceDesignClient: {
+      async createVoice(input) {
+        return makeFakeParsedDesignedVoice(
+          "voice_putfail01",
+          input.displayName,
+          input.prompt,
+        );
+      },
+      async deleteVoice(voiceId) {
+        deletedRemoteIds.push(voiceId);
+        return { deleted: true, alreadyGone: false };
+      },
+    },
+    voiceSampleTranscoder: async (req) => {
+      await writeFile(req.outputMp3Path, TEST_MP3_BYTES);
+      return {
+        outputMp3Path: req.outputMp3Path,
+        sizeBytes: TEST_MP3_BYTES.byteLength,
+        durationSec: 4.0,
+      };
+    },
+    ttlCleanupIntervalMs: null,
+  });
+
+  try {
+    const res = await runtime.app.request("/api/voices", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        displayName: "アップロード失敗テスト",
+        prompt: "静かなささやき",
+      }),
+    });
+    assert.equal(res.status, 500);
+    assert.deepEqual(deletedRemoteIds, ["voice_putfail01"]);
+    assert.deepEqual(deletedStoreKeys, ["voices/voice_putfail01/sample.mp3"]);
+    assert.equal(runtime.voiceRepository.countAll(), 0);
+  } finally {
+    await runtime.close();
+  }
+
+  // Fallback AudioStore without putFile must reuse injected voiceSampleTranscoder directly
+  let transcoderCalls = 0;
+  const fallbackBaseDir = path.join(tempDir, "fallback-store");
+  const fallbackStore = new LocalAudioStore(fallbackBaseDir);
+  const storeWithoutPutFile = {
+    kind: "local" as const,
+    audioKeyForEpisode: (id: string) => fallbackStore.audioKeyForEpisode(id),
+    audioKeyForVoiceSample: (id: string) =>
+      fallbackStore.audioKeyForVoiceSample(id),
+    resolveFilePath: (key: string) => fallbackStore.resolveFilePath(key),
+    ensureReady: () => fallbackStore.ensureReady(),
+    stat: (key: string) => fallbackStore.stat(key),
+    delete: (key: string) => fallbackStore.delete(key),
+  };
+
+  const fallbackRuntime = createServerRuntime({
+    dataDir: path.join(tempDir, "fallback-data"),
+    env: {
+      YOSHI_HOST: "127.0.0.1",
+      YOSHI_AUTH_MODE: "dev",
+    },
+    audioStore: storeWithoutPutFile,
+    voiceDesignClient: {
+      async createVoice(input) {
+        return makeFakeParsedDesignedVoice(
+          "voice_noput001",
+          input.displayName,
+          input.prompt,
+        );
+      },
+      async deleteVoice() {
+        return { deleted: true, alreadyGone: false };
+      },
+    },
+    voiceSampleTranscoder: async (req) => {
+      transcoderCalls += 1;
+      await writeFile(req.outputMp3Path, TEST_MP3_BYTES);
+      return {
+        outputMp3Path: req.outputMp3Path,
+        sizeBytes: TEST_MP3_BYTES.byteLength,
+        durationSec: 6.2,
+      };
+    },
+    ttlCleanupIntervalMs: null,
+  });
+
+  try {
+    const res = await fallbackRuntime.app.request("/api/voices", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        displayName: "フォールバック声",
+        prompt: "静かな夜の声",
+      }),
+    });
+    assert.equal(res.status, 201);
+    assert.equal(transcoderCalls, 1);
+    assert.notEqual(
+      await fallbackStore.stat("voices/voice_noput001/sample.mp3"),
+      null,
+    );
+  } finally {
+    await fallbackRuntime.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
 test("HTTP API end-to-end: /api/voices CRUD, concurrent quota protection, Range+signature sample streaming, R2 302, and custom voice TTS + 404 fast-fail", async () => {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "yoshi-voice-e2e-"));
   let voiceSeq = 0;

@@ -14,7 +14,6 @@ import {
   TRIGGER_INTENSITIES,
   VOICES,
   VOICE_MAP,
-  gainStepToLinear,
   isDesignedVoiceId,
   isTerminalEpisodeStatus,
   isVoiceId,
@@ -49,6 +48,7 @@ import {
   batch,
   cleanup,
   computed,
+  host,
   mount,
   openUrl,
   platform,
@@ -146,16 +146,6 @@ const PIPELINE_STEPS: readonly {
 export async function openEpisodeExportUrl(url: string): Promise<boolean> {
   const result = await openUrl(resolveExternalOpenUrl(url));
   return result.opened;
-}
-
-export function createPreviewAudioPlayer(
-  url: string,
-  gainStep: GainStep,
-): AudioPlayer {
-  return new AudioPlayer(url, {
-    volume: gainStepToLinear(gainStep),
-    loop: false,
-  });
 }
 
 function pipelineStepRank(status: EpisodeStatus): number {
@@ -340,34 +330,42 @@ function App(): JSX.Element {
     });
   };
 
-  const adapter = new PlaybackAdapter({
-    baseUrl: apiBaseUrl,
-    initialAmbient: DEFAULT_USER_PREFERENCES.defaultAmbient,
-    initialGainStep: DEFAULT_USER_PREFERENCES.defaultGainStep,
-    initialSleepTimerMinutes: DEFAULT_USER_PREFERENCES.sleepTimerMinutes,
-    renewVoiceEpisode: (episodeId) => api.getEpisode(episodeId),
-    resolveSignedMixUrl: async (episodeId, query) => {
-      const res = await api.getMixUrl(episodeId, query, {
-        devToken: devToken(),
-      });
-      return res.url;
-    },
-    onEpisodeRenewed: (renewed) => {
-      upsertEpisodeInLibrary(renewed);
-    },
-  });
-
   let pollTimer: number | undefined = undefined;
   let pollGenerationSeq = 0;
   let libraryNeedsAuthRefresh = false;
+
+  // Monotonic auth-session epoch & abort controllers for custom voice async requests (R1).
+  let voicesAuthEpoch = 0;
+  let voicesListAbortController: AbortController | null = null;
+  let voiceCreateAbortController: AbortController | null = null;
+  let voiceDeleteAbortController: AbortController | null = null;
+
+  const abortInFlightVoiceRequests = () => {
+    for (const ctrl of [
+      voicesListAbortController,
+      voiceCreateAbortController,
+      voiceDeleteAbortController,
+    ]) {
+      if (ctrl !== null) {
+        try {
+          ctrl.abort();
+        } catch {
+          // Ignore abort errors on already-settled controllers.
+        }
+      }
+    }
+    voicesListAbortController = null;
+    voiceCreateAbortController = null;
+    voiceDeleteAbortController = null;
+  };
 
   // Dedicated voice-sample preview player with strict teardown to prevent dual-audio clashes or listener leaks.
   let previewPlayer: AudioPlayer | null = null;
   let previewUnsubs: Array<() => void> = [];
   let previewPlaySeq = 0;
+  let activePreviewFailureHandler: ((message: string) => void) | null = null;
 
-  const stopVoicePreview = () => {
-    previewPlaySeq += 1;
+  const disposePreviewPlayerInstance = () => {
     for (let i = 0; i < previewUnsubs.length; i += 1) {
       try {
         previewUnsubs[i]!();
@@ -389,8 +387,75 @@ function App(): JSX.Element {
       }
       previewPlayer = null;
     }
+  };
+
+  const stopVoicePreview = () => {
+    previewPlaySeq += 1;
+    activePreviewFailureHandler = null;
+    disposePreviewPlayerInstance();
     previewingVoiceId.set(null);
   };
+
+  const navigateToTab = (nextTab: MainTab) => {
+    if (
+      (activeTab() === "voices" && nextTab !== "voices") ||
+      nextTab === "player"
+    ) {
+      stopVoicePreview();
+    }
+    activeTab.set(nextTab);
+  };
+
+  const adapter = new PlaybackAdapter({
+    baseUrl: apiBaseUrl,
+    initialAmbient: DEFAULT_USER_PREFERENCES.defaultAmbient,
+    initialGainStep: DEFAULT_USER_PREFERENCES.defaultGainStep,
+    initialSleepTimerMinutes: DEFAULT_USER_PREFERENCES.sleepTimerMinutes,
+    renewVoiceEpisode: (episodeId) => api.getEpisode(episodeId),
+    resolveSignedMixUrl: async (episodeId, query) => {
+      const res = await api.getMixUrl(episodeId, query, {
+        devToken: devToken(),
+      });
+      return res.url;
+    },
+    onEpisodeRenewed: (renewed) => {
+      upsertEpisodeInLibrary(renewed);
+    },
+    onWillPlay: () => {
+      stopVoicePreview();
+    },
+  });
+
+  let voicePreviewHostActionCleanup: (() => void) | null = null;
+  try {
+    if (host.available()) {
+      voicePreviewHostActionCleanup = host.on(
+        "yoshi.audio.action",
+        (payload: unknown) => {
+          if (
+            activePreviewFailureHandler === null ||
+            typeof payload !== "object" ||
+            payload === null
+          ) {
+            return;
+          }
+          const rec = payload as Record<string, unknown>;
+          if (rec.action !== "stream_error") {
+            return;
+          }
+          const msg =
+            typeof rec.message === "string" && rec.message.trim().length > 0
+              ? rec.message
+              : typeof rec.code === "string" && rec.code.trim().length > 0
+                ? rec.code
+                : "Audio stream error";
+          activePreviewFailureHandler(msg);
+        },
+      );
+    }
+  } catch {
+    // Host bridge unavailable in headless mode without host options.
+  }
 
   const stopPolling = () => {
     pollGenerationSeq += 1;
@@ -436,6 +501,16 @@ function App(): JSX.Element {
   };
 
   cleanup(() => {
+    voicesAuthEpoch += 1;
+    abortInFlightVoiceRequests();
+    if (voicePreviewHostActionCleanup !== null) {
+      try {
+        voicePreviewHostActionCleanup();
+      } catch {
+        // Ignore host listener cleanup errors.
+      }
+      voicePreviewHostActionCleanup = null;
+    }
     stopPolling();
     stopVoicePreview();
     adapter.dispose();
@@ -495,24 +570,45 @@ function App(): JSX.Element {
   };
 
   const clearPrivateCustomVoicesState = () => {
+    voicesAuthEpoch += 1;
+    abortInFlightVoiceRequests();
     stopVoicePreview();
     batch(() => {
       customVoices.set([]);
       voiceLimits.set(null);
+      voicesLoading.set(false);
+      creatingVoice.set(false);
+      deletingVoiceId.set(null);
       confirmDeleteVoiceId.set(null);
       voicesError.set(null);
+      voicesNotice.set(null);
       createVoiceError.set(null);
     });
     reconcileSelectedVoiceWithCustomVoices();
   };
 
   const refreshCustomVoices = async (tokenOverride?: string) => {
+    const myEpoch = voicesAuthEpoch;
+    if (voicesListAbortController !== null) {
+      try {
+        voicesListAbortController.abort();
+      } catch {
+        // Ignore previous list abort error.
+      }
+    }
+    const controller = new AbortController();
+    voicesListAbortController = controller;
+
     voicesLoading.set(true);
     voicesError.set(null);
     try {
       const res = await api.listCustomVoices({
         devToken: tokenOverride ?? devToken(),
+        signal: controller.signal,
       });
+      if (myEpoch !== voicesAuthEpoch || voicesListAbortController !== controller) {
+        return;
+      }
       batch(() => {
         customVoices.set(res.voices);
         voiceLimits.set(res.limits);
@@ -520,6 +616,9 @@ function App(): JSX.Element {
       });
       reconcileSelectedVoiceWithCustomVoices();
     } catch (err) {
+      if (myEpoch !== voicesAuthEpoch || voicesListAbortController !== controller) {
+        return;
+      }
       if (err instanceof YoshiApiError && err.status === 401) {
         clearPrivateCustomVoicesState();
       } else {
@@ -528,7 +627,12 @@ function App(): JSX.Element {
         );
       }
     } finally {
-      voicesLoading.set(false);
+      if (voicesListAbortController === controller) {
+        voicesListAbortController = null;
+        if (myEpoch === voicesAuthEpoch) {
+          voicesLoading.set(false);
+        }
+      }
     }
   };
 
@@ -784,32 +888,82 @@ function App(): JSX.Element {
     void persistPreferencePatch({ defaultVoice: voiceId });
   };
 
-  const handleToggleVoicePreview = (voice: CustomVoiceSummary) => {
-    if (previewingVoiceId() === voice.id) {
-      stopVoicePreview();
+  const startVoicePreviewAttempt = (
+    voice: CustomVoiceSummary,
+    attempt: 0 | 1,
+    mySeq: number,
+    myEpoch: number,
+  ) => {
+    if (mySeq !== previewPlaySeq || myEpoch !== voicesAuthEpoch) {
       return;
     }
 
-    stopVoicePreview();
-    if (isAudioActive()) {
-      adapter.pause();
-    }
-    voicesNotice.set(null);
+    disposePreviewPlayerInstance();
+    activePreviewFailureHandler = null;
 
-    const mySeq = previewPlaySeq;
     const sampleUrl = buildVoiceSampleAudioUrl(voice, apiBaseUrl);
     const player = new AudioPlayer(sampleUrl, {
       volume: 1,
       loop: false,
     });
     const unsubs: Array<() => void> = [];
-    let errorReported = false;
+    let errorHandled = false;
 
-    const handlePreviewFailure = (message: string) => {
-      if (mySeq !== previewPlaySeq || errorReported) return;
-      errorReported = true;
+    const handlePreviewFailure = (reasonMessage: string) => {
+      if (
+        mySeq !== previewPlaySeq ||
+        myEpoch !== voicesAuthEpoch ||
+        errorHandled
+      ) {
+        return;
+      }
+      errorHandled = true;
+      activePreviewFailureHandler = null;
+      disposePreviewPlayerInstance();
+
+      // Single-shot renewal on first playback/signature failure (e.g. expired 403 signed sampleUrl).
+      if (attempt === 0) {
+        void (async () => {
+          try {
+            const refreshedList = await api.listCustomVoices({
+              devToken: devToken(),
+            });
+            if (mySeq !== previewPlaySeq || myEpoch !== voicesAuthEpoch) {
+              return;
+            }
+            batch(() => {
+              customVoices.set(refreshedList.voices);
+              voiceLimits.set(refreshedList.limits);
+            });
+            const refreshedVoice = refreshedList.voices.find(
+              (item) => item.id === voice.id,
+            );
+            if (!refreshedVoice) {
+              stopVoicePreview();
+              reconcileSelectedVoiceWithCustomVoices();
+              voicesError.set(
+                `「${voice.displayName}」の試聴音声が見つかりませんでした。すでに削除された可能性があります。`,
+              );
+              return;
+            }
+            startVoicePreviewAttempt(refreshedVoice, 1, mySeq, myEpoch);
+          } catch {
+            if (mySeq !== previewPlaySeq || myEpoch !== voicesAuthEpoch) {
+              return;
+            }
+            stopVoicePreview();
+            voicesError.set(
+              `「${voice.displayName}」の試聴再生に失敗しました: ${reasonMessage}`,
+            );
+          }
+        })();
+        return;
+      }
+
       stopVoicePreview();
-      voicesNotice.set(message);
+      voicesError.set(
+        `「${voice.displayName}」の試聴再生に失敗しました: ${reasonMessage}`,
+      );
     };
 
     try {
@@ -822,9 +976,7 @@ function App(): JSX.Element {
       );
       unsubs.push(
         player.on("error", (errInfo) => {
-          handlePreviewFailure(
-            `「${voice.displayName}」の試聴再生に失敗しました: ${errInfo.message}`,
-          );
+          handlePreviewFailure(errInfo.message);
         }),
       );
     } catch (err) {
@@ -840,7 +992,8 @@ function App(): JSX.Element {
       } catch {
         // Ignore dispose error.
       }
-      voicesNotice.set(
+      stopVoicePreview();
+      voicesError.set(
         `試聴プレーヤーの初期化に失敗しました: ${err instanceof Error ? err.message : String(err)}`,
       );
       return;
@@ -848,13 +1001,30 @@ function App(): JSX.Element {
 
     previewPlayer = player;
     previewUnsubs = unsubs;
+    activePreviewFailureHandler = handlePreviewFailure;
     previewingVoiceId.set(voice.id);
 
     void player.play().catch((err) => {
-      handlePreviewFailure(
-        `「${voice.displayName}」の試聴再生を開始できませんでした: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      handlePreviewFailure(err instanceof Error ? err.message : String(err));
     });
+  };
+
+  const handleToggleVoicePreview = (voice: CustomVoiceSummary) => {
+    if (previewingVoiceId() === voice.id) {
+      stopVoicePreview();
+      return;
+    }
+
+    stopVoicePreview();
+    if (isAudioActive()) {
+      adapter.pause();
+    }
+    voicesNotice.set(null);
+    voicesError.set(null);
+
+    const mySeq = previewPlaySeq;
+    const myEpoch = voicesAuthEpoch;
+    startVoicePreviewAttempt(voice, 0, mySeq, myEpoch);
   };
 
   const handleCreateCustomVoice = async () => {
@@ -872,6 +1042,10 @@ function App(): JSX.Element {
       return;
     }
 
+    const myEpoch = voicesAuthEpoch;
+    const controller = new AbortController();
+    voiceCreateAbortController = controller;
+
     creatingVoice.set(true);
     createVoiceError.set(null);
     voicesNotice.set(null);
@@ -879,7 +1053,11 @@ function App(): JSX.Element {
     try {
       const created = await api.createCustomVoice(check.value, {
         devToken: devToken(),
+        signal: controller.signal,
       });
+      if (myEpoch !== voicesAuthEpoch) {
+        return;
+      }
       batch(() => {
         customVoices.update((list) => [
           created.voice,
@@ -894,6 +1072,9 @@ function App(): JSX.Element {
       });
       serverBadge.set("online");
     } catch (err) {
+      if (myEpoch !== voicesAuthEpoch) {
+        return;
+      }
       if (err instanceof YoshiApiError) {
         if (err.code === "VOICE_LIMIT_EXCEEDED") {
           createVoiceError.set(
@@ -914,19 +1095,34 @@ function App(): JSX.Element {
         );
       }
     } finally {
-      creatingVoice.set(false);
+      if (voiceCreateAbortController === controller) {
+        voiceCreateAbortController = null;
+      }
+      if (myEpoch === voicesAuthEpoch) {
+        creatingVoice.set(false);
+      }
     }
   };
 
   const handleConfirmDeleteCustomVoice = async (voice: CustomVoiceSummary) => {
     if (deletingVoiceId() === voice.id) return;
+    const myEpoch = voicesAuthEpoch;
+    const controller = new AbortController();
+    voiceDeleteAbortController = controller;
+
     deletingVoiceId.set(voice.id);
     confirmDeleteVoiceId.set(null);
     voicesNotice.set(null);
     voicesError.set(null);
 
     try {
-      await api.deleteCustomVoice(voice.id, { devToken: devToken() });
+      await api.deleteCustomVoice(voice.id, {
+        devToken: devToken(),
+        signal: controller.signal,
+      });
+      if (myEpoch !== voicesAuthEpoch) {
+        return;
+      }
       if (previewingVoiceId() === voice.id) {
         stopVoicePreview();
       }
@@ -947,11 +1143,19 @@ function App(): JSX.Element {
       reconcileSelectedVoiceWithCustomVoices();
       voicesNotice.set(`「${voice.displayName}」を削除しました。`);
     } catch (err) {
+      if (myEpoch !== voicesAuthEpoch) {
+        return;
+      }
       voicesError.set(
         formatApiError(err, `「${voice.displayName}」の削除に失敗しました。`),
       );
     } finally {
-      deletingVoiceId.set(null);
+      if (voiceDeleteAbortController === controller) {
+        voiceDeleteAbortController = null;
+      }
+      if (myEpoch === voicesAuthEpoch) {
+        deletingVoiceId.set(null);
+      }
     }
   };
 
@@ -1028,7 +1232,7 @@ function App(): JSX.Element {
     if (episode.status !== "ready") {
       activeGeneration.set(episode);
       createError.set(null);
-      activeTab.set("create");
+      navigateToTab("create");
       if (!isTerminalEpisodeStatus(episode.status)) {
         startPollingEpisode(episode.id);
       }
@@ -1042,7 +1246,7 @@ function App(): JSX.Element {
       ambient: ambientOverride ?? presetDefaultAmbient,
       gainStep: gainOverride ?? prefs().defaultGainStep,
     });
-    activeTab.set("player");
+    navigateToTab("player");
   };
 
   const toggleGuestLocalFavorite = async (
@@ -1358,7 +1562,7 @@ function App(): JSX.Element {
             testID="nav-tab-library"
             accessibilityState={{ selected: activeTab() === "library" }}
             onPress={() => {
-              activeTab.set("library");
+              navigateToTab("library");
               if (libraryNeedsAuthRefresh) {
                 void refreshEpisodes();
                 void refreshAuthMeQuietly();
@@ -1396,7 +1600,7 @@ function App(): JSX.Element {
             role="tab"
             testID="nav-tab-create"
             accessibilityState={{ selected: activeTab() === "create" }}
-            onPress={() => activeTab.set("create")}
+            onPress={() => navigateToTab("create")}
             class={`flex-1 flex-row items-center justify-center gap-1 rounded-lg py-2 px-1.5 ${
               activeTab() === "create" ? "bg-primary" : "bg-transparent"
             }`}
@@ -1426,7 +1630,7 @@ function App(): JSX.Element {
             testID="nav-tab-voices"
             accessibilityState={{ selected: activeTab() === "voices" }}
             onPress={() => {
-              activeTab.set("voices");
+              navigateToTab("voices");
               void refreshCustomVoices();
             }}
             class={`flex-1 flex-row items-center justify-center gap-1 rounded-lg py-2 px-1.5 ${
@@ -1460,10 +1664,7 @@ function App(): JSX.Element {
             role="tab"
             testID="nav-tab-player"
             accessibilityState={{ selected: activeTab() === "player" }}
-            onPress={() => {
-              stopVoicePreview();
-              activeTab.set("player");
-            }}
+            onPress={() => navigateToTab("player")}
             class={`flex-1 flex-row items-center justify-center gap-1 rounded-lg py-2 px-1.5 ${
               activeTab() === "player" ? "bg-primary" : "bg-transparent"
             }`}
@@ -1493,7 +1694,7 @@ function App(): JSX.Element {
             testID="nav-tab-settings"
             accessibilityState={{ selected: activeTab() === "settings" }}
             onPress={() => {
-              activeTab.set("settings");
+              navigateToTab("settings");
               void refreshAuthMeQuietly();
             }}
             class={`flex-1 flex-row items-center justify-center gap-1 rounded-lg py-2 px-1.5 ${
@@ -1681,7 +1882,7 @@ function App(): JSX.Element {
                     </View>
                     <View
                       role="button"
-                      onPress={() => activeTab.set("create")}
+                      onPress={() => navigateToTab("create")}
                       class="rounded-xl border border-border bg-secondary px-4 py-2.5"
                       activeStyle={{ opacity: 0.8 }}
                     >
@@ -1711,7 +1912,7 @@ function App(): JSX.Element {
                   <View
                     role="button"
                     testID="library-empty-create-btn"
-                    onPress={() => activeTab.set("create")}
+                    onPress={() => navigateToTab("create")}
                     class="rounded-xl bg-primary px-5 py-3"
                     activeStyle={{ opacity: 0.85 }}
                   >
@@ -1758,7 +1959,7 @@ function App(): JSX.Element {
                   <If when={libraryFilter() === "mine"}>
                     <View
                       role="button"
-                      onPress={() => activeTab.set("create")}
+                      onPress={() => navigateToTab("create")}
                       class="rounded-xl bg-primary px-4 py-2.5"
                       activeStyle={{ opacity: 0.85 }}
                     >
@@ -2079,7 +2280,7 @@ function App(): JSX.Element {
                   role="button"
                   testID="create-goto-voices-btn"
                   onPress={() => {
-                    activeTab.set("voices");
+                    navigateToTab("voices");
                     void refreshCustomVoices();
                   }}
                   class="rounded-lg border border-border bg-secondary px-2.5 py-1.5"
@@ -2643,7 +2844,7 @@ function App(): JSX.Element {
                   <View
                     role="button"
                     testID="voices-goto-settings-btn"
-                    onPress={() => activeTab.set("settings")}
+                    onPress={() => navigateToTab("settings")}
                     class="rounded-xl bg-primary px-4 py-2.5"
                     activeStyle={{ opacity: 0.85 }}
                   >
@@ -2735,9 +2936,8 @@ function App(): JSX.Element {
                                 role="button"
                                 testID={`voice-use-btn-${v().id}`}
                                 onPress={() => {
-                                  stopVoicePreview();
                                   selectVoice(v().id);
-                                  activeTab.set("create");
+                                  navigateToTab("create");
                                 }}
                                 class="rounded-xl border border-border bg-secondary px-3 py-2"
                                 activeStyle={{ opacity: 0.8 }}
@@ -2977,7 +3177,7 @@ function App(): JSX.Element {
                     <View
                       role="button"
                       testID="player-goto-library-btn"
-                      onPress={() => activeTab.set("library")}
+                      onPress={() => navigateToTab("library")}
                       class="rounded-xl bg-primary px-4 py-2.5"
                     >
                       <Text class="text-xs font-semibold text-primary-foreground">
@@ -2987,7 +3187,7 @@ function App(): JSX.Element {
                     <View
                       role="button"
                       testID="player-goto-create-btn"
-                      onPress={() => activeTab.set("create")}
+                      onPress={() => navigateToTab("create")}
                       class="rounded-xl border border-border bg-secondary px-4 py-2.5"
                     >
                       <Text class="text-xs font-medium text-secondary-foreground">
@@ -3686,7 +3886,8 @@ function App(): JSX.Element {
             <View class="flex-row items-center justify-between gap-3 rounded-2xl border border-border bg-card px-4 py-3">
               <View
                 role="button"
-                onPress={() => activeTab.set("player")}
+                testID="mini-player-open-title"
+                onPress={() => navigateToTab("player")}
                 class="flex-1 gap-0.5"
               >
                 <Text class="text-sm font-medium text-foreground line-clamp-1">
@@ -3716,7 +3917,8 @@ function App(): JSX.Element {
                 </View>
                 <View
                   role="button"
-                  onPress={() => activeTab.set("player")}
+                  testID="mini-player-open-btn"
+                  onPress={() => navigateToTab("player")}
                   class="rounded-xl border border-border bg-secondary px-3 py-2"
                 >
                   <Text class="text-xs text-secondary-foreground">開く</Text>

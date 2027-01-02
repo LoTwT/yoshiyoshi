@@ -1289,7 +1289,7 @@ export function createServerRuntime(
 
     let createdVoiceId: string | null = null;
     let sampleAudioKey: string | null = null;
-    let storedAudioWritten = false;
+    let sampleWriteAttempted = false;
     const tempVoiceDir = path.join(effectiveDataDir, "tmp");
     const tempSampleMp3Path = path.join(
       tempVoiceDir,
@@ -1311,28 +1311,32 @@ export function createServerRuntime(
       await audioStore.ensureReady();
       await mkdir(tempVoiceDir, { recursive: true });
 
-      const transcoded = await voiceSampleTranscoder({
-        wavBuffer: created.sampleAudio.wavBuffer,
-        sourceDurationSec: created.sampleAudio.durationSec,
-        outputMp3Path: tempSampleMp3Path,
-        signal: c.req.raw.signal,
-      });
-
+      let transcodedDurationSec: number;
       if (typeof audioStore.putFile === "function") {
+        const transcoded = await voiceSampleTranscoder({
+          wavBuffer: created.sampleAudio.wavBuffer,
+          sourceDurationSec: created.sampleAudio.durationSec,
+          outputMp3Path: tempSampleMp3Path,
+          signal: c.req.raw.signal,
+        });
+        transcodedDurationSec = transcoded.durationSec;
+        sampleWriteAttempted = true;
         await audioStore.putFile(sampleAudioKey, transcoded.outputMp3Path, {
           contentType: "audio/mpeg",
           signal: c.req.raw.signal,
         });
       } else {
         const directTarget = audioStore.resolveFilePath(sampleAudioKey);
-        await transcodeVoiceSampleWavToMp3({
+        await mkdir(path.dirname(directTarget), { recursive: true });
+        sampleWriteAttempted = true;
+        const transcoded = await voiceSampleTranscoder({
           wavBuffer: created.sampleAudio.wavBuffer,
           sourceDurationSec: created.sampleAudio.durationSec,
           outputMp3Path: directTarget,
           signal: c.req.raw.signal,
         });
+        transcodedDurationSec = transcoded.durationSec;
       }
-      storedAudioWritten = true;
 
       const stored = reservation.slot.commit({
         id: created.voiceId,
@@ -1340,7 +1344,7 @@ export function createServerRuntime(
         prompt: validated.value.prompt,
         language: validated.value.language ?? DEFAULT_LOCALE,
         sampleAudioKey,
-        sampleDurationSec: transcoded.durationSec,
+        sampleDurationSec: transcodedDurationSec,
         createdAt: new Date(nowFn()).toISOString(),
         expiresAt: created.expireTime,
       });
@@ -1356,7 +1360,7 @@ export function createServerRuntime(
         // local transcoding, AudioStore upload, or SQLite persistence fails.
         await voiceDesignClient.deleteVoice(createdVoiceId).catch(() => undefined);
       }
-      if (storedAudioWritten && sampleAudioKey !== null) {
+      if (sampleWriteAttempted && sampleAudioKey !== null) {
         await audioStore.delete(sampleAudioKey).catch(() => false);
       }
 

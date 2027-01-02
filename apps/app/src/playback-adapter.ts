@@ -120,6 +120,8 @@ export interface PlaybackAdapterOptions {
   ) => Promise<string>;
   /** Notifies outer state when `renewVoiceEpisode` returns a refreshed `EpisodeSummary`. */
   readonly onEpisodeRenewed?: (episode: EpisodeSummary) => void;
+  /** Invoked synchronously before starting or resuming playback (including MediaSession `play`). */
+  readonly onWillPlay?: () => void;
 }
 
 export interface ExportMp3Result {
@@ -251,6 +253,7 @@ export class PlaybackAdapter {
     query: MixEpisodeQuery,
   ) => Promise<string>;
   private readonly onEpisodeRenewed?: (episode: EpisodeSummary) => void;
+  private readonly onWillPlay?: () => void;
 
   private voicePlayer: AudioPlayerLike | null = null;
   private voicePlayerCleanups: (() => void)[] = [];
@@ -292,6 +295,7 @@ export class PlaybackAdapter {
     this.renewVoiceEpisode = options.renewVoiceEpisode;
     this.resolveSignedMixUrl = options.resolveSignedMixUrl;
     this.onEpisodeRenewed = options.onEpisodeRenewed;
+    this.onWillPlay = options.onWillPlay;
 
     const initialStep = options.initialGainStep ?? DEFAULT_GAIN_STEP;
     const initialMode = options.initialEngineMode ?? "dual";
@@ -381,6 +385,9 @@ export class PlaybackAdapter {
               );
             }
           } else if (action === "stream_error") {
+            if (!this.isActivelyPlaying()) {
+              return;
+            }
             this.handlePrimaryTrackError({
               code:
                 typeof payload.code === "string" ? payload.code : "network",
@@ -598,6 +605,8 @@ export class PlaybackAdapter {
     if (this.disposed) return;
     const episode = this.episodeSig();
     if (!episode) return;
+
+    this.onWillPlay?.();
 
     if (this.statusSig() === "ended") {
       const knownDuration = this.durationSecSig();
