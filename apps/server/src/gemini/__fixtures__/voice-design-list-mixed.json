@@ -1,0 +1,41 @@
+{
+  "voices": [
+    {
+      "id": "voice_sanitized01",
+      "model": "models/gemini-3.8-flash-tts",
+      "type": "prompted",
+      "expire_time": "2028-01-02T06:35:27.854144557Z",
+      "display_name": "yoshiyoshi-probe-jp",
+      "prompted": {
+        "input": "A gentle, warm, soft-spoken young adult Japanese female voice with a breathy, calm bedtime soothing tone."
+      }
+    },
+    {
+      "id": "achernar",
+      "type": "prebuilt",
+      "display_name": "Achernar",
+      "language_code": "en-US",
+      "region_code": "US",
+      "accent": "General American",
+      "persona": "Storyteller & Narrator",
+      "context": "Content & Media",
+      "gender": "female",
+      "pitch": "high",
+      "description": "Soft, calm, and soothing voice with a higher pitch. Recommended for quiet or personal storytelling."
+    },
+    {
+      "id": "aoede",
+      "type": "prebuilt",
+      "display_name": "Aoede",
+      "language_code": "en-US",
+      "region_code": "US",
+      "accent": "General American",
+      "persona": "Video Voiceover & Host",
+      "context": "Content & Media",
+      "gender": "female",
+      "pitch": "medium",
+      "description": "Breezy, light, and relaxed voice with a medium pitch. Recommended for lifestyle or travel vlogs."
+    }
+  ],
+  "next_page_token": "sanitized_next_page_token_01"
+}

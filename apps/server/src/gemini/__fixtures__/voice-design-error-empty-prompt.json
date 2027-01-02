@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": 400,
+    "message": "Prompted voice input text cannot be empty.",
+    "status": "INVALID_ARGUMENT"
+  }
+}
