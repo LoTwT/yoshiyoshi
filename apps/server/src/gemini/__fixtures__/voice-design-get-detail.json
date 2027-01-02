@@ -1,0 +1,14 @@
+{
+  "id": "voice_sanitized01",
+  "model": "models/gemini-3.8-flash-tts",
+  "type": "prompted",
+  "expire_time": "2028-01-02T06:35:27.854144557Z",
+  "display_name": "yoshiyoshi-probe-jp",
+  "prompted": {
+    "input": "A gentle, warm, soft-spoken young adult Japanese female voice with a breathy, calm bedtime soothing tone."
+  },
+  "sample_audio": {
+    "mime_type": "audio/wav",
+    "data": "UklGRjwAAABXQVZFZm10IBAAAAABAAEAwF0AAIC7AAACABAAZGF0YQgAAADoAxj80Acw+EMyUEEIAAAA/38AgP9/AIA="
+  }
+}
