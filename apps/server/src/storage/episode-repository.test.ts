@@ -279,17 +279,82 @@ test("EpisodeRepository migrates legacy Phase 1 SQLite schema by adding owner_id
       assert.ok(privRec !== null);
       assert.equal(privRec.ownerId, "dev:local");
       assert.equal(privRec.visibility, "private");
+      assert.equal(privRec.triggerIntensity, "off");
 
       const curatedRec = migratedRepo.getEpisodeRecord("curated_legacy_01");
       assert.ok(curatedRec !== null);
       assert.equal(curatedRec.ownerId, null);
       assert.equal(curatedRec.visibility, "public_curated");
+      assert.equal(curatedRec.triggerIntensity, "off");
+
+      // Newly created episode persists triggerIntensity and ScriptSegment.triggers cleanly
+      const triggerEp = migratedRepo.createEpisode({
+        id: "ep_with_triggers_01",
+        ownerId: "dev:local",
+        presetId: "yoshiyoshi_comfort",
+        voice: "Achernar",
+        durationTargetMin: 3,
+        triggerIntensity: "subtle",
+      });
+      assert.equal(triggerEp.triggerIntensity, "subtle");
+      migratedRepo.markSynthesizing({
+        id: triggerEp.id,
+        title: "トリガーテスト",
+        segments: [
+          {
+            index: 0,
+            text: "おやすみなさい。",
+            pauseAfterMs: 1200,
+            panStart: 0,
+            panEnd: -0.4,
+            triggers: [
+              {
+                triggerId: "ear_fluff",
+                offsetMs: 400,
+                panStart: -0.5,
+                panEnd: -0.3,
+                gainDb: -14,
+              },
+            ],
+          },
+        ],
+      });
+      const detail = migratedRepo.getEpisodeDetail(triggerEp.id);
+      assert.equal(detail?.triggerIntensity, "subtle");
+      assert.equal(detail?.segments?.[0]?.triggers?.length, 1);
+      assert.equal(detail?.segments?.[0]?.triggers?.[0]?.triggerId, "ear_fluff");
+
+      // Deserializing script_json caps cues per segment at MAX_TRIGGERS_PER_SEGMENT (2)
+      migratedRepo.markSynthesizing({
+        id: triggerEp.id,
+        title: "トリガー上限テスト",
+        segments: [
+          {
+            index: 0,
+            text: "おやすみなさい。",
+            pauseAfterMs: 1200,
+            panStart: 0,
+            panEnd: 0,
+            triggers: [
+              { triggerId: "soft_tapping", offsetMs: 100, panStart: -0.5, panEnd: -0.4, gainDb: -12 },
+              { triggerId: "page_turn", offsetMs: 500, panStart: 0.4, panEnd: 0.5, gainDb: -12 },
+              { triggerId: "brush_sweep", offsetMs: 900, panStart: 0, panEnd: 0, gainDb: -12 },
+            ],
+          },
+        ],
+      });
+      const cappedDetail = migratedRepo.getEpisodeDetail(triggerEp.id);
+      assert.equal(cappedDetail?.segments?.[0]?.triggers?.length, 2);
+      assert.deepEqual(
+        cappedDetail?.segments?.[0]?.triggers?.map((t) => t.triggerId),
+        ["soft_tapping", "page_turn"],
+      );
 
       const visibleToLocalDev =
         migratedRepo.listVisibleEpisodeRecords("dev:local");
       assert.deepEqual(
         visibleToLocalDev.map((r) => r.record.id).sort(),
-        ["curated_legacy_01", "ep_legacy_priv_01"],
+        ["curated_legacy_01", "ep_legacy_priv_01", "ep_with_triggers_01"],
       );
     } finally {
       migratedRepo.close();

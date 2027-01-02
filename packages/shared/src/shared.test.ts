@@ -5,14 +5,22 @@ import {
   AMBIENT_IDS,
   AMBIENT_MAP,
   DEFAULT_LOCALE,
+  DEFAULT_TRIGGER_INTENSITY,
   DURATION_TIERS,
   GAIN_STEPS,
   MAX_EPISODE_TITLE_CHARS,
+  MAX_TRIGGERS_PER_SEGMENT,
+  MAX_TRIGGER_OFFSET_MS,
   PLAYBACK_MODES,
   PRESETS,
   PRESET_IDS,
   PRESET_MAP,
   SLEEP_TIMER_OPTIONS,
+  TRIGGERS,
+  TRIGGER_GAIN_DB_BOUNDS,
+  TRIGGER_IDS,
+  TRIGGER_INTENSITIES,
+  TRIGGER_MAP,
   VOICES,
   VOICE_IDS,
   VOICE_MAP,
@@ -21,10 +29,15 @@ import {
   isMixUrlResponse,
   isPresetMeta,
   isPresetsResponse,
+  isTriggerCue,
+  isTriggerId,
+  isTriggerIntensity,
+  isTriggerMeta,
   isVoiceMeta,
   parseGainStepParam,
   validateCreateEpisodeRequest,
   validatePatchEpisodeRequest,
+  validateTriggerCue,
   type PresetsResponse,
 } from "./index.ts";
 import { buildCatalogMap } from "./presets.ts";
@@ -291,4 +304,107 @@ test("validatePatchEpisodeRequest, isAuthMeResponse, and isMixUrlResponse enforc
     true,
   );
   assert.equal(isMixUrlResponse({ url: "", expiresAt: null }), false);
+});
+
+test("trigger catalog, intensity guards, and TriggerCue validation maintain backward compatibility", () => {
+  assert.equal(TRIGGERS.length, 4);
+  assert.deepEqual(TRIGGER_IDS, [
+    "soft_tapping",
+    "page_turn",
+    "brush_sweep",
+    "ear_fluff",
+  ]);
+  assert.deepEqual(TRIGGER_INTENSITIES, ["off", "subtle", "medium"]);
+  assert.equal(DEFAULT_TRIGGER_INTENSITY, "off");
+  assert.equal(MAX_TRIGGERS_PER_SEGMENT, 2);
+  assert.equal(MAX_TRIGGER_OFFSET_MS, 120_000);
+  assert.deepEqual(TRIGGER_GAIN_DB_BOUNDS, [-24, -4]);
+
+  for (const trigger of TRIGGERS) {
+    assert.equal(isTriggerMeta(trigger), true);
+    assert.equal(isTriggerId(trigger.id), true);
+    assert.equal(TRIGGER_MAP[trigger.id], trigger);
+  }
+  assert.equal(isTriggerId("../evil"), false);
+  assert.equal(isTriggerIntensity("subtle"), true);
+  assert.equal(isTriggerIntensity("loud"), false);
+
+  const validCue = {
+    triggerId: "soft_tapping",
+    offsetMs: 1200,
+    panStart: -0.7,
+    panEnd: -0.5,
+    gainDb: -14,
+  } as const;
+  assert.equal(isTriggerCue(validCue), true);
+  assert.equal(validateTriggerCue(validCue).ok, true);
+
+  // Reject invalid triggerId and out-of-bounds gainDb / pan
+  assert.equal(
+    validateTriggerCue({ ...validCue, triggerId: "unknown_sound" }).ok,
+    false,
+  );
+  assert.equal(validateTriggerCue({ ...validCue, gainDb: 0 }).ok, false);
+  assert.equal(validateTriggerCue({ ...validCue, gainDb: -30 }).ok, false);
+  assert.equal(validateTriggerCue({ ...validCue, panStart: -1.1 }).ok, false);
+  assert.equal(validateTriggerCue({ ...validCue, offsetMs: -10 }).ok, false);
+  assert.equal(
+    validateTriggerCue({ ...validCue, offsetMs: MAX_TRIGGER_OFFSET_MS }).ok,
+    true,
+  );
+  assert.equal(
+    validateTriggerCue({ ...validCue, offsetMs: MAX_TRIGGER_OFFSET_MS + 1 }).ok,
+    false,
+  );
+  assert.equal(validateTriggerCue({ ...validCue, offsetMs: 1e9 }).ok, false);
+
+  // CreateEpisodeRequest accepts optional triggerIntensity and rejects unknown intensities
+  const withTrigger = validateCreateEpisodeRequest({
+    presetId: "yoshiyoshi_comfort",
+    voice: "Achernar",
+    durationTargetMin: 3,
+    triggerIntensity: "medium",
+  });
+  assert.equal(withTrigger.ok, true);
+  if (withTrigger.ok) {
+    assert.equal(withTrigger.value.triggerIntensity, "medium");
+  }
+  assert.equal(
+    validateCreateEpisodeRequest({
+      presetId: "yoshiyoshi_comfort",
+      voice: "Achernar",
+      durationTargetMin: 3,
+      triggerIntensity: "extreme",
+    }).ok,
+    false,
+  );
+
+  // PresetsResponse accepts both legacy payloads (without triggers) and extended payloads (with triggers)
+  const extendedPresets: PresetsResponse = {
+    locale: DEFAULT_LOCALE,
+    presets: PRESETS,
+    voices: VOICES,
+    ambients: AMBIENTS,
+    triggers: TRIGGERS,
+    triggerIntensities: TRIGGER_INTENSITIES,
+    gainSteps: GAIN_STEPS,
+    durationTiers: DURATION_TIERS,
+    playbackModes: PLAYBACK_MODES,
+    sleepTimerOptions: SLEEP_TIMER_OPTIONS,
+  };
+  assert.equal(isPresetsResponse(extendedPresets), true);
+  assert.equal(
+    isPresetsResponse({
+      ...extendedPresets,
+      triggers: [TRIGGERS[0], TRIGGERS[0], TRIGGERS[2], TRIGGERS[3]],
+    }),
+    false,
+  );
+  assert.equal(
+    isPresetsResponse({
+      ...extendedPresets,
+      triggerIntensities: ["off", "invalid"],
+    }),
+    false,
+  );
 });

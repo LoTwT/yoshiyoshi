@@ -8,6 +8,8 @@ import {
   PRESETS,
   PRESET_MAP,
   SLEEP_TIMER_OPTIONS,
+  TRIGGERS,
+  TRIGGER_INTENSITIES,
   VOICES,
   VOICE_MAP,
   gainStepToLinear,
@@ -26,6 +28,8 @@ import {
   type PresetId,
   type PresetMeta,
   type SleepTimerMinutes,
+  type TriggerIntensity,
+  type TriggerMeta,
   type VoiceId,
   type VoiceMeta,
 } from "@yoshiyoshi/shared";
@@ -56,6 +60,8 @@ import {
   YoshiApiError,
   createApiClient,
   formatEpisodeStageLabel,
+  formatTriggerIntensityBadgeJa,
+  formatTriggerIntensityOptionJa,
   resolveExternalOpenUrl,
   resolveRuntimeApiBaseUrl,
 } from "./src/api";
@@ -212,6 +218,7 @@ function App(): JSX.Element {
   const availablePresets = signal<readonly PresetMeta[]>(PRESETS);
   const availableVoices = signal<readonly VoiceMeta[]>(VOICES);
   const availableAmbients = signal<readonly AmbientMeta[]>(AMBIENTS);
+  const availableTriggers = signal<readonly TriggerMeta[]>(TRIGGERS);
 
   // Library state
   const episodes = signal<readonly EpisodeSummary[]>([]);
@@ -247,6 +254,9 @@ function App(): JSX.Element {
   );
   const selectedGainStep = signal<GainStep>(
     DEFAULT_USER_PREFERENCES.defaultGainStep,
+  );
+  const selectedTriggerIntensity = signal<TriggerIntensity>(
+    DEFAULT_USER_PREFERENCES.defaultTriggerIntensity,
   );
   const customHint = signal("");
 
@@ -416,6 +426,9 @@ function App(): JSX.Element {
         availablePresets.set(remotePresets.presets);
         availableVoices.set(remotePresets.voices);
         availableAmbients.set(remotePresets.ambients);
+        if (remotePresets.triggers && remotePresets.triggers.length > 0) {
+          availableTriggers.set(remotePresets.triggers);
+        }
       });
     } catch {
       // Built-in `@yoshiyoshi/shared` presets remain authoritative fallback.
@@ -511,6 +524,7 @@ function App(): JSX.Element {
       selectedPlaybackMode.set(loaded.playbackMode);
       selectedAmbientId.set(loaded.defaultAmbient);
       selectedGainStep.set(loaded.defaultGainStep);
+      selectedTriggerIntensity.set(loaded.defaultTriggerIntensity);
       devToken.set(loaded.devToken);
       if (loaded.devToken.length > 0) {
         showDevTokenInput.set(true);
@@ -547,6 +561,9 @@ function App(): JSX.Element {
       playbackMode: selectedPlaybackMode(),
       ambient: selectedAmbientId(),
       gainStep: selectedGainStep(),
+      ...(selectedTriggerIntensity() !== "off"
+        ? { triggerIntensity: selectedTriggerIntensity() }
+        : {}),
       ...(customHint().trim().length > 0 ? { customHint: customHint() } : {}),
     }),
   );
@@ -615,6 +632,11 @@ function App(): JSX.Element {
   const selectCreateGainStep = (step: GainStep) => {
     selectedGainStep.set(step);
     void persistPreferencePatch({ defaultGainStep: step });
+  };
+
+  const selectTriggerIntensity = (intensity: TriggerIntensity) => {
+    selectedTriggerIntensity.set(intensity);
+    void persistPreferencePatch({ defaultTriggerIntensity: intensity });
   };
 
   const handleSubmitCreate = async () => {
@@ -1386,6 +1408,22 @@ function App(): JSX.Element {
                               <Text class="text-xs text-primary">厳選</Text>
                             </View>
                           </If>
+                          <If
+                            when={formatTriggerIntensityBadgeJa(
+                              ep().triggerIntensity,
+                            )}
+                          >
+                            {(triggerBadge) => (
+                              <View
+                                testID={`episode-trigger-badge-${ep().id}`}
+                                class="rounded-md border border-primary/30 bg-primary/10 px-2 py-0.5"
+                              >
+                                <Text class="text-xs text-primary">
+                                  {triggerBadge()}
+                                </Text>
+                              </View>
+                            )}
+                          </If>
                         </View>
                         <Text class="text-xs text-muted-foreground">
                           {`${presetMeta()?.titleJa ?? ep().presetId} · ${voiceMeta()?.labelJa ?? ep().voice}`}
@@ -1843,9 +1881,79 @@ function App(): JSX.Element {
               </View>
             </SectionCard>
 
-            {/* 5. Optional One-Sentence Situation Hint */}
+            {/* 5. Binaural Triggers Track Intensity & 4 Trigger Previews */}
             <SectionCard
-              title="5. ひとことシチュエーション補足（任意）"
+              testID="create-triggers-card"
+              title="5. トリガー音（バイノーラル効果音）"
+              subtitle="ささやきと同じ立体音場へ、やさしい ASMR トリガー音を織り込みます"
+            >
+              <View class="gap-3">
+                <View class="flex-row flex-wrap gap-2">
+                  <Each of={TRIGGER_INTENSITIES} key={(level) => level}>
+                    {(level) => {
+                      const isSelected = () =>
+                        selectedTriggerIntensity() === level();
+                      return (
+                        <View
+                          role="radio"
+                          testID={`trigger-intensity-${level()}`}
+                          accessibilityState={{ checked: isSelected() }}
+                          onPress={() => selectTriggerIntensity(level())}
+                          class={`flex-1 min-w-[96px] items-center rounded-xl border px-3 py-2.5 ${
+                            isSelected()
+                              ? "border-primary bg-primary"
+                              : "border-border bg-secondary"
+                          }`}
+                          activeStyle={{ opacity: 0.85 }}
+                        >
+                          <Text
+                            class={`text-xs font-semibold ${
+                              isSelected()
+                                ? "text-primary-foreground"
+                                : "text-secondary-foreground"
+                            }`}
+                          >
+                            {formatTriggerIntensityOptionJa(level())}
+                          </Text>
+                        </View>
+                      );
+                    }}
+                  </Each>
+                </View>
+
+                <View class="gap-1.5">
+                  <Text class="text-xs text-muted-foreground">
+                    収録トリガー音（シナリオに合わせて自動編成・各段最大2種）
+                  </Text>
+                  <View class="gap-1.5">
+                    <Each of={availableTriggers()} key={(trig) => trig.id}>
+                      {(trig) => (
+                        <View
+                          testID={`trigger-info-${trig().id}`}
+                          class="rounded-xl border border-border/70 bg-secondary/40 px-3 py-2 gap-0.5"
+                        >
+                          <View class="flex-row items-center justify-between gap-2">
+                            <Text class="text-xs font-medium text-foreground">
+                              {trig().labelJa}
+                            </Text>
+                            <Text class="text-xs text-muted-foreground">
+                              {trig().labelZh}
+                            </Text>
+                          </View>
+                          <Text class="text-xs text-muted-foreground">
+                            {trig().descriptionJa}
+                          </Text>
+                        </View>
+                      )}
+                    </Each>
+                  </View>
+                </View>
+              </View>
+            </SectionCard>
+
+            {/* 6. Optional One-Sentence Situation Hint */}
+            <SectionCard
+              title="6. ひとことシチュエーション補足（任意）"
               subtitle="今夜の気分や添えてほしい言葉を短く伝えられます"
               rightSlot={
                 <Text
@@ -2023,6 +2131,22 @@ function App(): JSX.Element {
                       <Text class="text-xl font-semibold text-foreground text-center">
                         {ep().title}
                       </Text>
+                      <If
+                        when={formatTriggerIntensityBadgeJa(
+                          ep().triggerIntensity,
+                        )}
+                      >
+                        {(triggerBadge) => (
+                          <View
+                            testID="player-trigger-badge"
+                            class="rounded-full border border-primary/30 bg-primary/10 px-3 py-1"
+                          >
+                            <Text class="text-xs font-medium text-primary">
+                              {`${triggerBadge()} · バイノーラル音場へ統合済`}
+                            </Text>
+                          </View>
+                        )}
+                      </If>
                       <Text
                         testID="player-lifecycle-label"
                         class="text-xs text-muted-foreground text-center"

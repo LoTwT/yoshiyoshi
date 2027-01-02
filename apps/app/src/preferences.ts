@@ -3,6 +3,7 @@ import {
   DEFAULT_GAIN_STEP,
   DEFAULT_PLAYBACK_MODE,
   DEFAULT_SLEEP_TIMER_MINUTES,
+  DEFAULT_TRIGGER_INTENSITY,
   PRESETS,
   isAmbientId,
   isDurationTier,
@@ -10,6 +11,7 @@ import {
   isPlaybackMode,
   isPresetId,
   isSleepTimerMinutes,
+  isTriggerIntensity,
   isVoiceId,
   type AmbientId,
   type DurationTier,
@@ -17,6 +19,7 @@ import {
   type PlaybackMode,
   type PresetId,
   type SleepTimerMinutes,
+  type TriggerIntensity,
   type VoiceId,
 } from "@yoshiyoshi/shared";
 import { Storage, type StorageModule } from "nsh";
@@ -41,6 +44,7 @@ export interface UserPreferences {
   readonly defaultDurationTier: DurationTier;
   readonly defaultAmbient: AmbientId;
   readonly defaultGainStep: GainStep;
+  readonly defaultTriggerIntensity: TriggerIntensity;
   readonly playbackMode: PlaybackMode;
   readonly sleepTimerMinutes: SleepTimerMinutes;
   readonly voiceVolumePercent: number;
@@ -64,6 +68,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   defaultDurationTier: DEFAULT_DURATION_TIER,
   defaultAmbient: INITIAL_PRESET.defaultAmbient,
   defaultGainStep: DEFAULT_GAIN_STEP,
+  defaultTriggerIntensity: DEFAULT_TRIGGER_INTENSITY,
   playbackMode: DEFAULT_PLAYBACK_MODE,
   sleepTimerMinutes: DEFAULT_SLEEP_TIMER_MINUTES,
   voiceVolumePercent: 100,
@@ -145,6 +150,11 @@ export function sanitizePreferences(raw: unknown): UserPreferences {
   const defaultGainStep = isGainStep(raw.defaultGainStep)
     ? raw.defaultGainStep
     : DEFAULT_USER_PREFERENCES.defaultGainStep;
+  const defaultTriggerIntensity = isTriggerIntensity(
+    raw.defaultTriggerIntensity,
+  )
+    ? raw.defaultTriggerIntensity
+    : DEFAULT_USER_PREFERENCES.defaultTriggerIntensity;
   const playbackMode = isPlaybackMode(raw.playbackMode)
     ? raw.playbackMode
     : DEFAULT_USER_PREFERENCES.playbackMode;
@@ -166,6 +176,7 @@ export function sanitizePreferences(raw: unknown): UserPreferences {
     defaultDurationTier,
     defaultAmbient,
     defaultGainStep,
+    defaultTriggerIntensity,
     playbackMode,
     sleepTimerMinutes,
     voiceVolumePercent,

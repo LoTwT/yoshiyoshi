@@ -26,6 +26,22 @@ export type AmbientTrackId = (typeof AMBIENT_TRACK_IDS)[number];
 export const AMBIENT_IDS = ["none", ...AMBIENT_TRACK_IDS] as const;
 export type AmbientId = (typeof AMBIENT_IDS)[number];
 
+export const TRIGGER_IDS = [
+  "soft_tapping",
+  "page_turn",
+  "brush_sweep",
+  "ear_fluff",
+] as const;
+export type TriggerId = (typeof TRIGGER_IDS)[number];
+
+export const TRIGGER_INTENSITIES = ["off", "subtle", "medium"] as const;
+export type TriggerIntensity = (typeof TRIGGER_INTENSITIES)[number];
+export const DEFAULT_TRIGGER_INTENSITY: TriggerIntensity = "off";
+
+export const MAX_TRIGGERS_PER_SEGMENT = 2 as const;
+export const MAX_TRIGGER_OFFSET_MS = 120_000 as const;
+export const TRIGGER_GAIN_DB_BOUNDS: readonly [number, number] = [-24, -4];
+
 export const GAIN_STEPS = [0, 20, 40, 60, 80] as const;
 export type GainStep = (typeof GAIN_STEPS)[number];
 export const DEFAULT_GAIN_STEP: GainStep = 40;
@@ -101,6 +117,14 @@ export interface AmbientMeta {
   readonly hasAudio: boolean;
   readonly targetLufsRange: readonly [number, number] | null;
   readonly loopDurationRangeSec: readonly [number, number] | null;
+}
+
+export interface TriggerMeta {
+  readonly id: TriggerId;
+  readonly labelJa: string;
+  readonly labelZh: string;
+  readonly descriptionJa: string;
+  readonly durationRangeSec: readonly [number, number];
 }
 
 export const PRESETS: readonly PresetMeta[] = [
@@ -232,6 +256,37 @@ export const AMBIENTS: readonly AmbientMeta[] = [
   },
 ];
 
+export const TRIGGERS: readonly TriggerMeta[] = [
+  {
+    id: "soft_tapping",
+    labelJa: "やさしいタッピング",
+    labelZh: "轻柔敲击",
+    descriptionJa: "指先でそっと刻む、やわらかな木質のタッピング音。",
+    durationRangeSec: [1.5, 4],
+  },
+  {
+    id: "page_turn",
+    labelJa: "ページめくり",
+    labelZh: "轻柔翻书",
+    descriptionJa: "静かな部屋で本をゆっくりめくる、穏やかな紙の音。",
+    durationRangeSec: [1.5, 4],
+  },
+  {
+    id: "brush_sweep",
+    labelJa: "ブラシのなで音",
+    labelZh: "轻柔刷毛",
+    descriptionJa: "耳元をふわりと撫でる、繊細なブラシの感触。",
+    durationRangeSec: [1.5, 4],
+  },
+  {
+    id: "ear_fluff",
+    labelJa: "ふわふわ耳かき",
+    labelZh: "蓬松轻抚",
+    descriptionJa: "やわらかな梵天で包まれるような、ふわふわの響き。",
+    durationRangeSec: [1.5, 4],
+  },
+];
+
 export function buildCatalogMap<
   K extends string,
   T extends { readonly id: K },
@@ -263,3 +318,6 @@ export const VOICE_MAP: Readonly<Record<VoiceId, VoiceMeta>> =
 
 export const AMBIENT_MAP: Readonly<Record<AmbientId, AmbientMeta>> =
   buildCatalogMap(AMBIENT_IDS, AMBIENTS, "ambient");
+
+export const TRIGGER_MAP: Readonly<Record<TriggerId, TriggerMeta>> =
+  buildCatalogMap(TRIGGER_IDS, TRIGGERS, "trigger");

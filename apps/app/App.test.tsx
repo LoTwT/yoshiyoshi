@@ -7,6 +7,8 @@ import {
   PLAYBACK_MODES,
   PRESETS,
   SLEEP_TIMER_OPTIONS,
+  TRIGGERS,
+  TRIGGER_INTENSITIES,
   VOICES,
   type AuthMeResponse,
   type EpisodeDetail,
@@ -36,6 +38,8 @@ const PRESETS_STUB: PresetsResponse = {
   presets: PRESETS,
   voices: VOICES,
   ambients: AMBIENTS,
+  triggers: TRIGGERS,
+  triggerIntensities: TRIGGER_INTENSITIES,
   gainSteps: GAIN_STEPS,
   durationTiers: DURATION_TIERS,
   playbackModes: PLAYBACK_MODES,
@@ -885,4 +889,84 @@ test("Storage recovers safely from corrupt JSON and persists lightweight prefere
       parsed.defaultGainStep === 80
     );
   });
+});
+
+test("Create selects triggerIntensity, persists <4 KiB Storage preference, submits triggerIntensity, and Library/Player display trigger badges", async () => {
+  const submittedBodies: Array<Record<string, unknown>> = [];
+
+  const episodesList: EpisodeSummary[] = [
+    makeEpisode({
+      id: "ep_trig_subtle",
+      title: "ほのかトリガーの夜",
+      triggerIntensity: "subtle",
+    }),
+    makeEpisode({
+      id: "ep_trig_off",
+      title: "声だけの静かな夜",
+      triggerIntensity: "off",
+    }),
+  ];
+
+  const app = await open("./App.tsx", {
+    width: 760,
+    height: 2000,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/episodes": {
+        status: 200,
+        body: { episodes: episodesList },
+      },
+      "POST http://127.0.0.1:8787/api/episodes": (req) => {
+        if (req.body) {
+          submittedBodies.push(JSON.parse(req.body) as Record<string, unknown>);
+        }
+        return {
+          status: 202,
+          body: makeEpisode({
+            id: "ep_trig_created",
+            title: "ふつうトリガー生成中",
+            triggerIntensity: "medium",
+            status: "ready",
+            durationActualSec: 90,
+          }),
+        };
+      },
+    }),
+  });
+
+  // 1) Library renders minimalist trigger badge only for episodes with triggers enabled
+  await app.waitFor("id:episode-card-ep_trig_subtle");
+  expect(app.shows("id:episode-trigger-badge-ep_trig_subtle")).toBe(true);
+  expect(app.texts()).toContain("トリガー: ほのか");
+  expect(app.shows("id:episode-trigger-badge-ep_trig_off")).toBe(false);
+
+  // 2) Player shows integrated binaural trigger badge for trigger-enabled episode
+  await app.press("id:episode-open-ep_trig_subtle");
+  expect(app.shows("id:view-player")).toBe(true);
+  expect(app.shows("id:player-trigger-badge")).toBe(true);
+  expect(
+    app.texts().some((line) => line.includes("トリガー: ほのか")),
+  ).toBe(true);
+
+  // 3) Workshop Create shows 4 trigger intros, selects "medium", persists <4 KiB Storage, and submits triggerIntensity
+  await app.press("id:nav-tab-create");
+  expect(app.shows("id:create-triggers-card")).toBe(true);
+  expect(app.texts()).toContain("やさしいタッピング");
+  expect(app.texts()).toContain("ページめくり");
+  expect(app.texts()).toContain("ブラシのなで音");
+  expect(app.texts()).toContain("ふわふわ耳かき");
+
+  await app.press("id:trigger-intensity-medium");
+  await app.waitUntil(() => {
+    const raw = app.storage()[PREFERENCES_STORAGE_KEY];
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { defaultTriggerIntensity?: string };
+    return parsed.defaultTriggerIntensity === "medium";
+  });
+  expect(
+    app.storage()[PREFERENCES_STORAGE_KEY]!.length,
+  ).toBeLessThan(4096);
+
+  await app.press("id:create-submit-btn");
+  await app.waitUntil(() => submittedBodies.length === 1);
+  expect(submittedBodies[0]?.triggerIntensity).toBe("medium");
 });

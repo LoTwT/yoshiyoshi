@@ -10,6 +10,8 @@ import {
   isMixUrlResponse,
   isPresetId,
   isPresetsResponse,
+  isTriggerCue,
+  isTriggerIntensity,
   isVoiceId,
   validateCreateEpisodeRequest,
   validatePatchEpisodeRequest,
@@ -27,6 +29,7 @@ import {
   type PatchEpisodeRequest,
   type PresetsResponse,
   type ScriptSegment,
+  type TriggerIntensity,
 } from "@yoshiyoshi/shared";
 import {
   BUILD_API_BASE_URL,
@@ -254,6 +257,13 @@ export function isScriptSegment(value: unknown): value is ScriptSegment {
   if (!isFiniteNumber(value.pauseAfterMs) || value.pauseAfterMs < 0) return false;
   if (!isFiniteNumber(value.panStart)) return false;
   if (!isFiniteNumber(value.panEnd)) return false;
+  if (
+    value.triggers !== undefined &&
+    (!Array.isArray(value.triggers) ||
+      !value.triggers.every((cue) => isTriggerCue(cue)))
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -268,6 +278,12 @@ export function parseEpisodeSummary(value: unknown): EpisodeSummary | null {
   if (
     value.durationActualSec !== null &&
     (!isFiniteNumber(value.durationActualSec) || value.durationActualSec < 0)
+  ) {
+    return null;
+  }
+  if (
+    value.triggerIntensity !== undefined &&
+    !isTriggerIntensity(value.triggerIntensity)
   ) {
     return null;
   }
@@ -291,6 +307,9 @@ export function parseEpisodeSummary(value: unknown): EpisodeSummary | null {
     voice: value.voice,
     durationTargetMin: value.durationTargetMin,
     durationActualSec: value.durationActualSec,
+    ...(value.triggerIntensity !== undefined
+      ? { triggerIntensity: value.triggerIntensity }
+      : {}),
     status,
     progressDone: value.progressDone,
     progressTotal: value.progressTotal,
@@ -800,5 +819,31 @@ export function formatEpisodeStageLabel(
       return "再生可能 (ready)";
     case "failed":
       return "生成失敗 (failed)";
+  }
+}
+
+export function formatTriggerIntensityOptionJa(
+  intensity: TriggerIntensity,
+): string {
+  switch (intensity) {
+    case "off":
+      return "なし (off)";
+    case "subtle":
+      return "ほのか (subtle)";
+    case "medium":
+      return "ふつう (medium)";
+  }
+}
+
+export function formatTriggerIntensityBadgeJa(
+  intensity: TriggerIntensity | undefined,
+): string | null {
+  switch (intensity) {
+    case "subtle":
+      return "トリガー: ほのか";
+    case "medium":
+      return "トリガー: ふつう";
+    default:
+      return null;
   }
 }
