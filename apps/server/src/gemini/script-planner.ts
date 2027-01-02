@@ -915,8 +915,9 @@ export class ScriptPlanner {
     callerSignal?: AbortSignal,
     apiKeyOverride?: string,
   ): Promise<string> {
-    const apiKey =
-      apiKeyOverride !== undefined ? apiKeyOverride : this.resolveApiKey();
+    const apiKey = (
+      apiKeyOverride !== undefined ? apiKeyOverride : this.resolveApiKey()
+    ).trim();
     const headers = buildGeminiAuthHeaders(apiKey);
     const url = `${this.baseUrl}/models/${GEMINI_FLASH_MODEL}:generateContent`;
 

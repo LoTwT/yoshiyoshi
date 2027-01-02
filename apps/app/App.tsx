@@ -279,15 +279,6 @@ function App(): JSX.Element {
   const byokFeedback = signal<string | null>(null);
   const byokError = signal<string | null>(null);
 
-  const clearInMemoryByokKey = (feedbackMsg: string | null = null) => {
-    batch(() => {
-      byokApiKey.set("");
-      byokKeyDraft.set("");
-      byokError.set(null);
-      byokFeedback.set(feedbackMsg);
-    });
-  };
-
   // Create (Japanese Bedtime Workshop) state
   const selectedPresetId = signal<PresetId>(
     DEFAULT_USER_PREFERENCES.defaultPreset,
@@ -316,6 +307,40 @@ function App(): JSX.Element {
   const createError = signal<string | null>(null);
   const activeGeneration = signal<EpisodeSummary | EpisodeDetail | null>(null);
   const pollingActive = signal(false);
+
+  // Monotonic create-session epoch & AbortController to prevent stale createEpisode responses
+  // from polluting state after BYOK clear, invite switch/clear, or unmount (F1).
+  let createSessionEpoch = 0;
+  let createAbortController: AbortController | null = null;
+
+  const abortInFlightCreate = () => {
+    createSessionEpoch += 1;
+    if (createAbortController !== null) {
+      try {
+        createAbortController.abort();
+      } catch {
+        // Ignore abort errors on already-settled controllers.
+      }
+      createAbortController = null;
+    }
+    submittingCreate.set(false);
+  };
+
+  const clearInMemoryByokKey = (
+    feedbackMsg: string | null = null,
+    options?: { readonly forceAbortCreate?: boolean },
+  ) => {
+    const hadActiveByokKey = byokApiKey().trim().length > 0;
+    if (hadActiveByokKey || options?.forceAbortCreate) {
+      abortInFlightCreate();
+    }
+    batch(() => {
+      byokApiKey.set("");
+      byokKeyDraft.set("");
+      byokError.set(null);
+      byokFeedback.set(feedbackMsg);
+    });
+  };
 
   // Voice Design Studio state
   const customVoices = signal<readonly CustomVoiceSummary[]>([]);
@@ -595,7 +620,7 @@ function App(): JSX.Element {
   };
 
   cleanup(() => {
-    clearInMemoryByokKey();
+    clearInMemoryByokKey(null, { forceAbortCreate: true });
     voicesAuthEpoch += 1;
     abortInFlightVoiceRequests();
     resetPlayerScriptState();
@@ -738,7 +763,9 @@ function App(): JSX.Element {
         devToken: tokenOverride ?? devToken(),
       });
       authMe.set(me);
-      if (!me.authenticated || me.byokEnabled !== true) {
+      if (!me.authenticated) {
+        clearInMemoryByokKey(null, { forceAbortCreate: true });
+      } else if (me.byokEnabled !== true) {
         clearInMemoryByokKey();
       }
     } catch {
@@ -1314,19 +1341,31 @@ function App(): JSX.Element {
     }
 
     stopPolling();
+    const myEpoch = createSessionEpoch;
+    const controller = new AbortController();
+    createAbortController = controller;
     submittingCreate.set(true);
     createError.set(null);
 
     try {
       const activeByok = byokApiKey().trim();
+      const committedToken = devToken();
       const created = await api.createEpisode(check.value, {
-        devToken: devToken(),
+        devToken: committedToken,
         ...(activeByok.length > 0 ? { byokApiKey: activeByok } : {}),
+        signal: controller.signal,
       });
+      if (
+        myEpoch !== createSessionEpoch ||
+        controller.signal.aborted ||
+        createAbortController !== controller
+      ) {
+        return;
+      }
       activeGeneration.set(created);
       upsertEpisodeInLibrary(created);
       serverBadge.set("online");
-      void refreshAuthMeQuietly();
+      void refreshAuthMeQuietly(committedToken);
 
       if (!isTerminalEpisodeStatus(created.status)) {
         startPollingEpisode(created.id);
@@ -1338,11 +1377,23 @@ function App(): JSX.Element {
         );
       }
     } catch (err) {
+      if (
+        myEpoch !== createSessionEpoch ||
+        controller.signal.aborted ||
+        createAbortController !== controller
+      ) {
+        return;
+      }
       createError.set(
         formatApiError(err, "エピソード作成リクエストに失敗しました。"),
       );
     } finally {
-      submittingCreate.set(false);
+      if (createAbortController === controller) {
+        createAbortController = null;
+        if (myEpoch === createSessionEpoch) {
+          submittingCreate.set(false);
+        }
+      }
     }
   };
 
@@ -1705,7 +1756,7 @@ function App(): JSX.Element {
 
     try {
       if (trimmed !== prevCommittedToken) {
-        clearInMemoryByokKey();
+        clearInMemoryByokKey(null, { forceAbortCreate: true });
       }
       clearPrivateCustomVoicesState();
       resetPlayerScriptState();
@@ -1719,7 +1770,9 @@ function App(): JSX.Element {
       }
       const me = await api.getMe({ devToken: trimmed });
       authMe.set(me);
-      if (!me.authenticated || me.byokEnabled !== true) {
+      if (!me.authenticated) {
+        clearInMemoryByokKey(null, { forceAbortCreate: true });
+      } else if (me.byokEnabled !== true) {
         clearInMemoryByokKey();
       }
       serverBadge.set("online");
@@ -1756,7 +1809,7 @@ function App(): JSX.Element {
         err instanceof YoshiApiError &&
         (err.status === 401 || err.status === 403)
       ) {
-        clearInMemoryByokKey();
+        clearInMemoryByokKey(null, { forceAbortCreate: true });
         authMe.set(null);
         episodes.update((list) =>
           list.filter((ep) => ep.visibility !== "private"),
@@ -1781,7 +1834,7 @@ function App(): JSX.Element {
     settingsFeedback.set(null);
 
     try {
-      clearInMemoryByokKey();
+      clearInMemoryByokKey(null, { forceAbortCreate: true });
       clearPrivateCustomVoicesState();
       resetPlayerScriptState();
       settingsTokenDraft.set("");
@@ -1823,9 +1876,9 @@ function App(): JSX.Element {
       byokError.set("このサーバーでは BYOK モードが無効です。");
       return;
     }
-    if (me.authMode === "invite" && !me.authenticated) {
+    if (!me.authenticated) {
       byokError.set(
-        "BYOK を利用するには、先に招待コードを検証・保存してください。",
+        "BYOK を利用するには、先に認証トークン（招待コード／開発トークン）を検証・保存してください。",
       );
       return;
     }
@@ -1847,7 +1900,9 @@ function App(): JSX.Element {
   };
 
   const handleClearByokKey = () => {
-    clearInMemoryByokKey("メモリ内の API キーをクリアしました。");
+    clearInMemoryByokKey("メモリ内の API キーをクリアしました。", {
+      forceAbortCreate: true,
+    });
   };
 
   const handleRefreshMe = async () => {
@@ -1857,7 +1912,9 @@ function App(): JSX.Element {
     try {
       const me = await api.getMe({ devToken: devToken() });
       authMe.set(me);
-      if (!me.authenticated || me.byokEnabled !== true) {
+      if (!me.authenticated) {
+        clearInMemoryByokKey(null, { forceAbortCreate: true });
+      } else if (me.byokEnabled !== true) {
         clearInMemoryByokKey();
       }
       serverBadge.set("online");
@@ -3145,7 +3202,7 @@ function App(): JSX.Element {
                       settingsTokenDraft.set(e.value);
                       void persistPreferencePatch({ devToken: e.value });
                       if (nextTrimmed !== prevTrimmed) {
-                        clearInMemoryByokKey();
+                        clearInMemoryByokKey(null, { forceAbortCreate: true });
                         libraryNeedsAuthRefresh = true;
                         clearPrivateCustomVoicesState();
                         resetPlayerScriptState();
@@ -4853,10 +4910,7 @@ function App(): JSX.Element {
                 subtitle="サーバーの日次利用枠を消費せず、このセッション限定で生成・再生成を行えます"
               >
                 <If
-                  when={
-                    authMe()?.authMode === "invite" &&
-                    authMe()?.authenticated !== true
-                  }
+                  when={authMe()?.authenticated !== true}
                   else={
                     <View class="gap-3">
                       <View class="flex-row items-center justify-between gap-2">
@@ -4954,7 +5008,7 @@ function App(): JSX.Element {
                     class="rounded-xl border border-border bg-secondary/50 px-3.5 py-2.5"
                   >
                     <Text class="text-xs text-muted-foreground">
-                      ご自身の API キーを利用するには、先に上のカードで招待コードを認証してください（匿名での BYOK 利用はできません）。
+                      ご自身の API キーを利用するには、先に上のカードで認証トークン（招待コード／開発トークン）を認証してください（匿名での BYOK 利用はできません）。
                     </Text>
                   </View>
                 </If>

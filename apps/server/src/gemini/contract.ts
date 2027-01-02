@@ -276,11 +276,17 @@ export function redactPotentialApiKeys(
   input: string,
   explicitSecret?: string,
 ): string {
-  let sanitized = input.replace(API_KEY_PATTERN, "[REDACTED_API_KEY]");
+  let sanitized = input;
   if (explicitSecret && explicitSecret.length > 0) {
-    sanitized = sanitized.split(explicitSecret).join("[REDACTED_API_KEY]");
+    const trimmedSecret = explicitSecret.trim();
+    if (explicitSecret !== trimmedSecret) {
+      sanitized = sanitized.split(explicitSecret).join("[REDACTED_API_KEY]");
+    }
+    if (trimmedSecret.length > 0) {
+      sanitized = sanitized.split(trimmedSecret).join("[REDACTED_API_KEY]");
+    }
   }
-  return sanitized;
+  return sanitized.replace(API_KEY_PATTERN, "[REDACTED_API_KEY]");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -2717,3 +2717,127 @@ test("PR9 BYOK: hides card when byokEnabled=false; shows auth-required/disclosur
     true,
   );
 });
+
+test("PR9 F1 & F2: unauthenticated dev mode requires auth for BYOK card, and clearing BYOK key or switching invite aborts in-flight createEpisode without stale state contamination", async () => {
+  const byokSecret = "AIzaSyF1AbortTestByokKey1234567890";
+
+  // F2: authMode="dev" with authenticated=false (e.g. YOSHI_DEV_TOKEN enabled on loopback)
+  // MUST show settings-byok-auth-required and hide settings-byok-input!
+  const devUnauthApp = await open("./App.tsx", {
+    width: 430,
+    height: 1200,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/episodes": {
+        status: 200,
+        body: { episodes: [] },
+      },
+      "GET http://127.0.0.1:8787/api/me": {
+        status: 200,
+        body: {
+          authenticated: false,
+          authMode: "dev",
+          role: "visitor",
+          ownerId: null,
+          label: null,
+          quota: null,
+          byokEnabled: true,
+          privateEpisodeCount: 0,
+          maxPrivateEpisodesPerUser: 20,
+        } satisfies AuthMeResponse,
+      },
+    }),
+  });
+  await devUnauthApp.press("id:nav-tab-settings");
+  await devUnauthApp.waitFor("id:settings-byok-card");
+  expect(devUnauthApp.shows("id:settings-byok-auth-required")).toBe(true);
+  expect(devUnauthApp.shows("id:settings-byok-input")).toBe(false);
+
+  // F1: In-flight BYOK createEpisode is aborted and ignored if user clears BYOK key before response arrives
+  let resolveStaleCreate: ((res: StubResponse) => void) | null = null;
+  let staleCreatePolled = false;
+
+  const app = await open("./App.tsx", {
+    width: 430,
+    height: 1400,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/me": {
+        status: 200,
+        body: {
+          ...DEV_ME_STUB,
+          byokEnabled: true,
+          privateEpisodeCount: 0,
+          maxPrivateEpisodesPerUser: 20,
+        } satisfies AuthMeResponse,
+      },
+      "GET http://127.0.0.1:8787/api/episodes": {
+        status: 200,
+        body: { episodes: [] },
+      },
+      "POST http://127.0.0.1:8787/api/episodes": () =>
+        new Promise<StubResponse>((resolve) => {
+          resolveStaleCreate = resolve;
+        }),
+      "GET http://127.0.0.1:8787/api/episodes/ep_stale_byok_f1": () => {
+        staleCreatePolled = true;
+        return {
+          status: 200,
+          body: makeEpisode({
+            id: "ep_stale_byok_f1",
+            title: "汚染してはいけない古い応答",
+            status: "ready",
+          }),
+        };
+      },
+    }),
+  });
+
+  // Apply BYOK key in Settings
+  await app.press("id:nav-tab-settings");
+  await app.waitFor("id:settings-byok-input");
+  await app.type("id:settings-byok-input", byokSecret);
+  await app.press("id:settings-byok-apply-btn");
+  await app.waitUntil(() =>
+    app.texts().some((line) => line.includes("設定済み（メモリのみ）")),
+  );
+
+  // Trigger createEpisode in Workshop -> stays in flight
+  await app.press("id:nav-tab-create");
+  await app.waitFor("id:create-byok-badge");
+  await app.press("id:create-submit-btn");
+  await app.waitUntil(() => resolveStaleCreate !== null);
+  expect(app.enabled("id:create-submit-btn")).toBe(false);
+
+  // Clear BYOK key while createEpisode is still in flight
+  await app.press("id:nav-tab-settings");
+  await app.waitFor("id:settings-byok-clear-btn");
+  await app.press("id:settings-byok-clear-btn");
+  await app.waitUntil(() =>
+    app.texts().some((line) => line.includes("未設定（サーバー管理枠を使用）")),
+  );
+
+  // Late response from the aborted BYOK create arrives -> MUST NOT contaminate activeGeneration, library, or polling!
+  resolveStaleCreate!({
+    status: 202,
+    body: makeEpisode({
+      id: "ep_stale_byok_f1",
+      title: "汚染してはいけない古い応答",
+      status: "queued",
+      audioUrl: null,
+      durationActualSec: null,
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 80));
+
+  await app.press("id:nav-tab-create");
+  await app.waitFor("id:view-create");
+  expect(app.shows("id:generation-progress-card")).toBe(false);
+  expect(app.enabled("id:create-submit-btn")).toBe(true);
+  expect(app.texts().some((line) => line.includes("汚染してはいけない古い応答"))).toBe(
+    false,
+  );
+
+  await app.press("id:nav-tab-library");
+  await app.waitFor("id:view-library");
+  expect(app.shows("id:episode-card-ep_stale_byok_f1")).toBe(false);
+  expect(staleCreatePolled).toBe(false);
+});

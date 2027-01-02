@@ -151,13 +151,15 @@ export type VerifyByokSegmentRegenerationResult =
   | { readonly ok: true }
   | {
       readonly ok: false;
-      readonly status: 401 | 403 | 404 | 409;
+      readonly status: 401 | 403 | 404 | 409 | 429;
       readonly code:
         | "INVITE_TOKEN_REVOKED"
         | "EPISODE_NOT_FOUND"
         | "CURATED_EPISODE_IMMUTABLE"
         | "FORBIDDEN"
-        | "EPISODE_NOT_READY";
+        | "EPISODE_NOT_READY"
+        | "BYOK_USER_CONCURRENCY_LIMIT"
+        | "BYOK_CONCURRENCY_LIMIT";
       readonly message: string;
     };
 
@@ -230,6 +232,9 @@ export interface CreateByokEpisodeInput {
   readonly maxPrivateEpisodesPerUser?: number;
   readonly byokUserConcurrencyLimit?: number;
   readonly byokConcurrencyLimit?: number;
+  /** In-flight in-process BYOK operations (e.g. segment regenerations) counted alongside active DB BYOK episodes. */
+  readonly extraUserByokActive?: number;
+  readonly extraGlobalByokActive?: number;
   readonly now?: Date;
   readonly episode: {
     readonly id?: string;
@@ -1058,7 +1063,18 @@ export class EpisodeRepository {
     readonly episodeId: string;
     readonly ownerId: string;
     readonly inviteTokenId?: string | null;
+    readonly byokUserConcurrencyLimit?: number;
+    readonly byokConcurrencyLimit?: number;
+    readonly extraUserByokActive?: number;
+    readonly extraGlobalByokActive?: number;
   }): VerifyByokSegmentRegenerationResult {
+    const byokUserConcurrencyLimit =
+      input.byokUserConcurrencyLimit ?? DEFAULT_USER_CONCURRENCY_LIMIT;
+    const byokConcurrencyLimit =
+      input.byokConcurrencyLimit ?? DEFAULT_BYOK_CONCURRENCY;
+    const extraUserByokActive = Math.max(0, input.extraUserByokActive ?? 0);
+    const extraGlobalByokActive = Math.max(0, input.extraGlobalByokActive ?? 0);
+
     return this.runImmediateTransaction(() => {
       if (input.inviteTokenId) {
         const invRow = this.db
@@ -1107,6 +1123,60 @@ export class EpisodeRepository {
           message: `Episode is not ready for segment regeneration (status=${existing.status})`,
         } as const;
       }
+
+      const userByokActiveRow = this.db
+        .prepare(
+          `
+          SELECT COUNT(*) AS cnt
+          FROM episodes e
+          WHERE e.owner_id = ?
+            AND e.status NOT IN ('ready', 'failed')
+            AND NOT EXISTS (
+              SELECT 1
+              FROM usage_ledger u
+              WHERE u.episode_id = e.id
+            )
+        `,
+        )
+        .get(input.ownerId) as { readonly cnt?: number } | undefined;
+      if (
+        Number(userByokActiveRow?.cnt ?? 0) + extraUserByokActive >=
+        byokUserConcurrencyLimit
+      ) {
+        return {
+          ok: false,
+          status: 429,
+          code: "BYOK_USER_CONCURRENCY_LIMIT",
+          message: `You already have an active BYOK task in progress (per-user BYOK concurrency limit: ${byokUserConcurrencyLimit})`,
+        } as const;
+      }
+
+      const globalByokActiveRow = this.db
+        .prepare(
+          `
+          SELECT COUNT(*) AS cnt
+          FROM episodes e
+          WHERE e.status NOT IN ('ready', 'failed')
+            AND NOT EXISTS (
+              SELECT 1
+              FROM usage_ledger u
+              WHERE u.episode_id = e.id
+            )
+        `,
+        )
+        .get() as { readonly cnt?: number } | undefined;
+      if (
+        Number(globalByokActiveRow?.cnt ?? 0) + extraGlobalByokActive >=
+        byokConcurrencyLimit
+      ) {
+        return {
+          ok: false,
+          status: 429,
+          code: "BYOK_CONCURRENCY_LIMIT",
+          message: `BYOK generation pool is busy (concurrency limit: ${byokConcurrencyLimit})`,
+        } as const;
+      }
+
       return { ok: true } as const;
     });
   }
@@ -1489,6 +1559,8 @@ export class EpisodeRepository {
       input.byokUserConcurrencyLimit ?? DEFAULT_USER_CONCURRENCY_LIMIT;
     const byokConcurrencyLimit =
       input.byokConcurrencyLimit ?? DEFAULT_BYOK_CONCURRENCY;
+    const extraUserByokActive = Math.max(0, input.extraUserByokActive ?? 0);
+    const extraGlobalByokActive = Math.max(0, input.extraGlobalByokActive ?? 0);
 
     return this.runImmediateTransaction(() => {
       if (input.inviteTokenId) {
@@ -1530,12 +1602,15 @@ export class EpisodeRepository {
         `,
         )
         .get(input.ownerId) as { readonly cnt?: number } | undefined;
-      if (Number(userByokActiveRow?.cnt ?? 0) >= byokUserConcurrencyLimit) {
+      if (
+        Number(userByokActiveRow?.cnt ?? 0) + extraUserByokActive >=
+        byokUserConcurrencyLimit
+      ) {
         return {
           ok: false,
           status: 429,
           code: "BYOK_USER_CONCURRENCY_LIMIT",
-          message: `You already have a BYOK episode generating (per-user BYOK concurrency limit: ${byokUserConcurrencyLimit})`,
+          message: `You already have a BYOK task in progress (per-user BYOK concurrency limit: ${byokUserConcurrencyLimit})`,
         } as const;
       }
 
@@ -1553,7 +1628,10 @@ export class EpisodeRepository {
         `,
         )
         .get() as { readonly cnt?: number } | undefined;
-      if (Number(globalByokActiveRow?.cnt ?? 0) >= byokConcurrencyLimit) {
+      if (
+        Number(globalByokActiveRow?.cnt ?? 0) + extraGlobalByokActive >=
+        byokConcurrencyLimit
+      ) {
         return {
           ok: false,
           status: 429,

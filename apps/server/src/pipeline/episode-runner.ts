@@ -301,9 +301,13 @@ export class EpisodeRunner {
 
     try {
       releaseSemaphore = await poolSemaphore.acquire(jobController.signal);
-      const transientByokKey = isByok
+      let transientByokKey: string | undefined = isByok
         ? this.byokKeys.get(record.id)
         : undefined;
+      if (isByok) {
+        // Drop Map entry immediately once popped for execution so key is not retained in instance state.
+        this.byokKeys.delete(record.id);
+      }
 
       if (jobController.signal.aborted || this.shuttingDown) {
         throw jobController.signal.reason ?? new Error("Episode aborted");
@@ -372,6 +376,8 @@ export class EpisodeRunner {
       }
 
       // Stage 3: mastering (Streaming binaural DSP -> Stereo WAV -> 2-pass linear loudnorm 96k CBR MP3)
+      // Drop local BYOK key reference before FFmpeg mastering and upload stages.
+      transientByokKey = undefined;
       this.repository.markMastering(record.id);
 
       const binauralWavPath = path.join(jobTempDir, "binaural-stereo.wav");

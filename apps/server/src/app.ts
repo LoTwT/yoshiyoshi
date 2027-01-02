@@ -916,6 +916,28 @@ export function createServerRuntime(
     deleteRequested: boolean;
   }
   const activeRegenerations = new Map<string, ActiveRegenerationEntry>();
+  const activeByokRegensByOwner = new Map<string, number>();
+  let activeByokRegensTotal = 0;
+
+  const acquireByokRegenAccounting = (ownerId: string): (() => void) => {
+    activeByokRegensByOwner.set(
+      ownerId,
+      (activeByokRegensByOwner.get(ownerId) ?? 0) + 1,
+    );
+    activeByokRegensTotal += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      activeByokRegensTotal = Math.max(0, activeByokRegensTotal - 1);
+      const current = activeByokRegensByOwner.get(ownerId) ?? 0;
+      if (current <= 1) {
+        activeByokRegensByOwner.delete(ownerId);
+      } else {
+        activeByokRegensByOwner.set(ownerId, current - 1);
+      }
+    };
+  };
 
   let closed = false;
   let activeCleanupPromise: Promise<CleanupExpiredEpisodesResult> | null = null;
@@ -1317,19 +1339,12 @@ export function createServerRuntime(
     return c.json(body, 200);
   });
 
-  const readNonEmptyByokHeader = (c: Context): string | null => {
-    const raw = c.req.header(BYOK_API_KEY_HEADER);
-    if (raw === undefined || raw.trim().length === 0) {
-      return null;
-    }
-    return raw;
-  };
-
   /**
-   * Enforces strict authenticated BYOK guard when `X-Gemini-Api-Key` is non-empty:
-   * 1. `allowByok !== true` -> `403 BYOK_DISABLED` (never silently falls back to hosted billing);
+   * Enforces strict authenticated BYOK guard whenever `X-Gemini-Api-Key` header is explicitly present
+   * (including empty or whitespace-only values — never silently falls back to hosted billing):
+   * 1. `allowByok !== true` -> `403 BYOK_DISABLED`;
    * 2. Unauthenticated caller -> `401 BYOK_AUTH_REQUIRED` (zero anonymous BYOK; preserves 429 rate-limit);
-   * 3. Malformed key (not 16..256 visible ASCII chars) -> `400 INVALID_BYOK_KEY` (zero raw key echo).
+   * 3. Malformed / empty key (not 16..256 visible ASCII chars) -> `400 INVALID_BYOK_KEY` (zero raw key echo).
    */
   const resolveAuthAndOptionalByok = (
     c: Context,
@@ -1344,9 +1359,10 @@ export function createServerRuntime(
         readonly byokApiKey: string | null;
       }
     | { readonly ok: false; readonly response: Response } => {
-    const rawByokHeader = readNonEmptyByokHeader(c);
+    const rawByokHeader = c.req.header(BYOK_API_KEY_HEADER);
+    const hasExplicitByokHeader = rawByokHeader !== undefined;
 
-    if (rawByokHeader !== null && !effectiveAllowByok) {
+    if (hasExplicitByokHeader && !effectiveAllowByok) {
       return {
         ok: false,
         response: jsonError(
@@ -1360,7 +1376,7 @@ export function createServerRuntime(
 
     const authOutcome = resolveCallerAuth(c);
     if (!authOutcome.ok) {
-      if (rawByokHeader !== null && authOutcome.response.status === 401) {
+      if (hasExplicitByokHeader && authOutcome.response.status === 401) {
         c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
         return {
           ok: false,
@@ -1378,7 +1394,7 @@ export function createServerRuntime(
     const { identity } = authOutcome;
     if (!identity.authenticated || identity.ownerId === null) {
       c.header("WWW-Authenticate", 'Bearer realm="yoshiyoshi"');
-      if (rawByokHeader !== null) {
+      if (hasExplicitByokHeader) {
         return {
           ok: false,
           response: jsonError(
@@ -1396,7 +1412,7 @@ export function createServerRuntime(
     }
 
     let byokApiKey: string | null = null;
-    if (rawByokHeader !== null) {
+    if (hasExplicitByokHeader) {
       const keyCheck = validateByokApiKey(rawByokHeader);
       if (!keyCheck.ok) {
         return {
@@ -1924,6 +1940,8 @@ export function createServerRuntime(
         maxPrivateEpisodesPerUser: effectiveMaxPrivateEpisodesPerUser,
         byokUserConcurrencyLimit: effectiveByokUserConcurrencyLimit,
         byokConcurrencyLimit: effectiveByokConcurrency,
+        extraUserByokActive: activeByokRegensByOwner.get(identity.ownerId) ?? 0,
+        extraGlobalByokActive: activeByokRegensTotal,
         now: nowDate,
         episode: validated.value,
       });
@@ -2239,6 +2257,7 @@ export function createServerRuntime(
     let ledgerId: string | null = null;
     let ledgerCommitted = false;
     let releaseByokSlot: (() => void) | null = null;
+    let releaseByokRegenAccounting: (() => void) | null = null;
 
     const rollbackUncommittedWrites = async (): Promise<void> => {
       if (ledgerCommitted) {
@@ -2292,6 +2311,11 @@ export function createServerRuntime(
           episodeId: record.id,
           ownerId: identity.ownerId,
           inviteTokenId: identity.inviteTokenId,
+          byokUserConcurrencyLimit: effectiveByokUserConcurrencyLimit,
+          byokConcurrencyLimit: effectiveByokConcurrency,
+          extraUserByokActive:
+            activeByokRegensByOwner.get(identity.ownerId) ?? 0,
+          extraGlobalByokActive: activeByokRegensTotal,
         });
         if (!accessCheck.ok) {
           if (accessCheck.status === 401) {
@@ -2305,6 +2329,10 @@ export function createServerRuntime(
             activeByokKey,
           );
         }
+        // Reserve in-process BYOK accounting synchronously right after BEGIN IMMEDIATE verification.
+        releaseByokRegenAccounting = acquireByokRegenAccounting(
+          identity.ownerId,
+        );
         releaseByokSlot = await runner.acquireByokSlot(regenController.signal);
       } else {
         const nowDate = new Date(nowFn());
@@ -2677,7 +2705,12 @@ export function createServerRuntime(
       );
     } finally {
       activeByokKey = null;
-      releaseByokSlot?.();
+      const slotRelease = releaseByokSlot;
+      releaseByokSlot = null;
+      slotRelease?.();
+      const accountingRelease = releaseByokRegenAccounting;
+      releaseByokRegenAccounting = null;
+      accountingRelease?.();
       if (ledgerId !== null && !ledgerCommitted) {
         repository.refundUsageLedgerById(ledgerId);
       }

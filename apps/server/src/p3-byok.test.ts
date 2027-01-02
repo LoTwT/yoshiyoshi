@@ -23,6 +23,7 @@ import {
   ProactiveTokenBucket,
   ScriptPlanner,
   buildCanonicalWavBuffer,
+  redactPotentialApiKeys,
   type PlannedEpisodeScript,
   type SynthesizeSegmentResult,
 } from "./gemini/index.ts";
@@ -1524,6 +1525,603 @@ test("7) Authenticated BYOK single-segment regeneration skips 1-min usage_ledger
     assertDatabaseHasNoSecret(dbPath, [byokRegenKey, byokRegenErrorKey]);
   } finally {
     regenReleaseGate.resolve();
+    await runtime.close();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R1) Explicit empty or whitespace-only X-Gemini-Api-Key header never falls back to hosted billing across /api/episodes, /regenerate, and /api/voices", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "yoshi-byok-r1-"));
+  let plannerCalled = false;
+  let ttsCalled = false;
+  let voiceCalled = false;
+
+  const makeRuntime = (allowByok: boolean, subDir: string) =>
+    createServerRuntime({
+      dataDir: path.join(tmpDir, subDir),
+      env: {
+        YOSHI_HOST: "127.0.0.1",
+        YOSHI_AUTH_MODE: "invite",
+        YOSHI_SIGNING_SECRET: TEST_SIGNING_SECRET,
+        YOSHI_ALLOW_BYOK: allowByok ? "true" : "false",
+        GEMINI_API_KEY: "hosted-key-must-never-be-billed-on-blank-byok",
+      },
+      scriptPlanner: {
+        plan: async () => {
+          plannerCalled = true;
+          return createFastPlan();
+        },
+      },
+      ttsClient: {
+        synthesizeSegment: async () => {
+          ttsCalled = true;
+          return makeFakeSynthesizedSegment();
+        },
+      },
+      voiceDesignClient: {
+        createVoice: async () => {
+          voiceCalled = true;
+          throw new Error("should not be called");
+        },
+        deleteVoice: async () => ({ deleted: true, alreadyGone: false }),
+      },
+      ffmpegMaster: createFakeMaster(),
+      ttlCleanupIntervalMs: null,
+    });
+
+  const rtDisabled = makeRuntime(false, "disabled");
+  const rtEnabled = makeRuntime(true, "enabled");
+
+  try {
+    const invDisabled = rtDisabled.repository.createInviteToken({
+      label: "R1Disabled",
+    });
+    const invEnabled = rtEnabled.repository.createInviteToken({
+      label: "R1Enabled",
+    });
+
+    // Seed one ready episode in each runtime (with cached segment WAV) for regenerate checks
+    const seedReadyEpisode = async (
+      rt: ReturnType<typeof makeRuntime>,
+      ownerId: string,
+      epId: string,
+    ) => {
+      const rec = rt.repository.createEpisode({
+        id: epId,
+        ownerId,
+        presetId: "yoshiyoshi_comfort",
+        voice: "Achernar",
+        durationTargetMin: 1,
+      });
+      rt.repository.markSynthesizing({
+        id: rec.id,
+        title: "R1 Ready",
+        segments: [
+          {
+            index: 0,
+            text: "こんばんは。",
+            pauseAfterMs: 600,
+            panStart: 0,
+            panEnd: 0,
+          },
+        ],
+      });
+      await rt.segmentStore.writeSegmentWav(rec.id, 0, createToneWavBuffer());
+      const audioKey = rt.audioStore.audioKeyForEpisode(rec.id);
+      await rt.audioStore.ensureReady();
+      await writeFile(rt.audioStore.resolveFilePath(audioKey), Buffer.from("ID3_DUMMY"));
+      rt.repository.markReady({ id: rec.id, audioKey, durationActualSec: 2.0 });
+    };
+
+    await seedReadyEpisode(rtDisabled, invDisabled.token.id, "ep_r1_dis");
+    await seedReadyEpisode(rtEnabled, invEnabled.token.id, "ep_r1_en");
+
+    const blankValues = ["", "   ", "\t  "];
+
+    for (const blankHeader of blankValues) {
+      // A) allowByok=false -> 403 BYOK_DISABLED on all 3 routes
+      for (const reqSpec of [
+        {
+          path: "/api/episodes",
+          body: { presetId: "yoshiyoshi_comfort", voice: "Achernar", durationTargetMin: 1 },
+        },
+        {
+          path: "/api/episodes/ep_r1_dis/segments/0/regenerate",
+          body: { text: "おやすみなさい。" },
+        },
+        {
+          path: "/api/voices",
+          body: { displayName: "テスト声", prompt: "やさしいささやき" },
+        },
+      ]) {
+        const res = await rtDisabled.app.request(reqSpec.path, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${invDisabled.plaintextCode}`,
+            "content-type": "application/json",
+            [BYOK_API_KEY_HEADER]: blankHeader,
+          },
+          body: JSON.stringify(reqSpec.body),
+        });
+        assert.equal(res.status, 403);
+        const json = (await res.json()) as { error: { code: string } };
+        assert.equal(json.error.code, "BYOK_DISABLED");
+      }
+
+      // B) allowByok=true + unauthenticated -> 401 BYOK_AUTH_REQUIRED on all 3 routes
+      for (const reqSpec of [
+        {
+          path: "/api/episodes",
+          body: { presetId: "yoshiyoshi_comfort", voice: "Achernar", durationTargetMin: 1 },
+        },
+        {
+          path: "/api/episodes/ep_r1_en/segments/0/regenerate",
+          body: { text: "おやすみなさい。" },
+        },
+        {
+          path: "/api/voices",
+          body: { displayName: "テスト声", prompt: "やさしいささやき" },
+        },
+      ]) {
+        const res = await rtEnabled.app.request(reqSpec.path, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [BYOK_API_KEY_HEADER]: blankHeader,
+          },
+          body: JSON.stringify(reqSpec.body),
+        });
+        assert.equal(res.status, 401);
+        const json = (await res.json()) as { error: { code: string } };
+        assert.equal(json.error.code, "BYOK_AUTH_REQUIRED");
+      }
+
+      // C) allowByok=true + authenticated -> 400 INVALID_BYOK_KEY on all 3 routes (never falls back to hosted)
+      for (const reqSpec of [
+        {
+          path: "/api/episodes",
+          body: { presetId: "yoshiyoshi_comfort", voice: "Achernar", durationTargetMin: 1 },
+        },
+        {
+          path: "/api/episodes/ep_r1_en/segments/0/regenerate",
+          body: { text: "おやすみなさい。" },
+        },
+        {
+          path: "/api/voices",
+          body: { displayName: "テスト声", prompt: "やさしいささやき" },
+        },
+      ]) {
+        const res = await rtEnabled.app.request(reqSpec.path, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${invEnabled.plaintextCode}`,
+            "content-type": "application/json",
+            [BYOK_API_KEY_HEADER]: blankHeader,
+          },
+          body: JSON.stringify(reqSpec.body),
+        });
+        assert.equal(res.status, 400);
+        const json = (await res.json()) as { error: { code: string } };
+        assert.equal(json.error.code, "INVALID_BYOK_KEY");
+      }
+    }
+
+    assert.equal(plannerCalled, false);
+    assert.equal(ttsCalled, false);
+    assert.equal(voiceCalled, false);
+  } finally {
+    await rtDisabled.close();
+    await rtEnabled.close();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R2) Unified BYOK per-user & global concurrency limits enforce 429 across regenerate+regenerate, create+regenerate, and release idempotently on completion/abort/DELETE", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "yoshi-byok-r2-"));
+
+  const planHoldGate = createDeferred<void>();
+  const planStartedGate = createDeferred<void>();
+  let holdNextPlan = false;
+
+  const ttsGates = new Map<string, ReturnType<typeof createDeferred<void>>>();
+  const ttsStarted = new Map<string, ReturnType<typeof createDeferred<void>>>();
+
+  const runtime = createServerRuntime({
+    dataDir: tmpDir,
+    env: {
+      YOSHI_HOST: "127.0.0.1",
+      YOSHI_AUTH_MODE: "invite",
+      YOSHI_SIGNING_SECRET: TEST_SIGNING_SECRET,
+      YOSHI_ALLOW_BYOK: "true",
+      YOSHI_BYOK_CONCURRENCY: "2",
+      YOSHI_DAILY_GLOBAL_MINUTES: "60",
+    },
+    scriptPlanner: {
+      plan: async (input) => {
+        if (holdNextPlan && input.apiKey) {
+          holdNextPlan = false;
+          planStartedGate.resolve();
+          await planHoldGate.promise;
+        }
+        return createFastPlan();
+      },
+    },
+    ttsClient: {
+      synthesizeSegment: async (input) => {
+        const started = ttsStarted.get(input.episodeId);
+        const gate = ttsGates.get(input.episodeId);
+        if (started && gate) {
+          ttsStarted.delete(input.episodeId);
+          ttsGates.delete(input.episodeId);
+          started.resolve();
+          await new Promise<void>((resolve, reject) => {
+            if (input.signal?.aborted) {
+              reject(input.signal.reason ?? new DOMException("Aborted", "AbortError"));
+              return;
+            }
+            const onAbort = () =>
+              reject(input.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+            input.signal?.addEventListener("abort", onAbort, { once: true });
+            void gate.promise.then(() => {
+              input.signal?.removeEventListener("abort", onAbort);
+              resolve();
+            });
+          });
+        }
+        return makeFakeSynthesizedSegment(createToneWavBuffer(2.0, 220));
+      },
+    },
+    ffmpegMaster: createFakeMaster(),
+    ttlCleanupIntervalMs: null,
+  });
+
+  try {
+    const userA = runtime.repository.createInviteToken({ label: "R2UserA" });
+    const userB = runtime.repository.createInviteToken({ label: "R2UserB" });
+    const userC = runtime.repository.createInviteToken({ label: "R2UserC" });
+    const byokA = "AIzaSyR2UserAKey00000000000000001";
+    const byokB = "AIzaSyR2UserBKey00000000000000002";
+    const byokC = "AIzaSyR2UserCKey00000000000000003";
+
+    const createReady = async (token: string, voice: "Achernar" | "Despina" | "Aoede") => {
+      const res = await runtime.app.request("/api/episodes", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          presetId: "yoshiyoshi_comfort",
+          voice,
+          durationTargetMin: 1,
+        }),
+      });
+      assert.equal(res.status, 202);
+      const ep = (await res.json()) as EpisodeSummary;
+      await runtime.runner.waitForEpisode(ep.id);
+      return ep.id;
+    };
+
+    const epA1 = await createReady(userA.plaintextCode, "Achernar");
+    const epA2 = await createReady(userA.plaintextCode, "Despina");
+    const epB1 = await createReady(userB.plaintextCode, "Aoede");
+    const epC1 = await createReady(userC.plaintextCode, "Achernar");
+
+    // 1) User A starts BYOK regen on epA1 (held in TTS)
+    const gateA1 = createDeferred<void>();
+    const startedA1 = createDeferred<void>();
+    ttsGates.set(epA1, gateA1);
+    ttsStarted.set(epA1, startedA1);
+
+    const regenA1Promise = runtime.app.request(
+      `/api/episodes/${epA1}/segments/0/regenerate`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${userA.plaintextCode}`,
+          "content-type": "application/json",
+          [BYOK_API_KEY_HEADER]: byokA,
+        },
+        body: JSON.stringify({ text: "A1 再生成中です。" }),
+      },
+    );
+    await startedA1.promise;
+
+    // 1a) Same user concurrent BYOK regen on epA2 -> 429 BYOK_USER_CONCURRENCY_LIMIT
+    const regenA2Res = await runtime.app.request(
+      `/api/episodes/${epA2}/segments/0/regenerate`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${userA.plaintextCode}`,
+          "content-type": "application/json",
+          [BYOK_API_KEY_HEADER]: byokA,
+        },
+        body: JSON.stringify({ text: "A2 は拒否されるはず。" }),
+      },
+    );
+    assert.equal(regenA2Res.status, 429);
+    assert.equal(
+      ((await regenA2Res.json()) as { error: { code: string } }).error.code,
+      "BYOK_USER_CONCURRENCY_LIMIT",
+    );
+
+    // 1b) Same user concurrent BYOK POST /api/episodes -> 429 BYOK_USER_CONCURRENCY_LIMIT
+    const createAWhileRegen = await runtime.app.request("/api/episodes", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${userA.plaintextCode}`,
+        "content-type": "application/json",
+        [BYOK_API_KEY_HEADER]: byokA,
+      },
+      body: JSON.stringify({
+        presetId: "yoshiyoshi_comfort",
+        voice: "Achernar",
+        durationTargetMin: 1,
+      }),
+    });
+    assert.equal(createAWhileRegen.status, 429);
+    assert.equal(
+      ((await createAWhileRegen.json()) as { error: { code: string } }).error.code,
+      "BYOK_USER_CONCURRENCY_LIMIT",
+    );
+
+    // 2) User B starts BYOK regen on epB1 -> now global BYOK pool (2/2) is FULL
+    const gateB1 = createDeferred<void>();
+    const startedB1 = createDeferred<void>();
+    ttsGates.set(epB1, gateB1);
+    ttsStarted.set(epB1, startedB1);
+
+    const regenB1Promise = runtime.app.request(
+      `/api/episodes/${epB1}/segments/0/regenerate`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${userB.plaintextCode}`,
+          "content-type": "application/json",
+          [BYOK_API_KEY_HEADER]: byokB,
+        },
+        body: JSON.stringify({ text: "B1 再生成中です。" }),
+      },
+    );
+    await startedB1.promise;
+    assert.equal(runtime.runner.byokActiveCount, 2);
+
+    // 2a) User C BYOK regen -> fast-fails 429 BYOK_CONCURRENCY_LIMIT (never blocks!)
+    const regenCWhileFull = await runtime.app.request(
+      `/api/episodes/${epC1}/segments/0/regenerate`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${userC.plaintextCode}`,
+          "content-type": "application/json",
+          [BYOK_API_KEY_HEADER]: byokC,
+        },
+        body: JSON.stringify({ text: "C1 は満杯で拒否されるはず。" }),
+      },
+    );
+    assert.equal(regenCWhileFull.status, 429);
+    assert.equal(
+      ((await regenCWhileFull.json()) as { error: { code: string } }).error.code,
+      "BYOK_CONCURRENCY_LIMIT",
+    );
+
+    // 2b) User C BYOK POST /api/episodes -> fast-fails 429 BYOK_CONCURRENCY_LIMIT
+    const createCWhileFull = await runtime.app.request("/api/episodes", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${userC.plaintextCode}`,
+        "content-type": "application/json",
+        [BYOK_API_KEY_HEADER]: byokC,
+      },
+      body: JSON.stringify({
+        presetId: "yoshiyoshi_comfort",
+        voice: "Aoede",
+        durationTargetMin: 1,
+      }),
+    });
+    assert.equal(createCWhileFull.status, 429);
+    assert.equal(
+      ((await createCWhileFull.json()) as { error: { code: string } }).error.code,
+      "BYOK_CONCURRENCY_LIMIT",
+    );
+
+    // 2c) Abort epB1 via DELETE and finish epA1 -> both slots released cleanly
+    const delB1Res = await runtime.app.request(`/api/episodes/${epB1}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${userB.plaintextCode}` },
+    });
+    assert.equal(delB1Res.status, 200);
+    const regenB1Res = await regenB1Promise;
+    assert.equal(regenB1Res.status, 404);
+
+    gateA1.resolve();
+    const regenA1Res = await regenA1Promise;
+    assert.equal(regenA1Res.status, 200);
+    assert.equal(runtime.runner.byokActiveCount, 0);
+
+    // 3) Reverse direction: User A starts BYOK create (held in planner) -> User A BYOK regen returns 429 BYOK_USER_CONCURRENCY_LIMIT
+    holdNextPlan = true;
+    const createAByokRes = await runtime.app.request("/api/episodes", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${userA.plaintextCode}`,
+        "content-type": "application/json",
+        [BYOK_API_KEY_HEADER]: byokA,
+      },
+      body: JSON.stringify({
+        presetId: "yoshiyoshi_comfort",
+        voice: "Achernar",
+        durationTargetMin: 1,
+      }),
+    });
+    assert.equal(createAByokRes.status, 202);
+    const createdAByok = (await createAByokRes.json()) as EpisodeSummary;
+    await planStartedGate.promise;
+
+    const regenAWhileCreating = await runtime.app.request(
+      `/api/episodes/${epA1}/segments/0/regenerate`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${userA.plaintextCode}`,
+          "content-type": "application/json",
+          [BYOK_API_KEY_HEADER]: byokA,
+        },
+        body: JSON.stringify({ text: "作成中は拒否されるはず。" }),
+      },
+    );
+    assert.equal(regenAWhileCreating.status, 429);
+    assert.equal(
+      ((await regenAWhileCreating.json()) as { error: { code: string } }).error
+        .code,
+      "BYOK_USER_CONCURRENCY_LIMIT",
+    );
+
+    planHoldGate.resolve();
+    await runtime.runner.waitForEpisode(createdAByok.id);
+    assert.equal(runtime.runner.byokActiveCount, 0);
+
+    // After release, User C BYOK regen succeeds cleanly (proving zero leaked slots)
+    const regenCAfterRelease = await runtime.app.request(
+      `/api/episodes/${epC1}/segments/0/regenerate`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${userC.plaintextCode}`,
+          "content-type": "application/json",
+          [BYOK_API_KEY_HEADER]: byokC,
+        },
+        body: JSON.stringify({ text: "解放後は正常に再生成できます。" }),
+      },
+    );
+    assert.equal(regenCAfterRelease.status, 200);
+    assert.equal(runtime.runner.byokActiveCount, 0);
+  } finally {
+    planHoldGate.resolve();
+    await runtime.close();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R3 & F3) redactPotentialApiKeys scrubs punctuation-suffixed AIza keys before regex, ScriptPlanner trims padded apiKeyOverride, and EpisodeRunner drops byokKeys immediately on execution start", async () => {
+  const puncturedKey = "AIzaSy01234567890123456789.secretTail99";
+  const paddedPuncturedKey = `  ${puncturedKey}  `;
+
+  // Direct unit assertion on redactPotentialApiKeys
+  const directRedacted = redactPotentialApiKeys(
+    `Upstream rejected key ${puncturedKey} and also AIzaSyAnotherKey12345678901234`,
+    puncturedKey,
+  );
+  assert.equal(directRedacted.includes(".secretTail99"), false);
+  assert.equal(directRedacted.includes("secretTail99"), false);
+  assert.equal(directRedacted.includes("AIzaSy"), false);
+  assert.equal(
+    directRedacted,
+    "Upstream rejected key [REDACTED_API_KEY] and also [REDACTED_API_KEY]",
+  );
+
+  // Padded explicitSecret also redacts trimmed literal completely
+  const paddedRedacted = redactPotentialApiKeys(
+    `Denied ${puncturedKey}`,
+    paddedPuncturedKey,
+  );
+  assert.equal(paddedRedacted, "Denied [REDACTED_API_KEY]");
+
+  // ScriptPlanner trims apiKeyOverride before setting header AND redacting upstream errors
+  let observedHeaderKey: string | null = null;
+  const planner = new ScriptPlanner({
+    apiKey: "",
+    maxRetries: 0,
+    fetchFn: async (_url, init) => {
+      observedHeaderKey = new Headers(init?.headers).get("x-goog-api-key");
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 403,
+            status: "PERMISSION_DENIED",
+            message: `Invalid key ${puncturedKey}`,
+          },
+        }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      planner.plan({
+        presetId: "yoshiyoshi_comfort",
+        durationTargetMin: 1,
+        apiKey: paddedPuncturedKey,
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.equal(err.message.includes(".secretTail99"), false);
+      assert.equal(err.message.includes("secretTail99"), false);
+      assert.equal(err.message.includes(puncturedKey), false);
+      assert.equal(err.message.includes("[REDACTED_API_KEY]"), true);
+      return true;
+    },
+  );
+  assert.equal(observedHeaderKey, puncturedKey);
+
+  // F3: EpisodeRunner deletes byokKeys entry immediately upon popping for execution (before Stage 1 & Stage 3)
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "yoshi-byok-f3-"));
+  let keyCountDuringPlan = -1;
+  let keyCountDuringMaster = -1;
+  let runtimeRef: ReturnType<typeof createServerRuntime> | null = null;
+  const fakeMaster = createFakeMaster();
+  const runtime = createServerRuntime({
+    dataDir: tmpDir,
+    env: {
+      YOSHI_HOST: "127.0.0.1",
+      YOSHI_AUTH_MODE: "invite",
+      YOSHI_SIGNING_SECRET: TEST_SIGNING_SECRET,
+      YOSHI_ALLOW_BYOK: "true",
+    },
+    scriptPlanner: {
+      plan: async () => {
+        keyCountDuringPlan = runtimeRef!.runner.byokKeyCount;
+        return createFastPlan();
+      },
+    },
+    ttsClient: {
+      synthesizeSegment: async () => makeFakeSynthesizedSegment(),
+    },
+    ffmpegMaster: {
+      masterWavToMp3: async (req) => {
+        keyCountDuringMaster = runtimeRef!.runner.byokKeyCount;
+        return fakeMaster.masterWavToMp3(req);
+      },
+    },
+    ttlCleanupIntervalMs: null,
+  });
+  runtimeRef = runtime;
+
+  try {
+    const invite = runtime.repository.createInviteToken({ label: "F3User" });
+    const res = await runtime.app.request("/api/episodes", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${invite.plaintextCode}`,
+        "content-type": "application/json",
+        [BYOK_API_KEY_HEADER]: puncturedKey,
+      },
+      body: JSON.stringify({
+        presetId: "yoshiyoshi_comfort",
+        voice: "Achernar",
+        durationTargetMin: 1,
+      }),
+    });
+    assert.equal(res.status, 202);
+    const created = (await res.json()) as EpisodeSummary;
+    await runtime.runner.waitForEpisode(created.id);
+
+    assert.equal(keyCountDuringPlan, 0);
+    assert.equal(keyCountDuringMaster, 0);
+    assert.equal(runtime.runner.byokKeyCount, 0);
+  } finally {
     await runtime.close();
     await rm(tmpDir, { recursive: true, force: true });
   }
