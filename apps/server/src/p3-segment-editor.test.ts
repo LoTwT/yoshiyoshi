@@ -621,9 +621,8 @@ test("POST /api/episodes/:id/segments/:index/regenerate full-stack lifecycle: si
     assert.equal(mixResp1.status, 200);
     assert.equal(mixRenderCount, 1);
 
-    const initialMainMp3Path = runtime.audioStore.resolveFilePath(
-      runtime.audioStore.audioKeyForEpisode(ep.id),
-    );
+    const initialAudioKey = runtime.audioStore.audioKeyForEpisode(ep.id);
+    const initialMainMp3Path = runtime.audioStore.resolveFilePath(initialAudioKey);
     const initialMp3Bytes = await readFile(initialMainMp3Path);
     const initialSeg1WavBytes = await runtime.segmentStore.readSegmentWav(ep.id, 1);
 
@@ -675,6 +674,14 @@ test("POST /api/episodes/:id/segments/:index/regenerate full-stack lifecycle: si
     // Signed audioUrl includes `v=<audioVersion>` and passes GET /api/audio/:id signature verification
     assert.ok(
       regenBody.episode.audioUrl?.includes(`&v=${regenBody.audioVersion}`),
+    );
+    const updatedRecordAfterRegen = runtime.repository.getEpisodeRecord(ep.id);
+    assert.ok(updatedRecordAfterRegen?.audioKey);
+    assert.notEqual(updatedRecordAfterRegen.audioKey, initialAudioKey);
+    assert.equal(
+      await runtime.audioStore.stat(initialAudioKey),
+      null,
+      "Old unreferenced previousAudioKey should be cleaned up after commit",
     );
     const audioGet = await runtime.app.request(regenBody.episode.audioUrl!);
     assert.equal(audioGet.status, 200);
@@ -733,7 +740,11 @@ test("POST /api/episodes/:id/segments/:index/regenerate full-stack lifecycle: si
     // Quota used is now 3/5
 
     // === 3. Transactional zero-destruction rollback on TTS failure AND mastering failure ===
-    const mp3BeforeFailures = await readFile(initialMainMp3Path);
+    const audioKeyBeforeFailures = runtime.repository.getEpisodeRecord(ep.id)!.audioKey!;
+    const currentMp3PathBeforeFailures = runtime.audioStore.resolveFilePath(
+      audioKeyBeforeFailures,
+    );
+    const mp3BeforeFailures = await readFile(currentMp3PathBeforeFailures);
     const seg1BeforeFailures = await runtime.segmentStore.readSegmentWav(ep.id, 1);
 
     ttsBehavior = "fail_server";
@@ -747,7 +758,11 @@ test("POST /api/episodes/:id/segments/:index/regenerate full-stack lifecycle: si
     );
     assert.equal(ttsFailRes.status, 502);
     ttsBehavior = "ok";
-    assert.deepEqual(await readFile(initialMainMp3Path), mp3BeforeFailures);
+    assert.equal(
+      runtime.repository.getEpisodeRecord(ep.id)?.audioKey,
+      audioKeyBeforeFailures,
+    );
+    assert.deepEqual(await readFile(currentMp3PathBeforeFailures), mp3BeforeFailures);
     assert.deepEqual(
       await runtime.segmentStore.readSegmentWav(ep.id, 1),
       seg1BeforeFailures,
@@ -768,7 +783,11 @@ test("POST /api/episodes/:id/segments/:index/regenerate full-stack lifecycle: si
     );
     assert.equal(masterFailRes.status, 500);
     // Original MP3, segment WAV, and DB segments must remain 100% intact!
-    assert.deepEqual(await readFile(initialMainMp3Path), mp3BeforeFailures);
+    assert.equal(
+      runtime.repository.getEpisodeRecord(ep.id)?.audioKey,
+      audioKeyBeforeFailures,
+    );
+    assert.deepEqual(await readFile(currentMp3PathBeforeFailures), mp3BeforeFailures);
     assert.deepEqual(
       await runtime.segmentStore.readSegmentWav(ep.id, 1),
       seg1BeforeFailures,
@@ -965,9 +984,10 @@ test("POST /api/episodes/:id/segments/:index/regenerate full-stack lifecycle: si
     assert.equal(delDuringRes.status, 200);
     assert.equal(abortedRegenRes.status, 404);
 
-    // Zero orphans: DB row gone, main MP3 gone, segments dir gone, and aborted regen's 1-min quota refunded (still 4/5)
+    // Zero orphans: DB row gone, main MP3 (versioned audioKey) gone, segments dir gone, and aborted regen's 1-min quota refunded (still 4/5)
     assert.equal(runtime.repository.getEpisodeRecord(ep.id), null);
-    assert.equal(await runtime.audioStore.stat(runtime.audioStore.audioKeyForEpisode(ep.id)), null);
+    assert.equal(await runtime.audioStore.stat(audioKeyBeforeFailures), null);
+    assert.equal(await runtime.audioStore.stat(initialAudioKey), null);
     assert.equal(
       await pathExists(runtime.segmentStore.resolveEpisodeDir(ep.id)),
       false,
@@ -982,6 +1002,314 @@ test("POST /api/episodes/:id/segments/:index/regenerate full-stack lifecycle: si
   } finally {
     ttsBehavior = "ok";
     blockControls.release?.();
+    await runtime.close();
+    await rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("R1 & F3: Versioned audioKey protects original MP3 and segment WAV across putFile abort, writeSegmentWav failure, and commitRegeneratedEpisode failure; pre-aborted request exits before TTS/quota", async () => {
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "yoshi-seg-r1-f3-"));
+  let nowMs = Date.parse("2027-01-02T18:00:00.000Z");
+  let ttsCallCount = 0;
+
+  const { LocalAudioStore } = await import("./storage/audio-store.ts");
+  const baseStore = new LocalAudioStore(path.join(tmpRoot, "episodes"));
+  let abortOnNextPutKey: ((key: string) => void) | null = null;
+  const writtenKeys: string[] = [];
+
+  const spyAudioStore = {
+    kind: baseStore.kind,
+    allowedMediaOrigins: baseStore.allowedMediaOrigins,
+    audioKeyForEpisode: (epId: string) => baseStore.audioKeyForEpisode(epId),
+    audioKeyForVoiceSample: (vId: string) => baseStore.audioKeyForVoiceSample(vId),
+    resolveFilePath: (k: string) => baseStore.resolveFilePath(k),
+    ensureReady: () => baseStore.ensureReady(),
+    stat: (k: string) => baseStore.stat(k),
+    delete: (k: string) => baseStore.delete(k),
+    async putFile(
+      audioKey: string,
+      sourceFilePath: string,
+      options?: { readonly contentType?: string; readonly signal?: AbortSignal },
+    ): Promise<void> {
+      writtenKeys.push(audioKey);
+      await baseStore.putFile(audioKey, sourceFilePath);
+      if (abortOnNextPutKey !== null) {
+        const cb = abortOnNextPutKey;
+        abortOnNextPutKey = null;
+        cb(audioKey);
+        if (options?.signal?.aborted) {
+          throw new DOMException("Aborted during putFile", "AbortError");
+        }
+      }
+    },
+  };
+
+  const segmentStore = new SegmentStore(path.join(tmpRoot, "segments"));
+  let failNextSegmentWrite = false;
+  const originalWriteSegmentWav = segmentStore.writeSegmentWav.bind(segmentStore);
+  segmentStore.writeSegmentWav = async (epId, idx, wavBuf) => {
+    if (failNextSegmentWrite) {
+      failNextSegmentWrite = false;
+      throw new Error("Simulated EIO writing segment WAV");
+    }
+    return originalWriteSegmentWav(epId, idx, wavBuf);
+  };
+
+  const planner: ScriptPlannerLike = {
+    async plan(input): Promise<PlannedEpisodeScript> {
+      return {
+        title: "R1 トランザクション検証",
+        presetId: input.presetId,
+        lockedStyle: PRESET_MAP[input.presetId].lockedStyle,
+        triggerIntensity: input.triggerIntensity,
+        segments: [
+          { index: 0, text: "元の台詞ゼロです。", pauseAfterMs: 1000, panStart: -0.35, panEnd: -0.35 },
+          { index: 1, text: "元の台詞イチです。", pauseAfterMs: 1200, panStart: 0.35, panEnd: 0.35 },
+        ],
+        totalEffectiveJaChars: 18,
+        totalPauseMs: 2200,
+        estimatedDurationSec: 8,
+        trimmedExcessSegments: 0,
+      };
+    },
+  };
+
+  const ttsClient: TtsClientLike = {
+    async synthesizeSegment(input) {
+      ttsCallCount += 1;
+      const freq = input.seedSalt ? 440 + ttsCallCount * 20 : 220 + input.segmentIndex * 40;
+      const dur = input.seedSalt ? 0.85 : 0.6;
+      return makeFakeSynthesizedSegment(createToneWavBuffer(dur, freq));
+    },
+  };
+
+  const runtime = createServerRuntime({
+    dataDir: tmpRoot,
+    audioStore: spyAudioStore,
+    segmentStore,
+    env: {
+      YOSHI_HOST: "127.0.0.1",
+      YOSHI_AUTH_MODE: "invite",
+      YOSHI_SIGNING_SECRET: TEST_SIGNING_SECRET,
+      YOSHI_DAILY_GLOBAL_MINUTES: "30",
+    },
+    scriptPlanner: planner,
+    ttsClient,
+    ffmpegMaster: createFakeMaster(),
+    ttlCleanupIntervalMs: null,
+    now: () => nowMs,
+  });
+
+  try {
+    const alice = runtime.repository.createInviteToken({
+      label: "R1-Alice",
+      dailyMinutesLimit: 10,
+    });
+    const authHeaders = {
+      authorization: `Bearer ${alice.plaintextCode}`,
+      "content-type": "application/json",
+    };
+
+    const createRes = await runtime.app.request("/api/episodes", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        presetId: "rainy_cafe_roleplay",
+        voice: "Aoede",
+        durationTargetMin: 1,
+      }),
+    });
+    assert.equal(createRes.status, 202);
+    const ep = (await createRes.json()) as EpisodeSummary;
+    await runtime.runner.waitForEpisode(ep.id);
+
+    const origRecord = runtime.repository.getEpisodeRecord(ep.id)!;
+    const origAudioKey = origRecord.audioKey!;
+    const origMp3Bytes = await readFile(baseStore.resolveFilePath(origAudioKey));
+    const origSeg0WavBytes = await segmentStore.readSegmentWav(ep.id, 0);
+
+    const getUsedMinutes = async (): Promise<number> => {
+      const res = await runtime.app.request("/api/me", {
+        headers: { authorization: `Bearer ${alice.plaintextCode}` },
+      });
+      return ((await res.json()) as { quota: { usedMinutes: number } }).quota
+        .usedMinutes;
+    };
+    assert.equal(await getUsedMinutes(), 1);
+
+    // === F3: Pre-aborted request exits early without invoking TTS or reserving quota ===
+    const ttsBeforePreAbort = ttsCallCount;
+    const ledgersBeforePreAbort =
+      runtime.repository.listUsageLedgerForEpisode(ep.id).length;
+    const preAbortedCtrl = new AbortController();
+    preAbortedCtrl.abort(new DOMException("Already disconnected", "AbortError"));
+    const preAbortRes = await runtime.app.request(
+      `/api/episodes/${ep.id}/segments/0/regenerate`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ text: "事前キャンセル" }),
+        signal: preAbortedCtrl.signal,
+      },
+    );
+    assert.equal(preAbortRes.status, 409);
+    assert.equal(
+      ((await preAbortRes.json()) as { error: { code: string } }).error.code,
+      "SEGMENT_REGENERATION_ABORTED",
+    );
+    assert.equal(ttsCallCount, ttsBeforePreAbort);
+    assert.equal(
+      runtime.repository.listUsageLedgerForEpisode(ep.id).length,
+      ledgersBeforePreAbort,
+    );
+
+    // === R1 Fault Path 1: Client aborts during putFile(nextAudioKey) ===
+    nowMs += 1_000;
+    const putAbortCtrl = new AbortController();
+    let putAbortedKey = "";
+    abortOnNextPutKey = (key) => {
+      putAbortedKey = key;
+      putAbortCtrl.abort(new DOMException("Disconnected during putFile", "AbortError"));
+    };
+    const putAbortRes = await runtime.app.request(
+      `/api/episodes/${ep.id}/segments/0/regenerate`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ text: "putFile中断テスト" }),
+        signal: putAbortCtrl.signal,
+      },
+    );
+    assert.equal(putAbortRes.status, 409);
+    assert.ok(putAbortedKey && putAbortedKey !== origAudioKey);
+    assert.equal(
+      await baseStore.stat(putAbortedKey),
+      null,
+      "Unreferenced nextAudioKey must be cleaned up on putFile abort",
+    );
+    assert.deepEqual(
+      await readFile(baseStore.resolveFilePath(origAudioKey)),
+      origMp3Bytes,
+    );
+    assert.deepEqual(await segmentStore.readSegmentWav(ep.id, 0), origSeg0WavBytes);
+    assert.equal(runtime.repository.getEpisodeRecord(ep.id)?.audioKey, origAudioKey);
+    assert.equal(
+      runtime.repository.getEpisodeRecord(ep.id)?.segments?.[0]?.text,
+      "元の台詞ゼロです。",
+    );
+    assert.equal(await getUsedMinutes(), 1);
+
+    // === R1 Fault Path 2: segmentStore.writeSegmentWav fails after putFile(nextAudioKey) ===
+    nowMs += 1_000;
+    const keysBeforeSegFail = writtenKeys.length;
+    failNextSegmentWrite = true;
+    const segFailRes = await runtime.app.request(
+      `/api/episodes/${ep.id}/segments/0/regenerate`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ text: "段WAV書込失敗テスト" }),
+      },
+    );
+    assert.equal(segFailRes.status, 500);
+    const segFailNextKey = writtenKeys[keysBeforeSegFail]!;
+    assert.ok(segFailNextKey && segFailNextKey !== origAudioKey);
+    assert.equal(
+      await baseStore.stat(segFailNextKey),
+      null,
+      "Unreferenced nextAudioKey must be cleaned up on writeSegmentWav failure",
+    );
+    assert.deepEqual(
+      await readFile(baseStore.resolveFilePath(origAudioKey)),
+      origMp3Bytes,
+    );
+    assert.deepEqual(await segmentStore.readSegmentWav(ep.id, 0), origSeg0WavBytes);
+    assert.equal(runtime.repository.getEpisodeRecord(ep.id)?.audioKey, origAudioKey);
+    assert.equal(
+      runtime.repository.getEpisodeRecord(ep.id)?.segments?.[0]?.text,
+      "元の台詞ゼロです。",
+    );
+    assert.equal(await getUsedMinutes(), 1);
+
+    // === R1 Fault Path 3: commitRegeneratedEpisode fails after putFile AND writeSegmentWav succeeded ===
+    nowMs += 1_000;
+    const keysBeforeCommitFail = writtenKeys.length;
+    const originalCommit = runtime.repository.commitRegeneratedEpisode.bind(
+      runtime.repository,
+    );
+    runtime.repository.commitRegeneratedEpisode = () => {
+      throw new Error("Simulated SQLite commit failure");
+    };
+    const commitFailRes = await runtime.app.request(
+      `/api/episodes/${ep.id}/segments/0/regenerate`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ text: "SQLiteコミット失敗テスト" }),
+      },
+    );
+    runtime.repository.commitRegeneratedEpisode = originalCommit;
+    assert.equal(commitFailRes.status, 500);
+    const commitFailNextKey = writtenKeys[keysBeforeCommitFail]!;
+    assert.ok(commitFailNextKey && commitFailNextKey !== origAudioKey);
+    assert.equal(
+      await baseStore.stat(commitFailNextKey),
+      null,
+      "Unreferenced nextAudioKey must be cleaned up on SQLite commit failure",
+    );
+    assert.deepEqual(
+      await readFile(baseStore.resolveFilePath(origAudioKey)),
+      origMp3Bytes,
+    );
+    assert.deepEqual(
+      await segmentStore.readSegmentWav(ep.id, 0),
+      origSeg0WavBytes,
+      "Original seg-000.wav must be rolled back verbatim after SQLite commit failure",
+    );
+    assert.equal(runtime.repository.getEpisodeRecord(ep.id)?.audioKey, origAudioKey);
+    assert.equal(
+      runtime.repository.getEpisodeRecord(ep.id)?.segments?.[0]?.text,
+      "元の台詞ゼロです。",
+    );
+    assert.equal(await getUsedMinutes(), 1);
+
+    // === R1 Happy Path: versioned audioKey committed, old key cleaned, new key playable & deleted on DELETE ===
+    nowMs += 1_000;
+    const okRegenRes = await runtime.app.request(
+      `/api/episodes/${ep.id}/segments/0/regenerate`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ text: "無事に更新された台詞です。" }),
+      },
+    );
+    assert.equal(okRegenRes.status, 200);
+    const okBody = (await okRegenRes.json()) as RegenerateSegmentResponse;
+    const newAudioKey = runtime.repository.getEpisodeRecord(ep.id)!.audioKey!;
+    assert.notEqual(newAudioKey, origAudioKey);
+    assert.equal(await baseStore.stat(origAudioKey), null);
+    assert.ok(await baseStore.stat(newAudioKey));
+    assert.equal(await getUsedMinutes(), 2);
+
+    const playNewRes = await runtime.app.request(okBody.episode.audioUrl!);
+    assert.equal(playNewRes.status, 200);
+    assert.notDeepEqual(
+      Buffer.from(await playNewRes.arrayBuffer()),
+      origMp3Bytes,
+    );
+
+    // DELETE cleans up the new versioned audioKey and segments directory
+    const delRes = await runtime.app.request(`/api/episodes/${ep.id}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${alice.plaintextCode}` },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(await baseStore.stat(newAudioKey), null);
+    assert.equal(
+      await pathExists(segmentStore.resolveEpisodeDir(ep.id)),
+      false,
+    );
+  } finally {
     await runtime.close();
     await rm(tmpRoot, { recursive: true, force: true });
   }

@@ -135,8 +135,12 @@ export interface CommitRegeneratedEpisodeInput {
   readonly episodeId: string;
   readonly ownerId: string;
   readonly ledgerId: string;
+  readonly previousAudioKey: string;
+  readonly audioKey: string;
   readonly segments: readonly ScriptSegment[];
   readonly durationActualSec: number;
+  readonly updatedAtMs?: number;
+  readonly shouldAbort?: () => boolean;
   readonly now?: Date;
 }
 
@@ -148,6 +152,7 @@ export type CommitRegeneratedEpisodeResult =
     }
   | {
       readonly ok: false;
+      readonly reason: "ABORTED" | "NOT_FOUND" | "CONFLICT";
     };
 
 export type QuotaReservationFailureCode =
@@ -981,8 +986,21 @@ export class EpisodeRepository {
   commitRegeneratedEpisode(
     input: CommitRegeneratedEpisodeInput,
   ): CommitRegeneratedEpisodeResult {
-    const nowMs = (input.now ?? new Date()).getTime();
+    const fallbackNowMs = (input.now ?? new Date()).getTime();
     return this.runImmediateTransaction(() => {
+      if (input.shouldAbort?.()) {
+        this.db
+          .prepare(
+            `
+            UPDATE usage_ledger
+            SET status = 'refunded'
+            WHERE id = ? AND status = 'reserved'
+          `,
+          )
+          .run(input.ledgerId);
+        return { ok: false, reason: "ABORTED" } as const;
+      }
+
       const existing = this.getEpisodeRecord(input.episodeId);
       if (
         !existing ||
@@ -999,30 +1017,51 @@ export class EpisodeRepository {
           `,
           )
           .run(input.ledgerId);
-        return { ok: false } as const;
+        return { ok: false, reason: "NOT_FOUND" } as const;
+      }
+
+      if (existing.audioKey !== input.previousAudioKey) {
+        this.db
+          .prepare(
+            `
+            UPDATE usage_ledger
+            SET status = 'refunded'
+            WHERE id = ? AND status = 'reserved'
+          `,
+          )
+          .run(input.ledgerId);
+        return { ok: false, reason: "CONFLICT" } as const;
       }
 
       const prevUpdatedMs = Date.parse(existing.updatedAt);
+      const requestedUpdatedMs =
+        typeof input.updatedAtMs === "number" &&
+        Number.isFinite(input.updatedAtMs)
+          ? input.updatedAtMs
+          : fallbackNowMs;
       const nextUpdatedMs = Number.isFinite(prevUpdatedMs)
-        ? Math.max(nowMs, prevUpdatedMs + 1)
-        : nowMs;
+        ? Math.max(requestedUpdatedMs, prevUpdatedMs + 1)
+        : requestedUpdatedMs;
       const nextUpdatedIso = new Date(nextUpdatedMs).toISOString();
 
       this.db
         .prepare(
           `
           UPDATE episodes
-          SET script_json = ?,
+          SET audio_key = ?,
+              script_json = ?,
               duration_actual_sec = ?,
               updated_at = ?
-          WHERE id = ? AND status = 'ready'
+          WHERE id = ? AND status = 'ready' AND audio_key = ?
         `,
         )
         .run(
+          input.audioKey,
           JSON.stringify(input.segments),
           Number(input.durationActualSec.toFixed(2)),
           nextUpdatedIso,
           input.episodeId,
+          input.previousAudioKey,
         );
 
       this.db

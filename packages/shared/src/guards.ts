@@ -583,6 +583,7 @@ export function isEpisodeDetail(value: unknown): value is EpisodeDetail {
 }
 
 const SEGMENT_TEXT_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const SEGMENT_SPOKEN_CONTENT_PATTERN = /[\p{L}\p{N}]/u;
 
 export function validateRegenerateSegmentRequest(
   input: unknown,
@@ -657,10 +658,13 @@ export function validateRegenerateSegmentRequest(
       idx += 1;
     }
 
-    if (spoken.trim().length === 0) {
+    if (
+      spoken.trim().length === 0 ||
+      !SEGMENT_SPOKEN_CONTENT_PATTERN.test(spoken)
+    ) {
       return {
         ok: false,
-        error: "text must contain spoken content outside inline tags",
+        error: "text must contain spoken letters or digits outside inline tags",
       };
     }
     text = trimmed;

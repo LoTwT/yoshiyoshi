@@ -700,6 +700,25 @@ test("validateRegenerateSegmentRequest, isRegenerateSegmentResponse, and Episode
     validateRegenerateSegmentRequest({ text: "<short pause> <breath>" }).ok,
     false,
   );
+  // F2: punctuation-only strings outside inline tags must be rejected
+  assert.equal(validateRegenerateSegmentRequest({ text: "。。。" }).ok, false);
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "<breath> …" }).ok,
+    false,
+  );
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "！？、。" }).ok,
+    false,
+  );
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "<short pause> ・・・ <sigh>" }).ok,
+    false,
+  );
+  // Spoken letters or digits alongside tags/punctuation are accepted
+  assert.equal(
+    validateRegenerateSegmentRequest({ text: "<breath> 1、2、3…" }).ok,
+    true,
+  );
 
   // Reject invalid pan & pauseAfterMs
   assert.equal(validateRegenerateSegmentRequest({ pan: -0.86 }).ok, false);

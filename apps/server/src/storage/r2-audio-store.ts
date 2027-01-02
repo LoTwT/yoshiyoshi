@@ -27,7 +27,7 @@ export const DEFAULT_R2_PRESIGN_TTL_SEC = 900; // 15 minutes per redirect hop
 export const DEFAULT_R2_MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024; // 64 MiB safety cap
 
 const SAFE_EPISODE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
-const SAFE_AUDIO_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}\.mp3$/;
+const SAFE_AUDIO_KEY_PATTERN = /^[A-Za-z0-9_-]{1,192}\.mp3$/;
 const SAFE_VOICE_SAMPLE_KEY_PATTERN =
   /^voices\/voice_[a-zA-Z0-9_-]{4,122}\/sample\.mp3$/;
 const SAFE_BUCKET_NAME_PATTERN = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;

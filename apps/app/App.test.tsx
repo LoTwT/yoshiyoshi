@@ -1946,9 +1946,13 @@ test("PR7: Player script viewer supports read-only mode, inline segment editing,
   await app.press("id:segment-edit-btn-1");
   await app.waitFor("id:segment-editor-1");
 
-  // Disallowed <whisper> tag shows inline validation error and blocks submit
+  // Disallowed <whisper> tag and punctuation-only text (F2) show inline validation error and block submit
   await app.clear("id:segment-edit-text-1");
   await app.type("id:segment-edit-text-1", "<whisper>だめ</whisper>");
+  await app.waitFor("id:segment-edit-validation-error");
+
+  await app.clear("id:segment-edit-text-1");
+  await app.type("id:segment-edit-text-1", "<breath> …");
   await app.waitFor("id:segment-edit-validation-error");
 
   // Valid edit: text + pan (-0.75) + pause (2500ms) -> submit
@@ -2259,4 +2263,147 @@ test("PR7: Clearing/switching invite token while segment regeneration is in flig
   await app.press("id:nav-tab-player");
   expect(app.shows("id:player-empty-card")).toBe(true);
   expect(app.texts()).not.toContain("退避後の古い応答（混入禁止）");
+});
+
+test("PR7 F1: Editing settings-invite-input without clicking validate keeps draft isolated from in-flight regeneration /api/me refresh", async () => {
+  const epAlice = makeEpisode({
+    id: "ep_f1_draft_01",
+    visibility: "private",
+    title: "F1 下書き隔離テスト",
+    presetId: "rainy_cafe_roleplay",
+    voice: "Aoede",
+    status: "ready",
+    audioUrl: "/api/audio/ep_f1_draft_01?exp=1999999999&sig=sig_f1_1&v=100",
+  });
+
+  const meAuthHeaders: string[] = [];
+  let resolveRegen: ((res: { status: number; body: unknown }) => void) | null =
+    null;
+
+  const app = await open("./App.tsx", {
+    width: 760,
+    height: 1800,
+    network: baseNetwork({
+      "GET http://127.0.0.1:8787/api/me": (req) => {
+        const auth = req.headers.authorization ?? req.headers.Authorization ?? "";
+        meAuthHeaders.push(auth);
+        if (auth === "Bearer yoshi_alice_f1") {
+          return {
+            status: 200,
+            body: {
+              authenticated: true,
+              authMode: "invite",
+              role: "invite",
+              ownerId: "inv_alice",
+              label: "Alice",
+              quota: {
+                dayBucket: "2027-01-02",
+                timezone: "Asia/Tokyo",
+                dailyLimitMinutes: 10,
+                usedMinutes: 3,
+                remainingMinutes: 7,
+              },
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            authenticated: false,
+            authMode: "invite",
+            role: "visitor",
+            ownerId: null,
+            label: null,
+            quota: null,
+          },
+        };
+      },
+      "GET http://127.0.0.1:8787/api/episodes": (req) => {
+        const auth = req.headers.authorization ?? req.headers.Authorization ?? "";
+        return {
+          status: 200,
+          body: {
+            episodes: auth === "Bearer yoshi_alice_f1" ? [epAlice] : [],
+          },
+        };
+      },
+      "GET http://127.0.0.1:8787/api/episodes/ep_f1_draft_01": {
+        status: 200,
+        body: {
+          ...epAlice,
+          canRegenerateSegments: true,
+          segments: [
+            {
+              index: 0,
+              text: "元の台詞です。",
+              pauseAfterMs: 1000,
+              panStart: 0,
+              panEnd: 0,
+            },
+          ],
+        },
+      },
+      "POST http://127.0.0.1:8787/api/episodes/ep_f1_draft_01/segments/0/regenerate":
+        () =>
+          new Promise((resolve) => {
+            resolveRegen = resolve;
+          }),
+    }),
+  });
+
+  // Authenticate as Alice
+  await app.press("id:nav-tab-settings");
+  await app.waitFor("id:settings-invite-input");
+  await app.type("id:settings-invite-input", "yoshi_alice_f1");
+  await app.press("id:settings-validate-btn");
+  await app.waitUntil(() =>
+    app.texts().some((line) => line.includes("認証を確認しました")),
+  );
+
+  // Start segment regeneration on Alice's episode
+  await app.press("id:nav-tab-library");
+  await app.waitFor("id:episode-open-ep_f1_draft_01");
+  await app.press("id:episode-open-ep_f1_draft_01");
+  await app.press("id:player-script-toggle");
+  await app.waitFor("id:segment-edit-btn-0");
+  await app.press("id:segment-edit-btn-0");
+  await app.press("id:segment-regenerate-submit-0");
+  await app.waitUntil(() => resolveRegen !== null);
+
+  // Navigate to Settings and type a DIFFERENT draft token WITHOUT pressing validate!
+  await app.press("id:nav-tab-settings");
+  await app.waitFor("id:settings-invite-input");
+  await app.clear("id:settings-invite-input");
+  await app.type("id:settings-invite-input", "yoshi_bob_unsaved_draft");
+
+  // Complete Alice's regeneration while Bob's draft sits unsaved in Settings input
+  const meCallsBeforeResolve = meAuthHeaders.length;
+  resolveRegen!({
+    status: 200,
+    body: {
+      regeneratedIndex: 0,
+      audioVersion: "555",
+      episode: {
+        ...epAlice,
+        audioUrl: "/api/audio/ep_f1_draft_01?exp=1999999999&sig=sig_f1_2&v=555",
+        canRegenerateSegments: true,
+        segments: [
+          {
+            index: 0,
+            text: "再生成後の台詞です。",
+            pauseAfterMs: 1000,
+            panStart: 0,
+            panEnd: 0,
+          },
+        ],
+      },
+    },
+  });
+
+  await app.waitUntil(() => meAuthHeaders.length > meCallsBeforeResolve);
+  // The /api/me refresh MUST use Alice's committed token, NEVER Bob's unsaved draft!
+  expect(meAuthHeaders[meAuthHeaders.length - 1]).toBe("Bearer yoshi_alice_f1");
+  expect(
+    meAuthHeaders.some((h) => h.includes("yoshi_bob_unsaved_draft")),
+  ).toBe(false);
 });

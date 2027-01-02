@@ -264,6 +264,7 @@ function App(): JSX.Element {
 
   // Auth & Quota (/api/me + Settings view) state
   const devToken = signal("");
+  const settingsTokenDraft = signal("");
   const showDevTokenInput = signal(false);
   const authMe = signal<AuthMeResponse | null>(null);
   const settingsBusy = signal(false);
@@ -838,6 +839,7 @@ function App(): JSX.Element {
       selectedGainStep.set(loaded.defaultGainStep);
       selectedTriggerIntensity.set(loaded.defaultTriggerIntensity);
       devToken.set(loaded.devToken);
+      settingsTokenDraft.set(loaded.devToken);
       if (loaded.devToken.length > 0) {
         showDevTokenInput.set(true);
       }
@@ -1641,8 +1643,8 @@ function App(): JSX.Element {
 
   const handleValidateInviteToken = async () => {
     if (settingsBusy()) return;
-    const trimmed = devToken().trim();
-    devToken.set(trimmed);
+    const trimmed = settingsTokenDraft().trim();
+    settingsTokenDraft.set(trimmed);
     settingsBusy.set(true);
     settingsError.set(null);
     settingsFeedback.set(null);
@@ -1650,6 +1652,7 @@ function App(): JSX.Element {
     try {
       clearPrivateCustomVoicesState();
       resetPlayerScriptState();
+      devToken.set(trimmed);
       const saved = await persistPreferencePatch({ devToken: trimmed });
       if (!saved.saved) {
         settingsError.set(
@@ -1719,6 +1722,7 @@ function App(): JSX.Element {
     try {
       clearPrivateCustomVoicesState();
       resetPlayerScriptState();
+      settingsTokenDraft.set("");
       devToken.set("");
       await persistPreferencePatch({ devToken: "" });
       let nextAuthenticated = false;
@@ -3010,6 +3014,7 @@ function App(): JSX.Element {
                       const prevTrimmed = devToken().trim();
                       const nextTrimmed = e.value.trim();
                       devToken.set(e.value);
+                      settingsTokenDraft.set(e.value);
                       void persistPreferencePatch({ devToken: e.value });
                       if (nextTrimmed !== prevTrimmed) {
                         libraryNeedsAuthRefresh = true;
@@ -4453,10 +4458,10 @@ function App(): JSX.Element {
                 testID="settings-invite-input"
                 masked
                 maxLength={MAX_DEV_TOKEN_CHARS}
-                value={devToken()}
+                value={settingsTokenDraft()}
                 placeholder="yoshi_...（招待コードを入力）"
                 onChange={(e) => {
-                  devToken.set(e.value);
+                  settingsTokenDraft.set(e.value);
                   settingsError.set(null);
                   settingsFeedback.set(null);
                 }}
@@ -4483,7 +4488,11 @@ function App(): JSX.Element {
                 <View
                   role="button"
                   testID="settings-clear-token-btn"
-                  disabled={settingsBusy() || devToken().length === 0}
+                  disabled={
+                    settingsBusy() ||
+                    (devToken().length === 0 &&
+                      settingsTokenDraft().length === 0)
+                  }
                   onPress={() => void handleClearInviteToken()}
                   class="rounded-xl border border-border bg-secondary px-4 py-2.5"
                   activeStyle={{ opacity: 0.8 }}

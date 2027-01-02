@@ -97,6 +97,7 @@ import {
 } from "./pipeline/episode-runner.ts";
 import {
   R2AudioStoreError,
+  audioKeyForEpisodeVersion,
   audioKeyForVoiceSample,
   createAudioStore,
   resolveAudioStoreKind,
@@ -1898,6 +1899,15 @@ export function createServerRuntime(
       );
     }
 
+    if (closed || c.req.raw.signal.aborted) {
+      return jsonError(
+        c,
+        409,
+        "SEGMENT_REGENERATION_ABORTED",
+        "Request was already aborted or server is shutting down",
+      );
+    }
+
     if (activeRegenerations.has(id)) {
       return jsonError(
         c,
@@ -1932,8 +1942,34 @@ export function createServerRuntime(
       "tmp",
       `regen-${record.id}-${randomUUID()}`,
     );
+    const previousAudioKey = record.audioKey;
+    let nextAudioKey: string | null = null;
+    let nextAudioWritten = false;
+    let prevSegmentWavBackup: Buffer | null = null;
+    let segmentWavReplaced = false;
     let ledgerId: string | null = null;
     let ledgerCommitted = false;
+
+    const rollbackUncommittedWrites = async (): Promise<void> => {
+      if (ledgerCommitted) {
+        return;
+      }
+      if (
+        segmentWavReplaced &&
+        prevSegmentWavBackup !== null &&
+        !regenEntry.deleteRequested &&
+        repository.getEpisodeRecord(id) !== null
+      ) {
+        await segmentStore
+          .writeSegmentWav(record.id, segmentIndex, prevSegmentWavBackup)
+          .catch(() => undefined);
+        segmentWavReplaced = false;
+      }
+      if (nextAudioWritten && nextAudioKey !== null) {
+        await audioStore.delete(nextAudioKey).catch(() => false);
+        nextAudioWritten = false;
+      }
+    };
 
     try {
       const hasAllSegments = await segmentStore.hasAllSegments(
@@ -2094,14 +2130,39 @@ export function createServerRuntime(
         throw new DOMException("Regeneration aborted", "AbortError");
       }
 
-      const audioKey = record.audioKey;
+      // Compute a strictly new versioned audioKey so previousAudioKey is NEVER overwritten in place.
+      const prevUpdatedMs = Date.parse(record.updatedAt);
+      const commitNowMs = nowFn();
+      const nextUpdatedMs = Number.isFinite(prevUpdatedMs)
+        ? Math.max(commitNowMs, prevUpdatedMs + 1)
+        : commitNowMs;
+      let candidateAudioKey = audioKeyForEpisodeVersion(
+        record.id,
+        String(nextUpdatedMs),
+      );
+      if (candidateAudioKey === previousAudioKey) {
+        candidateAudioKey = audioKeyForEpisodeVersion(
+          record.id,
+          `${nextUpdatedMs}_${randomBytes(4).toString("hex")}`,
+        );
+      }
+      nextAudioKey = candidateAudioKey;
+
+      // Read original segment WAV backup BEFORE mutating segment cache so rollback can restore it verbatim.
+      prevSegmentWavBackup = await segmentStore.readSegmentWav(
+        record.id,
+        segmentIndex,
+      );
+
+      // Step 1: Publish mastered MP3 to the unreferenced versioned `nextAudioKey` (original `previousAudioKey` untouched).
+      nextAudioWritten = true;
       if (typeof audioStore.putFile === "function") {
-        await audioStore.putFile(audioKey, tempMasteredMp3Path, {
+        await audioStore.putFile(nextAudioKey, tempMasteredMp3Path, {
           contentType: "audio/mpeg",
           signal: regenController.signal,
         });
       } else {
-        const targetPath = audioStore.resolveFilePath(audioKey);
+        const targetPath = audioStore.resolveFilePath(nextAudioKey);
         await mkdir(path.dirname(targetPath), { recursive: true });
         try {
           await rename(tempMasteredMp3Path, targetPath);
@@ -2119,33 +2180,68 @@ export function createServerRuntime(
         throw new DOMException("Regeneration aborted", "AbortError");
       }
 
-      const committed = repository.commitRegeneratedEpisode({
-        episodeId: record.id,
-        ownerId: identity.ownerId,
-        ledgerId,
-        segments: updatedSegments,
-        durationActualSec: binauralResult.wav.durationSec,
-        now: new Date(nowFn()),
-      });
-
-      if (!committed.ok) {
-        return jsonError(
-          c,
-          404,
-          "EPISODE_NOT_FOUND",
-          `Episode not found: ${id}`,
-        );
-      }
-      ledgerCommitted = true;
-
-      // Atomically replace cached segment WAV only after AudioStore publish and DB commit succeed.
+      // Step 2: Atomically replace cached segment WAV (original bytes backed up in `prevSegmentWavBackup`).
       await segmentStore.writeSegmentWav(
         record.id,
         segmentIndex,
         synthesized.extracted.wavBuffer,
       );
+      segmentWavReplaced = true;
 
+      // Step 3: Commit SQLite (`audio_key`, `script_json`, `duration_actual_sec`, `updated_at`, `usage_ledger='committed'`)
+      // while re-checking abort/shutdown/delete inside `BEGIN IMMEDIATE`.
+      const committed = repository.commitRegeneratedEpisode({
+        episodeId: record.id,
+        ownerId: identity.ownerId,
+        ledgerId,
+        previousAudioKey,
+        audioKey: nextAudioKey,
+        segments: updatedSegments,
+        durationActualSec: binauralResult.wav.durationSec,
+        updatedAtMs: nextUpdatedMs,
+        shouldAbort: () =>
+          regenEntry.deleteRequested ||
+          regenController.signal.aborted ||
+          closed,
+        now: new Date(nextUpdatedMs),
+      });
+
+      if (!committed.ok) {
+        await rollbackUncommittedWrites();
+        if (committed.reason === "ABORTED") {
+          if (regenEntry.deleteRequested || !repository.getEpisodeRecord(id)) {
+            return jsonError(
+              c,
+              404,
+              "EPISODE_NOT_FOUND",
+              `Episode was deleted during segment regeneration: ${id}`,
+            );
+          }
+          return jsonError(
+            c,
+            409,
+            "SEGMENT_REGENERATION_ABORTED",
+            "Segment regeneration was aborted",
+          );
+        }
+        return jsonError(
+          c,
+          committed.reason === "CONFLICT" ? 409 : 404,
+          committed.reason === "CONFLICT"
+            ? "EPISODE_CONFLICT"
+            : "EPISODE_NOT_FOUND",
+          committed.reason === "CONFLICT"
+            ? `Episode audio changed concurrently: ${id}`
+            : `Episode not found: ${id}`,
+        );
+      }
+      ledgerCommitted = true;
+
+      // Step 4: Invalidate old `/mix` cache and best-effort delete now-unreferenced `previousAudioKey`.
       await mixer.invalidateEpisode(record.id).catch(() => 0);
+      if (previousAudioKey !== nextAudioKey) {
+        await audioStore.delete(previousAudioKey).catch(() => false);
+      }
 
       const isFavorite = repository.isEpisodeFavorited(
         identity.ownerId,
@@ -2158,6 +2254,7 @@ export function createServerRuntime(
       };
       return c.json(responseBody, 200);
     } catch (error) {
+      await rollbackUncommittedWrites();
       if (ledgerId !== null && !ledgerCommitted) {
         repository.refundUsageLedgerById(ledgerId);
       }
@@ -2384,9 +2481,16 @@ export function createServerRuntime(
       await inFlightRegen.promise;
     }
 
-    repository.deleteEpisode(id);
+    const deletedRecord = repository.deleteEpisode(id);
+    const keysToDelete = new Set<string>();
     if (existing.audioKey) {
-      await audioStore.delete(existing.audioKey).catch(() => false);
+      keysToDelete.add(existing.audioKey);
+    }
+    if (deletedRecord?.audioKey) {
+      keysToDelete.add(deletedRecord.audioKey);
+    }
+    for (const key of keysToDelete) {
+      await audioStore.delete(key).catch(() => false);
     }
     await segmentStore.deleteEpisodeSegments(id).catch(() => false);
     await mixer.invalidateEpisode(id).catch(() => 0);

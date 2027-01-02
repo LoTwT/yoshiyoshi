@@ -22,9 +22,27 @@ export {
 };
 
 const SAFE_EPISODE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
-const SAFE_AUDIO_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}\.mp3$/;
+const SAFE_AUDIO_KEY_PATTERN = /^[A-Za-z0-9_-]{1,192}\.mp3$/;
+const SAFE_VERSION_TAG_PATTERN = /^[A-Za-z0-9_-]{1,48}$/;
 export const SAFE_VOICE_SAMPLE_KEY_PATTERN =
   /^voices\/voice_[a-zA-Z0-9_-]{4,122}\/sample\.mp3$/;
+
+export function audioKeyForEpisodeVersion(
+  episodeId: string,
+  versionTag: string,
+): string {
+  if (!SAFE_EPISODE_ID_PATTERN.test(episodeId)) {
+    throw new RangeError(`Unsafe episodeId for versioned audioKey: ${episodeId}`);
+  }
+  if (!SAFE_VERSION_TAG_PATTERN.test(versionTag)) {
+    throw new RangeError(`Unsafe versionTag for versioned audioKey: ${versionTag}`);
+  }
+  const key = `${episodeId}_v${versionTag}.mp3`;
+  if (!SAFE_AUDIO_KEY_PATTERN.test(key)) {
+    throw new RangeError(`Versioned audioKey exceeds safe bounds: ${key}`);
+  }
+  return key;
+}
 
 export function isSafeVoiceSampleAudioKey(audioKey: string): boolean {
   return SAFE_VOICE_SAMPLE_KEY_PATTERN.test(audioKey);
